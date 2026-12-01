@@ -1,0 +1,8 @@
+#!/bin/bash
+# Chat + reasoning parser, tool call, code generation, and a 400-token decode timing.
+P=${PORT:-8000}
+chat() { curl -s localhost:$P/v1/chat/completions -H "Content-Type: application/json" -d "$1"; }
+chat "{\"model\":\"Amazon-FMR/Ergo\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17*23? Answer briefly.\"}],\"max_tokens\":512,\"temperature\":0}" | python3 -c "import json,sys;d=json.load(sys.stdin);m=d[\"choices\"][0][\"message\"];print(\"REASONING:\",(m.get(\"reasoning\") or m.get(\"reasoning_content\") or \"\")[:300]);print(\"CONTENT:\",m[\"content\"])"
+chat "{\"model\":\"Amazon-FMR/Ergo\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Austin, TX right now?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get current weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\",\"enum\":[\"c\",\"f\"]}},\"required\":[\"city\"]}}}],\"max_tokens\":1024,\"temperature\":0}" | python3 -c "import json,sys;d=json.load(sys.stdin);c=d[\"choices\"][0];print(\"TOOL:\",c[\"finish_reason\"], c[\"message\"].get(\"tool_calls\"))"
+chat "{\"model\":\"Amazon-FMR/Ergo\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a Python function that returns the n-th Fibonacci number iteratively, with a docstring.\"}],\"max_tokens\":2048,\"temperature\":0}" | python3 -c "import json,sys;d=json.load(sys.stdin);print(\"CODE:\",d[\"choices\"][0][\"message\"][\"content\"][:700])"
+curl -s localhost:$P/v1/completions -H "Content-Type: application/json" -d "{\"model\":\"Amazon-FMR/Ergo\",\"prompt\":\"Once upon a time\",\"max_tokens\":400,\"ignore_eos\":true}" -o /dev/null -w "decode: 400 tok in %{time_total}s\n"
