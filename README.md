@@ -2,7 +2,7 @@
 
 Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T-total / 55B-active MoE, MXFP4 experts) on 8x AMD Instinct MI350X with vLLM, using the [B300 vLLM recipe](https://recipes.vllm.ai/Amazon-FMR/Ergo?hardware=b300&frontend=rust) as the reference.
 
-**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8, with the MoE on AITER's native MXFP4 kernels. GSM8K accuracy is 96.8% on TP8+EP8. DSpark speculative decoding and FP8 KV cache are not yet tested.
+**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8, with the MoE on AITER's native MXFP4 kernels. The recommended config (TP8+EP8, AITER attention, FP8 KV, DSpark) reaches **254 tok/s for a single user**, **3.5K tok/s at 64 concurrent requests** and **6.5–7.0K tok/s at 256** on InstructCoder, with **97.1% on GSM8K**. At 1 and 64 concurrent requests that's 3.4x and 1.9x the first working config.
 
 ## What's here
 
@@ -10,9 +10,11 @@ Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1
 |---|---|
 | `patches/0001-...patch` | vLLM patch on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117) that runs Ergo's experts on AITER |
 | `docker/build.sh`, `docker/Dockerfile` | Builds the image from public sources: ROCm nightly + PR #71117 + the patch |
-| `scripts/serve_tep8.sh`, `scripts/serve_dep8.sh` | Launch TP8+EP8 or DP8+EP8 |
+| `scripts/serve_recommended.sh` | Launch the recommended config (TP8+EP8, `ROCM_AITER_FA`, FP8 KV, DSpark) |
+| `scripts/serve_tep8.sh`, `scripts/serve_dep8.sh` | Launch plain TP8+EP8 or DP8+EP8 |
 | `scripts/wait_ready.sh`, `scripts/smoke.sh` | Wait for the server; chat/reasoning, tool-call, code, and decode-timing checks |
-| `scripts/bench.sh` | `vllm bench serve` random-dataset sweep |
+| `scripts/bench.sh`, `scripts/summarize.py` | `vllm bench serve` sweep (random tokens, or InstructCoder for speculative decoding) and a one-line-per-point summary |
+| `scripts/run_config.sh`, `scripts/attn_sweep.sh`, `scripts/k_sweep.sh` | The experiment drivers behind the results: launch + smoke + InstructCoder + GSM8K; attention backend comparison; DSpark draft-length sweep |
 | `scripts/gsm8k_eval.py`, `scripts/score_gsm8k.py` | GSM8K (1319, 0-shot, greedy) eval and scorer |
 | `scripts/test_aiter_relu2.py` | Standalone AITER kernel check against a dequantized bf16 reference |
 | `results/` | Raw `vllm bench serve` JSON and per-question GSM8K results |
@@ -23,21 +25,37 @@ Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1
 # 1. Image: vllm/vllm-openai-rocm:nightly-217c2e30e... + PR #71117 + patches/ (Python-only overlay)
 TAG=vllm-rocm-ergo:aiter docker/build.sh
 
-# 2. Weights (626 GB, not gated)
+# 2. Weights (626 GB + 6 GB draft, not gated)
 hf download Amazon-FMR/Ergo --local-dir /data/Ergo
+hf download Amazon-FMR/Ergo-dspark --local-dir /data/Ergo-dspark
 
-# 3. Serve (TP8 attention + EP8 experts), wait, check
-scripts/serve_tep8.sh            # or scripts/serve_dep8.sh
-scripts/wait_ready.sh ergo-tep8
+# 3. Serve the recommended config, wait, check
+MAX_SEQS=256 scripts/serve_recommended.sh   # K=6 draft tokens; K=8 for single users, K=4 above 64 concurrent
+scripts/wait_ready.sh ergo-best
 scripts/smoke.sh
 
-# 4. Throughput sweep and GSM8K
-NAME=ergo-tep8 scripts/bench.sh tep8-1k1k 1 8 32 64
+# 4. Throughput (InstructCoder, real prompts) and GSM8K
+NAME=ergo-best DATASET=instructcoder scripts/bench.sh rec-ic 1 8 32 64
+python3 scripts/summarize.py /data/ergo-results/rec-ic
 docker run --rm --network host -v $PWD:/w --entrypoint python3 vllm-rocm-ergo:aiter \
     /w/scripts/gsm8k_eval.py --out /w/gsm8k.jsonl
 ```
 
-Both serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment; extra arguments go to `vllm serve`.
+`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `serve_recommended.sh` also `K`, `ATTN`, `DRAFT` and `DRAFT_ATTN`; extra arguments go to `vllm serve`.
+
+The recommended config, spelled out:
+
+```bash
+vllm serve /data/Ergo --served-model-name Amazon-FMR/Ergo \
+  --tensor-parallel-size 8 --enable-expert-parallel --moe-backend aiter \
+  --attention-backend ROCM_AITER_FA \
+  --kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window \
+  --speculative-config '{"method":"dspark","model":"/data/Ergo-dspark","num_speculative_tokens":6,"draft_sample_method":"probabilistic","rejection_sample_method":"block","attention_backend":"TRITON_ATTN"}' \
+  --max-model-len 65536 --max-num-seqs 256 --max-num-batched-tokens 8192 \
+  --enable-prefix-caching --async-scheduling \
+  --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo
+# env: VLLM_ROCM_USE_AITER=1
+```
 
 ## Findings
 
@@ -73,11 +91,90 @@ The patch:
 - **EP correctness bug:** `FusedMoE` built AITER's 0/1 expert mask only for gated activations. For ReLU² under EP, AITER then indexed the rank's 32 local experts with global ids 0–255 and returned garbage. The mask is now built for `relu2_no_mul` too.
 - **Ergo norm-scale bug:** under AITER, `RoutedExperts.expert_map` returns the 0/1 mask, not the −1/local-slot map. Ergo used it to place and select the per-expert norm scales, so it now uses `_expert_map`.
 
+### The default attention backend is slow at long context: use `ROCM_AITER_FA`
+
+vLLM picks `ROCM_ATTN` for Ergo. Its fast ROCm paged-attention kernel isn't used here, so decode falls back to a Triton kernel launched on a `(num_seqs, num_kv_heads)` grid. With one KV head per GPU after TP8, a single-user decode is **one program per layer**, scanning the whole context. At 16K context, decode takes 55 ms per token.
+
+TP8+EP8, no speculative decoding, random tokens, 256 output tokens (`scripts/attn_sweep.sh`):
+
+| Backend | 1K in, c=1 TPOT | 1K in, c=8 tok/s | 16K in, c=1 TPOT | 16K in, c=8 tok/s |
+|---|---|---|---|---|
+| `ROCM_ATTN` (default) | 14.9 ms | 388 | 55.4 ms | 90 |
+| `TRITON_ATTN` | 11.7 ms | 469 | 13.3 ms | 193 |
+| `ROCM_AITER_UNIFIED_ATTN` | 11.9 ms | 440 | 11.8 ms | 207 |
+| `ROCM_AITER_FA` | 11.9 ms | 454 | 12.2 ms | 205 |
+
+All four gave correct smoke-test answers. `ROCM_AITER_FA` (logged as `FLASH_ATTN`) is about 25% faster than the default at 1K context and 4.5x at 16K.
+
+### FP8 KV cache adds capacity, not speed
+
+`--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window` stores FP8 KV only for the 16 global-attention layers. The 48 sliding-window layers (512-token window) stay bf16. The checkpoint has no KV scales, so the scale is 1.0.
+
+| Backend + FP8 KV | KV capacity | 1K in, c=1 TPOT | 1K in, c=8 tok/s | 16K in, c=1 TPOT | 16K in, c=8 tok/s |
+|---|---|---|---|---|---|
+| `ROCM_AITER_UNIFIED_ATTN` | 19.8M tokens | 12.1 ms | 440 | 12.1 ms | 204 |
+| `ROCM_AITER_FA` | 19.8M tokens | 11.9 ms | 457 | 12.1 ms | 207 |
+| `TRITON_ATTN` | 19.8M tokens | 11.6 ms | 470 | 12.2 ms | 200 |
+
+- Speed is within noise of the bf16 runs. Only 16 of 64 layers hold full-context KV, so decode isn't KV-bandwidth-bound even at 16K.
+- Capacity goes from about 14.2M to 19.8M tokens (+40%).
+- GSM8K with FP8 KV is 97.1% (`TRITON_ATTN`, no speculative decoding).
+
+### DSpark speculative decoding works on ROCm
+
+The recipe's DSpark settings work with two changes:
+- **Drop `--draft-kv-pool`:** it isn't in this build.
+- **Don't pin the draft to `FLASH_ATTN`:** left unset, the draft gets `ROCM_ATTN`. `TRITON_ATTN` is about 3% faster for a single user.
+
+Random tokens make acceptance meaningless, so these runs use InstructCoder prompts (`DATASET=instructcoder`): generation stops at EOS, capped at 1024 tokens (about 800–900 generated on average), with the model's default sampling (temperature 1.0, top_p 0.99). TP8+EP8, total output tok/s:
+
+| Concurrency | No spec, `ROCM_ATTN`, bf16 KV | DSpark k=8, `ROCM_ATTN`, bf16 KV | DSpark k=8, `ROCM_AITER_FA`, FP8 KV, draft `TRITON_ATTN` |
+|---|---|---|---|
+| 1 | 73 | 212 | 258 |
+| 8 | 368 | 932 | 968 |
+| 32 | 1,156 | 2,400 | 2,568 |
+| 64 | 1,873 | 2,846 | 2,741 |
+| Acceptance length | — | 4.2–4.3 | 4.1–4.3 |
+
+The DSpark k=8 column with `ROCM_ATTN` is DSpark's own gain on the old backend: 2.9x for a single user, 1.5x at 64 concurrent requests.
+
+### Draft length: 6 by default
+
+Recommended config (`ROCM_AITER_FA`, FP8 KV, draft on `TRITON_ATTN`), `scripts/k_sweep.sh`, total output tok/s:
+
+| Concurrency | k=4 | k=6 | k=8 |
+|---|---|---|---|
+| 1 | 230 | 246 | **258** |
+| 8 | 962 | **1,011** | 968 |
+| 32 | 2,636 | **2,736** | 2,568 |
+| 64 | **3,689** | 3,537 | 2,741 |
+| Acceptance length | 3.4 | 4.0 | 4.2–4.3 |
+
+- k=6 is within 5% of the best at every concurrency and the best at 8 and 32.
+- k=8 is best for a single user (268 tok/s per user) but drops to 2.7K tok/s at 64: 64 requests × 9 verified tokens per step makes the batch compute-bound.
+- k=4 is best at 64 concurrent requests.
+
+### Above 64 concurrent requests
+
+Same config with `MAX_SEQS=256` (`--max-num-seqs 256`), total output tok/s (per user):
+
+| Concurrency | k=4 | k=6 | Mean TTFT |
+|---|---|---|---|
+| 64 | 3,556 (64) | 3,451 (62) | 0.6 s |
+| 128 | 4,387 (39) | **4,550** (41) | 0.9–1.0 s |
+| 256 | **7,033** (32) | 6,492 (30) | 1.5–1.6 s |
+
+- At 64 these match the `--max-num-seqs 64` runs within a few percent, so the higher limit costs nothing at lower load.
+- TP8+EP8 reaches 7.0K tok/s (880 per GPU) at 256 concurrent requests with k=4, still 32 tok/s per user.
+- KV capacity is 12.1M tokens with the draft model loaded, so these points are far from KV-bound.
+
 ## Results
 
-8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling`, bf16 KV cache, no speculative decoding. Random dataset, 1024 in / 1024 out, `--ignore-eos`, 4x concurrency prompts (min 8).
+8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second round.
 
-### TP8 + EP8 vs DP8 + EP8 (AITER experts)
+### First round: TP8 + EP8 vs DP8 + EP8 (AITER experts)
+
+Default attention backend (`ROCM_ATTN`), bf16 KV cache, no speculative decoding. Random dataset, 1024 in / 1024 out, `--ignore-eos`.
 
 | Concurrency | TP8+EP8 tok/s (per GPU) | TP8+EP8 TTFT / TPOT | DP8+EP8 tok/s (per GPU) | DP8+EP8 TTFT / TPOT |
 |---|---|---|---|---|
@@ -97,18 +194,22 @@ The patch:
 
 | Eval | Config | Result |
 |---|---|---|
-| GSM8K, 1319, 0-shot chat, greedy | TP8+EP8, AITER | **1277/1319 = 96.8%**, 0 truncated, 374 completion tokens on average |
-| Chat + reasoning parser, tool call (`ergo` parsers), code generation | TP8+EP8 and DP8+EP8, AITER | correct |
+| GSM8K, 1319, 0-shot chat, greedy | TP8+EP8, AITER MoE, `ROCM_ATTN`, bf16 KV | **1277/1319 = 96.8%**, 0 truncated, 374 completion tokens on average |
+| GSM8K | + `TRITON_ATTN`, FP8 KV | **1281/1319 = 97.1%**, 0 truncated |
+| GSM8K | `ROCM_AITER_FA`, FP8 KV, DSpark k=8 (draft `ROCM_ATTN`) | **1279/1319 = 97.0%**, 0 truncated |
+| GSM8K | Recommended: `ROCM_AITER_FA`, FP8 KV, DSpark k=6 (draft `TRITON_ATTN`) | **1281/1319 = 97.1%**, 0 truncated |
+| Chat + reasoning parser, tool call (`ergo` parsers), code generation | Every config above, all attention backends, and DP8+EP8 | correct |
 
-Per-question GSM8K output is in `results/gsm8k_tep8_aiter.jsonl`. The misses checked are ordinary arithmetic or reasoning slips, not malformed output.
+Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are ordinary arithmetic or reasoning slips, not malformed output.
 
 ## Differences from the B300 recipe, and what's not done
 
 - **MoE activations are bf16.** The B300 reference rounds the MXFP4/MXFP8 experts' activations to MXFP8 (`qat_activation_key=kMxfp8Dynamic`). AITER's gate-only ReLU² kernel is only generated for bf16 activations, so the experts run `[w=mxfp4, a=none]`.
-- **Attention backend is `ROCM_ATTN`** (the recipe uses FlashInfer/TRT-LLM attention).
+- **Attention backend is `ROCM_AITER_FA`** for the target and `TRITON_ATTN` for the DSpark draft. The recipe uses FlashInfer/TRT-LLM attention and `FLASH_ATTN` for the draft.
+- **No `--draft-kv-pool`, batch-sharded sampling or balanced decode.** These aren't in this build.
 - **Python frontend.** The recipe uses `VLLM_USE_RUST_FRONTEND=1`; the Rust parts of PR #71117 are not in this image.
-- **Not tested yet:** DSpark speculative decoding (`Amazon-FMR/Ergo-dspark`; the recipe sets the draft's `attention_backend` to `FLASH_ATTN`), FP8 KV cache (`--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window`), batch-sharded sampling, `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node.
-- **Not tuned:** AITER ran its default MoE configs for these shapes, and TP8+EP8 hasn't been swept past 64 concurrent requests.
+- **Not tested yet:** DP8+EP8 with the new attention backend and DSpark, `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node.
+- **Not tuned:** AITER ran its default MoE configs for these shapes.
 
 ## Versions
 
