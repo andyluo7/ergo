@@ -13,7 +13,11 @@ git clone -q --filter=blob:none --no-checkout https://github.com/vllm-project/vl
 cd "$WORK/vllm"
 git fetch -q origin pull/71117/head "$BASE_SHA"
 git checkout -q "$PR_SHA"
-git apply "$HERE"/patches/*.patch
+# One at a time: given several patches, `git apply` checks each against the
+# original tree, so a later patch to the same file would not apply.
+for p in "$HERE"/patches/*.patch; do
+  git apply "$p"
+done
 
 mkdir -p "$WORK/ctx"
 # Working tree vs the nightly's commit: the PR's and the patch's Python files.

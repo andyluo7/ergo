@@ -2,13 +2,13 @@
 
 Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T-total / 55B-active MoE, MXFP4 experts) on 8x AMD Instinct MI350X with vLLM, using the [B300 vLLM recipe](https://recipes.vllm.ai/Amazon-FMR/Ergo?hardware=b300&frontend=rust) as the reference.
 
-**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8, with the MoE on AITER's native MXFP4 kernels. The recommended config (TP8+EP8, AITER attention, FP8 KV, DSpark) reaches **254 tok/s for a single user**, **3.5K tok/s at 64 concurrent requests** and **6.5–7.0K tok/s at 256** on InstructCoder, with **97.1% on GSM8K**. At 1 and 64 concurrent requests that's 3.4x and 1.9x the first working config.
+**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8, with the MoE on AITER's native MXFP4 kernels. The recommended config (TP8+EP8, AITER attention, FP8 KV, DSpark) reaches **~245 tok/s for a single user**, **3.7K tok/s at 64 concurrent requests** and **7.1K tok/s at 256** on InstructCoder, with **97.2% on GSM8K**. At 1 and 64 concurrent requests that's 3.3x and 2.0x the first working config.
 
 ## What's here
 
 | Path | Contents |
 |---|---|
-| `patches/0001-...patch` | vLLM patch on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117) that runs Ergo's experts on AITER |
+| `patches/0001-...patch`, `patches/0002-...patch` | vLLM patches on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117): run Ergo's experts on AITER; then do it without expanding the input |
 | `docker/build.sh`, `docker/Dockerfile` | Builds the image from public sources: ROCm nightly + PR #71117 + the patch |
 | `scripts/serve_recommended.sh` | Launch the recommended config (TP8+EP8, `ROCM_AITER_FA`, FP8 KV, DSpark) |
 | `scripts/serve_tep8.sh`, `scripts/serve_dep8.sh` | Launch plain TP8+EP8 or DP8+EP8 |
@@ -16,7 +16,8 @@ Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1
 | `scripts/bench.sh`, `scripts/summarize.py` | `vllm bench serve` sweep (random tokens, or InstructCoder for speculative decoding) and a one-line-per-point summary |
 | `scripts/run_config.sh`, `scripts/attn_sweep.sh`, `scripts/k_sweep.sh` | The experiment drivers behind the results: launch + smoke + InstructCoder + GSM8K; attention backend comparison; DSpark draft-length sweep |
 | `scripts/gsm8k_eval.py`, `scripts/score_gsm8k.py` | GSM8K (1319, 0-shot, greedy) eval and scorer |
-| `scripts/test_aiter_relu2.py`, `scripts/bench_moe_blockm.py` | Standalone AITER kernel check against a dequantized bf16 reference; per-route overhead and `block_m` microbenchmark |
+| `scripts/test_aiter_relu2.py`, `scripts/test_moe_split.py`, `scripts/bench_moe_blockm.py` | Standalone AITER kernel checks: against a dequantized bf16 reference; split vs expanding path; per-route overhead and `block_m` |
+| `scripts/ab_images.sh` | Same config on several images: InstructCoder sweep, 8K-input prefill probe, GSM8K |
 | `results/` | Raw `vllm bench serve` JSON and per-question GSM8K results |
 
 ## Quick start
@@ -56,6 +57,8 @@ vllm serve /data/Ergo --served-model-name Amazon-FMR/Ergo \
   --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo
 # env: VLLM_ROCM_USE_AITER=1
 ```
+
+Keep `--attention-backend ROCM_AITER_FA` and the draft's `"attention_backend":"TRITON_ATTN"`. Without them vLLM picks `ROCM_ATTN` for Ergo, which decodes about 4.5x slower at 16K context. The B300 recipe's FlashInfer / `FLASH_ATTN` choices are CUDA-only. To check, the startup log's `Backends selected` table should list the target's 64 attention layers as `FLASH_ATTN`, which is how `ROCM_AITER_FA` reports itself.
 
 ## Findings
 
@@ -185,9 +188,44 @@ Same config with `MAX_SEQS=256` (`--max-num-seqs 256`), total output tok/s (per 
 - KV capacity is 865K tokens per rank (6.9M total) vs 12.1M on TP8+EP8, because DP8 replicates the attention weights.
 - GSM8K 97.6% (`results/gsm8k_dep8-rec-k4.jsonl`).
 
-### MoE kernel: decode is near-optimal, prefill pays for the route expansion
+### Split-stage MoE: no input expansion (`patches/0002`)
 
-`scripts/bench_moe_blockm.py`, one GPU, Ergo's per-rank shapes, ms per MoE layer. "Per-route" is what the patch runs, including the copy that expands the input to one row per route. "bmN" is per-route with CK-Tile `block_m` forced to N, excluding the copy.
+The first patch got per-route rows by copying the input once per route (up to 1 GB per layer at 8K tokens) and running AITER's `fused_moe` at top-1. `patches/0002` runs the two CK-Tile stages itself instead:
+- **Stage 1** runs on the original `[T, H]` input with the usual top-8 sort and writes the `[T, 8, I]` activations.
+- **Stage 2** runs on those activations re-sorted as T×8 top-1 rows, so it writes each route's row instead of summing them.
+- **`block_m`** is 16 below 2K routes, 32 below 8K and 64 above, from the microbenchmark below.
+
+The old expanding path remains as the fallback for padding, bias, pre-quantized inputs and DP-dispatched token counts.
+
+Standalone, one GPU, Ergo's per-rank shapes (`scripts/test_moe_split.py`): the split path's output is **bitwise identical** to the expanding path on every local route, and routes to other ranks stay zero.
+
+| Tokens (routes) | Expanding path ms | Split path ms | Speedup |
+|---|---|---|---|
+| 1 (8) | 0.134 | 0.095 | 1.41x |
+| 64 (512) | 0.239 | 0.230 | 1.04x |
+| 448 (3,584) | 0.375 | 0.288 | 1.30x |
+| 1,024 (8,192) | 0.549 | 0.385 | 1.43x |
+| 4,096 (32,768) | 1.382 | 0.899 | 1.54x |
+| 8,192 (65,536) | 2.548 | 1.591 | 1.60x |
+
+End to end, recommended config (k=6, `MAX_SEQS=256`), same session, `scripts/ab_images.sh`:
+
+| Workload | Expanding path (patch 0001) | Split path (0001 + 0002) | Change |
+|---|---|---|---|
+| 8K-token prompts, c=1: TTFT / input tok/s | 521 ms / 13.4K | 451 ms / 15.4K | −13% / +14% |
+| 8K-token prompts, c=4 | 805 ms / 28.7K | 719 ms / 31.8K | −11% / +11% |
+| 8K-token prompts, c=16 | 3.74 s / 22.7K | 3.05 s / 26.1K | −19% / +15% |
+| InstructCoder c=1 tok/s | 241 | 243 | same |
+| InstructCoder c=8 | 976 | 974 | same |
+| InstructCoder c=64 | 3,576 | 3,722 | +4% |
+| InstructCoder c=256: tok/s / TTFT | 6,343 / 1.87 s | **7,066** / 1.60 s | +11% / −15% |
+| GSM8K | 97.1% | 97.2% | same |
+
+Prefill gets 11–19% faster and high-concurrency decode up to 11%. Single-user decode is unchanged because the MoE is a small part of that step. The other tables in Findings were measured with patch 0001 only.
+
+### MoE kernel microbenchmark
+
+Measured before patch 0002. `scripts/bench_moe_blockm.py`, one GPU, Ergo's per-rank shapes, ms per MoE layer. "Per-route" is patch 0001's path, including the copy that expands the input to one row per route. "bmN" is per-route with CK-Tile `block_m` forced to N, excluding the copy.
 
 | Tokens (routes) | Native top-k=8 | Per-route | Overhead | bm16 | bm32 | bm64 |
 |---|---|---|---|---|---|---|
@@ -199,7 +237,7 @@ Same config with `MAX_SEQS=256` (`--max-num-seqs 256`), total output tok/s (per 
 | 8,192 (65,536) | 1.861 | 2.608 | 1.40x | 2.951 | 1.984 | 1.657 |
 
 - During decode (448 tokens is c=64 with k=6), the per-route overhead is within ~10% and AITER's `block_m` heuristic is at or near the best, so tuning has little left to give.
-- At prefill sizes, the expanded input copy (up to 1 GB per layer at 8K tokens) makes the MoE 1.3–1.4x slower than AITER's native call. Running the two stages directly, with top-8 sorting for stage 1 and top-1 sorting for stage 2, would remove the copy. With `block_m=64` from ~8K routes, that would be ~1.6x faster than now at 8K tokens.
+- At prefill sizes, the expanded input copy made the MoE 1.3–1.4x slower than AITER's native call. Patch 0002 removes it.
 - `block_m=128` isn't supported by the CK-Tile dispatcher. AITER's tuned-config CSV can't select the CK-Tile ReLU² stage 1, and FlyDSL has no ReLU² MoE kernel, so `block_m` is the only tuning knob.
 
 ## Results
@@ -244,7 +282,6 @@ Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are 
 - **No `--draft-kv-pool`, batch-sharded sampling or balanced decode.** These aren't in this build.
 - **Python frontend.** The recipe uses `VLLM_USE_RUST_FRONTEND=1`; the Rust parts of PR #71117 are not in this image.
 - **Not tested yet:** `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node.
-- **Prefill MoE copy:** the per-route expansion copies the input once per route; see the MoE kernel section.
 
 ## Versions
 
