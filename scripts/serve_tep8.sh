@@ -12,6 +12,7 @@ docker rm -f "$NAME" 2>/dev/null
 docker run -d --name "$NAME" --network host --ipc host --shm-size 64g \
   --device /dev/kfd --device /dev/dri --group-add video --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
   -v "$DATA:$DATA" -e VLLM_ENGINE_READY_TIMEOUT_S=3600 -e VLLM_ROCM_USE_AITER=1 \
+  -e VLLM_USE_RUST_FRONTEND="${RUST_FRONTEND:-0}" \
   --entrypoint vllm "$IMG" serve "$MODEL" --served-model-name Amazon-FMR/Ergo --port "$PORT" \
   --tensor-parallel-size 8 --enable-expert-parallel \
   --moe-backend "${MOE_BACKEND:-aiter}" \

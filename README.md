@@ -50,7 +50,7 @@ docker run --rm --network host -v $PWD:/w --entrypoint python3 vllm-rocm-ergo:ai
     /w/scripts/gsm8k_eval.py --out /w/gsm8k.jsonl
 ```
 
-`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `serve_dep8.sh` also `FUSED_EP`, `serve_recommended.sh` also `LAYOUT`, `K`, `ATTN`, `ADAPTIVE`, `DRAFT`, `DRAFT_ATTN` and `SPEC_EXTRA`; extra arguments go to `vllm serve`.
+`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `RUST_FRONTEND` (needs a Rust frontend with Ergo support, see below), `serve_dep8.sh` also `FUSED_EP`, `serve_recommended.sh` also `LAYOUT`, `K`, `ATTN`, `ADAPTIVE`, `DRAFT`, `DRAFT_ATTN` and `SPEC_EXTRA`; extra arguments go to `vllm serve`.
 
 The recommended config, spelled out:
 
@@ -413,7 +413,7 @@ Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are 
 - **Attention backend is `ROCM_AITER_UNIFIED_ATTN`** for the target and `TRITON_ATTN` for the DSpark draft. The recipe uses FlashInfer/TRT-LLM attention and `FLASH_ATTN` for the draft.
 - **Draft KV stays bf16.** The draft's five layers use a sliding window, so `--kv-cache-dtype-skip-layers sliding_window` keeps them bf16. Quantizing them too (`docs/experiment_fp8_draft_kv.diff`) collapsed acceptance to 1.09.
 - **No `--draft-kv-pool` or balanced decode.** These aren't in this build. `--enable-batch-sharded-sampling` is, but measured no gain here.
-- **Python frontend.** The recipe uses `VLLM_USE_RUST_FRONTEND=1`; the Rust parts of PR #71117 are not in this image.
+- **Python frontend.** The recipe uses `VLLM_USE_RUST_FRONTEND=1`. The ROCm nightly ships the Rust frontend binary (`vllm/vllm-rs`), but built without PR #71117's Rust parts: it has no Ergo tokenizer or `ergo` tool/reasoning parsers, and with `RUST_FRONTEND=1` (passed by the serve scripts) the server stops at startup with `invalid OpenAI frontend configuration`. Using it needs `vllm-rs` built from the PR's source.
 - **Not tested yet:** `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node, agentic multi-turn benchmarks (SemiAnalysis AgentX) with prefix caching.
 
 ## Versions
