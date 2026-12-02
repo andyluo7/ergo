@@ -21,7 +21,7 @@ Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1
 | `scripts/gsm8k_eval.py`, `scripts/score_gsm8k.py` | GSM8K (1319, 0-shot, greedy) eval and scorer |
 | `scripts/flag_sweep.sh`, `scripts/flag_sweep2.sh`, `scripts/final_sweep.sh` | Third-round drivers: spec-decode and sampling flags, unified attention and adaptive verification, sequence-parallel MoE, long context |
 | `scripts/prof_run.sh`, `scripts/analyze_trace.py` | Torch-profiler window of steady decode and a per-bucket kernel-time / GPU-idle summary |
-| `scripts/test_aiter_relu2.py`, `scripts/test_moe_split.py`, `scripts/test_moe_w4a8.py`, `scripts/test_route_map.py`, `scripts/bench_moe_blockm.py` | Standalone checks: AITER kernel vs a dequantized bf16 reference; split vs expanding path; MXFP8 activations vs an MXFP8 reference; the one-launch route map; per-route overhead and `block_m` |
+| `scripts/test_aiter_relu2.py`, `scripts/test_moe_split.py`, `scripts/test_moe_w4a8.py`, `scripts/test_route_map.py`, `scripts/bench_moe_blockm.py`, `scripts/aiter_a8w4_bm64_repro.py` | Standalone checks: AITER kernel vs a dequantized bf16 reference; split vs expanding path; MXFP8 activations vs an MXFP8 reference; the one-launch route map; per-route overhead and `block_m`; the a8w4 `block_m=64` bug (ROCm/aiter#9099) |
 | `scripts/ab_images.sh` | Same config on several images: InstructCoder sweep, 8K-input prefill probe, GSM8K |
 | `docs/aiter_requests.md` | What AITER would need to close the gap, how the amd-kernels FlyDSL kernels cover it, and the a8w4 `block_m=64` bug |
 | `results/` | Raw `vllm bench serve` JSON, per-question GSM8K results, profile summaries |
