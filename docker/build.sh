@@ -18,11 +18,12 @@ git checkout -q "$PR_SHA"
 for p in "$HERE"/patches/*.patch; do
   git apply "$p"
 done
+git add -A vllm  # files a patch creates are untracked: stage them so the diff below lists them
 
 mkdir -p "$WORK/ctx"
 # Working tree vs the nightly's commit: the PR's and the patch's Python files.
-git diff --name-only --diff-filter=AMR "$BASE_SHA" -- vllm | tar -cf - -T - | tar -xf - -C "$WORK/ctx"
-if [ -n "$(git diff --name-only --diff-filter=D "$BASE_SHA" -- vllm)" ]; then
+git diff --cached --name-only --diff-filter=AMR "$BASE_SHA" -- vllm | tar -cf - -T - | tar -xf - -C "$WORK/ctx"
+if [ -n "$(git diff --cached --name-only --diff-filter=D "$BASE_SHA" -- vllm)" ]; then
   echo "files deleted since the nightly; extend the Dockerfile to remove them" >&2
   exit 1
 fi

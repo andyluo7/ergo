@@ -2,14 +2,17 @@
 
 Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T-total / 55B-active MoE, MXFP4 experts) on 8x AMD Instinct MI350X with vLLM, using the [B300 vLLM recipe](https://recipes.vllm.ai/Amazon-FMR/Ergo?hardware=b300&frontend=rust) as the reference.
 
-**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8, with the MoE on AITER's native MXFP4 kernels. The recommended config (TP8+EP8, AITER unified attention, FP8 KV, DSpark with adaptive verification, patches 0001–0004) reaches **240 tok/s for a single user**, **4.7K tok/s at 64 concurrent requests** and **8.1K tok/s at 256** on InstructCoder, with **97.0% on GSM8K**. At 1 and 64 concurrent requests that's 3.3x and 2.5x the first working config.
+**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8. The MoE runs on FlyDSL kernels from [amd-kernels](https://github.com/andyluo7/amd-kernels/tree/ergo-relu2-norm-moe) (patch 0005): the ReLU² experts with the per-expert output norm in one launch, and for DP8+EP8 a comm-fused expert-parallel layer, the ROCm counterpart of DeepGEMM MegaMoE. With AITER unified attention, FP8 KV and DSpark with adaptive verification:
+- **TP8+EP8** (best at low concurrency): **280 tok/s for a single user**, 5.3K tok/s at 64 concurrent requests, 8.7K at 256.
+- **DP8+EP8 with the fused EP layer** (best from 64 concurrent requests): **11.8K tok/s at 256** and **16.3K at 512**, 1.37x TP8+EP8 at 256 and 1.73x the same image without the fused layer at 512.
+- GSM8K 97.4–97.5% on both.
 
 ## What's here
 
 | Path | Contents |
 |---|---|
-| `patches/0001`–`0004` | vLLM patches on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117): run Ergo's experts on AITER; without expanding the input; MXFP8 activations for mid-size calls; per-route bookkeeping in one launch |
-| `docker/build.sh`, `docker/Dockerfile` | Builds the image from public sources: ROCm nightly + PR #71117 + the patches |
+| `patches/0001`–`0005` | vLLM patches on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117): run Ergo's experts on AITER; without expanding the input; MXFP8 activations for mid-size calls; per-route bookkeeping in one launch; amd-kernels MoE (fused per-expert norm, opt-in fused EP) |
+| `docker/build.sh`, `docker/Dockerfile` | Builds the image from public sources: ROCm nightly + PR #71117 + the patches + amd-kernels (pinned commit) |
 | `scripts/serve_recommended.sh` | Launch the recommended config (TP8+EP8 or DP8+EP8, `ROCM_AITER_UNIFIED_ATTN`, FP8 KV, DSpark k=8 with adaptive verification) |
 | `scripts/serve_tep8.sh`, `scripts/serve_dep8.sh` | Launch plain TP8+EP8 or DP8+EP8 |
 | `scripts/wait_ready.sh`, `scripts/smoke.sh` | Wait for the server; chat/reasoning, tool-call, code, and decode-timing checks |
@@ -20,7 +23,7 @@ Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1
 | `scripts/prof_run.sh`, `scripts/analyze_trace.py` | Torch-profiler window of steady decode and a per-bucket kernel-time / GPU-idle summary |
 | `scripts/test_aiter_relu2.py`, `scripts/test_moe_split.py`, `scripts/test_moe_w4a8.py`, `scripts/test_route_map.py`, `scripts/bench_moe_blockm.py` | Standalone checks: AITER kernel vs a dequantized bf16 reference; split vs expanding path; MXFP8 activations vs an MXFP8 reference; the one-launch route map; per-route overhead and `block_m` |
 | `scripts/ab_images.sh` | Same config on several images: InstructCoder sweep, 8K-input prefill probe, GSM8K |
-| `docs/aiter_requests.md` | What AITER would need to close the gap, and the a8w4 `block_m=64` bug |
+| `docs/aiter_requests.md` | What AITER would need to close the gap, how the amd-kernels FlyDSL kernels cover it, and the a8w4 `block_m=64` bug |
 | `results/` | Raw `vllm bench serve` JSON, per-question GSM8K results, profile summaries |
 
 ## Quick start
@@ -34,7 +37,9 @@ hf download Amazon-FMR/Ergo --local-dir /data/Ergo
 hf download Amazon-FMR/Ergo-dspark --local-dir /data/Ergo-dspark
 
 # 3. Serve the recommended config, wait, check
-MAX_SEQS=256 scripts/serve_recommended.sh   # TP8+EP8; LAYOUT=dep8 MAX_SEQS=64 for DP8+EP8
+MAX_SEQS=256 scripts/serve_recommended.sh   # TP8+EP8 (latency)
+# or, for throughput from ~64 concurrent requests: DP8+EP8 with the fused EP layer
+# LAYOUT=dep8 FUSED_EP=1 MAX_SEQS=64 scripts/serve_recommended.sh
 scripts/wait_ready.sh ergo-best
 scripts/smoke.sh
 
@@ -45,7 +50,7 @@ docker run --rm --network host -v $PWD:/w --entrypoint python3 vllm-rocm-ergo:ai
     /w/scripts/gsm8k_eval.py --out /w/gsm8k.jsonl
 ```
 
-`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `serve_recommended.sh` also `LAYOUT`, `K`, `ATTN`, `ADAPTIVE`, `DRAFT`, `DRAFT_ATTN` and `SPEC_EXTRA`; extra arguments go to `vllm serve`.
+`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `serve_dep8.sh` also `FUSED_EP`, `serve_recommended.sh` also `LAYOUT`, `K`, `ATTN`, `ADAPTIVE`, `DRAFT`, `DRAFT_ATTN` and `SPEC_EXTRA`; extra arguments go to `vllm serve`.
 
 The recommended config, spelled out:
 
@@ -62,7 +67,7 @@ vllm serve /data/Ergo --served-model-name Amazon-FMR/Ergo \
 ```
 
 Variants:
-- For peak throughput on DP8+EP8 (`--data-parallel-size 8`, `--max-num-seqs 64` per rank), use `"num_speculative_tokens":4` without adaptive verification: 10.1K tok/s at 512 concurrent vs 8.9K with the default.
+- For throughput, DP8+EP8 (`--data-parallel-size 8`, `--max-num-seqs 64` per rank) with `VLLM_ROCM_ERGO_FUSED_EP=1`: the routed experts run as one fused expert-parallel kernel per layer on decode steps. 16.3K tok/s at 512 concurrent requests, against 9.5K without it (and 10.1K with fixed k=4, the previous best).
 - `--attention-backend ROCM_AITER_FA` is within a few percent at low concurrency but can't run adaptive verification.
 
 Keep the attention backends explicit. Without `--attention-backend`, vLLM picks `ROCM_ATTN` for Ergo, which decodes about 4.5x slower at 16K context. The B300 recipe's FlashInfer / `FLASH_ATTN` choices are CUDA-only. To check, the startup log's `Backends selected` table should list the target's 64 attention layers as `ROCM_AITER_UNIFIED_ATTN` and the draft's 5 as `TRITON_ATTN`.
@@ -325,6 +330,41 @@ End to end, same session (recommended config, InstructCoder tok/s, `scripts/ab_i
 
 At 512, adaptive verification trims the acceptance length to 2.3, against 3.5 for fixed k=4, so peak-throughput DP8 serving should keep fixed k=4. TP8+EP8 with the final config (8,133 tok/s at 256) stays ahead of DP8 up to 256 concurrent requests.
 
+### FlyDSL MoE kernels from amd-kernels (`patches/0005`)
+
+AITER can't fuse Ergo's per-expert output norm or run a comm-fused ReLU² MoE (`docs/aiter_requests.md`), so these are FlyDSL kernels in a branch of [Inferact/amd-kernels](https://github.com/Inferact/amd-kernels), [andyluo7/amd-kernels@ergo-relu2-norm-moe](https://github.com/andyluo7/amd-kernels/tree/ergo-relu2-norm-moe), installed by the Dockerfile at a pinned commit:
+
+- `moe/mxfp4_relu2_norm_h8192_i4096_e32_top8`: one rank's ReLU² MXFP4 experts with each expert's output RMSNorm and the route weights in the combine. GEMM1, GEMM2 and the combine run in one launch after the sort, on vLLM's AITER-shuffled weights with MXFP8 activations. It replaces the split AITER stages, the route map and the Triton finalize for calls up to 1,024 tokens, 13–55% faster from 1 to 1,024 tokens (uniform routing). Used automatically when amd-kernels is installed.
+- `moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8`: DP + EP in one launch per layer. Each rank dispatches its tokens to the expert owners over xGMI, computes the experts, and returns unreduced route rows with square-sum partials per column tile. The token's own rank then applies the per-expert norm and the route weights. That's 1.08–2.34x over all-gather + experts + reduce-scatter at 1 to 1,024 tokens per rank. Opt in with `VLLM_ROCM_ERGO_FUSED_EP=1` on DP = EP (2, 4 or 8 ranks). It runs on steps where every rank has at most 1,024 tokens, which covers decode. Larger prefill steps keep the all-gather path, where AITER's large-batch kernels are faster than 1,024-token fused chunks.
+
+Both match a torch reference (cosine >= 0.99999) and are bitwise repeatable.
+
+**TP8+EP8**, recommended flags, same node and session (`results/final-v6-*` vs `final-v4b-*`), total output tok/s:
+
+| Concurrency | patches 0001–0005 | 0001–0004 | Gain |
+|---|---|---|---|
+| 1 | **280** | 248 | +13% |
+| 8 | **1,274** | 1,175 | +8% |
+| 64 | **5,270** | 4,744 | +11% |
+| 256 | **8,665** | 8,111 | +7% |
+| GSM8K | 97.5% | 97.2% | same |
+| 8K-input TTFT c=1 / 4 / 16 | 444 / 617 / 3,140 ms | 446 / 596 / 3,096 ms | same |
+
+**DP8+EP8**, `LAYOUT=dep8 MAX_SEQS=64`, same image with and without the fused EP layer (`results/dep8-v7-fused-*`, `dep8-v6-staged-*`), total output tok/s (acceptance length):
+
+| Concurrency | `FUSED_EP=1` | `FUSED_EP=0` | Gain | TP8+EP8 (above) |
+|---|---|---|---|---|
+| 1 | 186 (4.03) | 141 (3.79) | +32% | **280** |
+| 64 | **5,391** (4.17) | 4,064 (4.20) | +33% | 5,270 |
+| 256 | **11,849** (3.80) | 7,266 (2.93) | +63% | 8,665 |
+| 512 | **16,320** (3.54) | 9,456 (2.27) | +73% | — |
+| GSM8K | 97.4% | 97.3% | same | 97.5% |
+| 8K-input TTFT c=1 / 4 / 16 | 741 / 1,522 / 4,134 ms | 806 / 1,740 / 4,139 ms | same or better | 444 / 617 / 3,140 ms |
+
+- With the cheaper MoE step, adaptive verification keeps more draft tokens at high concurrency (acceptance length 3.5 vs 2.3 at 512), which adds to the gain.
+- A first version ran prefill steps through the fused kernel in 1,024-token chunks too. TTFT got worse (1,176 / 3,040 / 6,565 ms, `results/dep8-v6-fused-*`), so prefill now stays on the all-gather path.
+- DP8+EP8 with the fused layer is now the throughput config from 64 concurrent requests. TP8+EP8 keeps the lower single-user latency (3.5 ms vs 5.2 ms per output token) and TTFT.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.
@@ -358,15 +398,17 @@ Default attention backend (`ROCM_ATTN`), bf16 KV cache, no speculative decoding.
 | GSM8K | Same flags on DP8+EP8, DSpark k=4 | **1287/1319 = 97.6%**, 0 truncated |
 | GSM8K | `ROCM_AITER_UNIFIED_ATTN`, DSpark k=8 adaptive, patches 0001–0002 | **1280/1319 = 97.0%**, 0 truncated |
 | GSM8K | + MXFP8 activations (0003) | **1278/1319 = 96.9%**, 1282/1319 = 97.2% in a rerun |
-| GSM8K | **Recommended: + one-launch bookkeeping (0004)** | **1280/1319 = 97.0%**, 0 truncated |
+| GSM8K | + one-launch bookkeeping (0004) | **1280/1319 = 97.0%**, 0 truncated |
+| GSM8K | **Recommended: + amd-kernels MoE (0005), TP8+EP8** | **1286/1319 = 97.5%**, 0 truncated |
+| GSM8K | **0005 on DP8+EP8 with the fused EP layer** | **1285/1319 = 97.4%**, 1 truncated |
 | Chat + reasoning parser, tool call (`ergo` parsers), code generation | Every config above, all attention backends, and DP8+EP8 | correct |
 
 Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are ordinary arithmetic or reasoning slips, not malformed output.
 
 ## Differences from the B300 recipe, and what's not done
 
-- **MoE activations:** MXFP8, as in the reference, for calls of 512 to 16K routes (patch 0003); bf16 below and above, where MXFP8 doesn't pay on these kernels. The startup log still lists the experts as `[w=mxfp4, a=none]` because the switch happens inside the experts kernel.
-- **No fused communication MoE.** The B300 stacks run DeepGEMM MegaMoE (dispatch, ReLU² experts, per-expert norm and combine in one kernel). AITER has no ReLU² variant of its comm-fused MoE; see `docs/aiter_requests.md`.
+- **MoE activations:** MXFP8, as in the reference, in the amd-kernels kernels (up to 1,024 tokens per call, patch 0005) and for the AITER path's calls of 512 to 16K routes (patch 0003); the AITER path stays bf16 below and above that range. The startup log still lists the experts as `[w=mxfp4, a=none]` because the switch happens inside the experts kernel.
+- **Fused communication MoE from amd-kernels, not AITER.** The B300 stacks run DeepGEMM MegaMoE (dispatch, ReLU² experts, per-expert norm and combine in one kernel). AITER has no ReLU² variant of its comm-fused MoE, so DP8+EP8 uses the FlyDSL fused EP layer from amd-kernels (patch 0005, opt-in) on decode steps. Its tile table is still DeepSeek-V4's, not retuned for Ergo's shapes.
 - **Attention backend is `ROCM_AITER_UNIFIED_ATTN`** for the target and `TRITON_ATTN` for the DSpark draft. The recipe uses FlashInfer/TRT-LLM attention and `FLASH_ATTN` for the draft.
 - **Draft KV stays bf16.** The draft's five layers use a sliding window, so `--kv-cache-dtype-skip-layers sliding_window` keeps them bf16. Quantizing them too (`docs/experiment_fp8_draft_kv.diff`) collapsed acceptance to 1.09.
 - **No `--draft-kv-pool` or balanced decode.** These aren't in this build. `--enable-batch-sharded-sampling` is, but measured no gain here.
@@ -380,4 +422,5 @@ Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are 
 | Base image | `vllm/vllm-openai-rocm:nightly-217c2e30eac02c272966b9606c5f3368fd4d08a2` |
 | vLLM PR | [#71117](https://github.com/vllm-project/vllm/pull/71117) at `e21ff01bf2d822c6a9d176f733b168febc5549f3` |
 | AITER | `amd-aiter 0.1.29.post1` (in the base image) |
+| amd-kernels | [andyluo7/amd-kernels](https://github.com/andyluo7/amd-kernels/tree/ergo-relu2-norm-moe) at `c0b6f557728efe3795b9c4d772f68daa64fe7a1d` |
 | Model | `Amazon-FMR/Ergo` at `5700ec7df58ec686f71aff5705e640c03aa530f9` |
