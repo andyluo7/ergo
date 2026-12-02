@@ -8,15 +8,15 @@ close the gap to the B300 stacks (DeepGEMM MegaMoE in vLLM and SGLang).
 
 ## Status: covered by FlyDSL kernels in amd-kernels
 
-Two FlyDSL packages in [andyluo7/amd-kernels](https://github.com/andyluo7/amd-kernels/tree/ergo-relu2-norm-moe)
-(a branch of Inferact/amd-kernels) cover these requests without AITER changes. `patches/0005` wires both into vLLM.
+Two FlyDSL packages in [andyluo7/amd-kernels](https://github.com/andyluo7/amd-kernels/tree/pr-ergo-fused-ep)
+(upstream PRs Inferact/amd-kernels#30 and #31) cover these requests without AITER changes. `patches/0005` wires both into vLLM.
 
 | Request | Status |
 |---|---|
 | 1. Per-route stage-2 output | Not needed: `moe/mxfp4_relu2_norm_h8192_i4096_e32_top8` keeps the unweighted route rows on chip and normalizes them in the same launch. |
 | 2. Per-expert norm in the finalize | Done in that package: GEMM1, GEMM2 and the normalizing combine run in one launch after the sort. 13-55% faster than the split AITER path plus the Triton finalize, uniform routing, 1 to 1,024 tokens. |
-| 3. Comm-fused EP MoE | Done: `moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8`. Dispatch, ReLU² experts, per-expert norm and combine in one launch per layer over xGMI IPC. 1.08-2.34x over all-gather + experts + reduce-scatter. Opt in with `VLLM_ROCM_ERGO_FUSED_EP=1` (DP = EP), used on decode steps. DP8+EP8 end to end: 16.3K tok/s at 512 concurrent requests vs 9.5K without it, GSM8K unchanged. |
-| 4. Tunability | FlyDSL tile tables (`host.DISPATCH`) with a sweep script. The single-rank table is tuned on MI350X; the fused EP one still uses DeepSeek-V4's tiers. |
+| 3. Comm-fused EP MoE | Done: `moe/fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8`. Dispatch, ReLU² experts, per-expert norm and combine in one launch per layer over xGMI IPC. 1.16-2.76x over all-gather + experts + reduce-scatter. Opt in with `VLLM_ROCM_ERGO_FUSED_EP=1` (DP = EP), used on decode steps. DP8+EP8 end to end: 17.5K tok/s at 512 concurrent requests vs 9.5K without it, GSM8K unchanged. |
+| 4. Tunability | FlyDSL tile tables (`host.DISPATCH`) with a sweep script each (`sweep_dispatch.py`); both tuned on MI350X for Ergo's shapes. |
 | 5. a8w4 `block_m=64` bug | Bypassed (the FlyDSL kernels do not use CK-Tile). The AITER bug is still open. |
 | 6. MXFP8 activations for ReLU² | Done: both packages take bf16 rows and quantize them to MXFP8 in the routing launch, as the reference does. |
 

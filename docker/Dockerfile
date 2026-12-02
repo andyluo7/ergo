@@ -3,9 +3,9 @@ FROM ${BASE}
 
 # FlyDSL MoE kernels used by patch 0005 (Ergo's ReLU² experts with the per-expert
 # norm fused, and the opt-in fused expert-parallel layer): amd-kernels with the
-# Ergo packages (andyluo7/amd-kernels, branch ergo-relu2-norm-moe). FlyDSL, AITER
+# Ergo packages (andyluo7/amd-kernels, branch pr-ergo-fused-ep; Inferact/amd-kernels#30, #31). FlyDSL, AITER
 # and torch come from the base image.
-ARG AMD_KERNELS_SHA=c0b6f557728efe3795b9c4d772f68daa64fe7a1d
+ARG AMD_KERNELS_SHA=1a3889b2bf399c34fd5e34a23ebc8c1c9c6ce0c1
 RUN PIP_CONSTRAINT= pip install -q --no-deps \
       "amd-kernels @ git+https://github.com/andyluo7/amd-kernels@${AMD_KERNELS_SHA}" && \
     python3 -c "import amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8, \
