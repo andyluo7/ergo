@@ -12,6 +12,11 @@ docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/nu
 "$HERE/wait_ready.sh" "$NAME" || exit 1
 docker logs "$NAME" 2>&1 | grep -E "Worker_(TP0|DP0)_" | grep -E "  attention |  moe " | sed "s/.*utils.py:[0-9]*\] //"
 docker logs "$NAME" 2>&1 | grep -m1 "GPU KV cache size" | sed "s/.*GPU KV/GPU KV/"
+if docker logs "$NAME" 2>&1 | grep -q "split AITER stages"; then
+  echo "MoE: split AITER stages"
+else
+  echo "MoE: expanding path"
+fi
 "$HERE/smoke.sh" 2>&1 | grep -E "^CONTENT|^TOOL|decode" | cut -c1-120
 # shellcheck disable=SC2086
 DATASET=instructcoder MIN_PROMPTS=16 "$HERE/bench.sh" "$TAG-ic" ${CONCS:-1 8 32 64} >/dev/null 2>&1

@@ -1,0 +1,34 @@
+kernels=203197 span=1593.7 ms busy=1567.4 ms idle=1.6% kernel_sum=1585.5 ms
+  moe                   610.66 ms   38.5%
+  norm_elementwise      384.95 ms   24.3%
+  gemm                  298.74 ms   18.8%
+  communication         139.01 ms    8.8%
+  other                  74.33 ms    4.7%
+  attention              68.14 ms    4.3%
+  sampling                9.70 ms    0.6%
+top 25 kernels:
+    427.28 ms  26.9%  _ZN7ck_tile6kentryILi2ENS_15MoeFlatmmKernelINS_33GemmSpatiallyLocalTilePartitionerINS_13TileGemmShapeINS_8sequ
+     77.44 ms   4.9%  void wvSplitKrc_<__hip_bfloat16, 64, 16, 4, 8, 1, 16, 1, 1, 1>(int, int, int, int, int, int, __hip_bfloat16 co
+     74.65 ms   4.7%  _ZN5aiter32lamportAllReduceTwoShotWaveSplitIDF16bLi8EEEvPKT_PS1_NS_12LamportPeersEPjii.kd
+     72.47 ms   4.6%  _residual_norm_kernel.kd
+     55.27 ms   3.5%  _expert_rmsnorm_weighted_sum_kernel.kd
+     49.83 ms   3.1%  _ZN5aiter25lamportAllReduceWaveSplitIDF16bLi8EEEvPKT_PS1_NS_12LamportPeersEPjii.kd
+     45.17 ms   2.8%  void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::masked_fill_kernel(at::Te
+     38.46 ms   2.4%  void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P23<aiter::MoeSortingProblemMp<int, float
+     38.24 ms   2.4%  void wvSplitK_hf_sml_<__hip_bfloat16, 64, 2, 16, 8, 2, 4>(int, int, int, int, int, int, __hip_bfloat16 const*,
+     38.14 ms   2.4%  Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT16x16x512_MI16x16x1_SN_LDSB1_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_A
+     37.86 ms   2.4%  _unified_attention_gluon_kernel.kd
+     36.78 ms   2.3%  void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P0_v2<aiter::MoeSortingProblemMp<int, flo
+     36.57 ms   2.3%  void aiter::topk_reg_kernel<float, 4, true, false, true, false, float>(float*, float const*, float*, int*, uns
+     31.81 ms   2.0%  __amd_rocclr_copyBuffer.kd
+     25.83 ms   1.6%  void at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native::index_kernel_impl<a
+     24.29 ms   1.5%  hgemm_bf16_t16x64x128x4_kst4_w1x4x1_gm0_bias0_lnt_pft_0.kd
+     23.77 ms   1.5%  triton_poi_fused_as_strided_clone_0.kd
+     23.44 ms   1.5%  void at::native::vectorized_elementwise_kernel<4, at::native::compare_scalar_kernel<int>(at::TensorIteratorBas
+     23.18 ms   1.5%  void at::native::elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::direct_copy_
+     22.59 ms   1.4%  void (anonymous namespace)::elementwise_kernel_with_index_grid_stride<int, at::native::arange_cuda_out(c10::Sc
+     22.03 ms   1.4%  void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at::T
+     21.67 ms   1.4%  void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<int, int, bool, at::native::(anony
+     21.40 ms   1.3%  void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<float>, std::array<char*, 1ul> >(int
+     21.40 ms   1.3%  void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native::b
+     21.07 ms   1.3%  triton_poi_fused__to_copy_pow_relu_rocm_unquantized_gemm_1.kd

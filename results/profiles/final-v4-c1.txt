@@ -1,0 +1,34 @@
+kernels=170844 span=1525.5 ms busy=1493.3 ms idle=2.1% kernel_sum=1517.3 ms
+  moe                   673.83 ms   44.4%
+  gemm                  324.31 ms   21.4%
+  norm_elementwise      179.36 ms   11.8%
+  communication         149.64 ms    9.9%
+  other                 105.26 ms    6.9%
+  attention              74.43 ms    4.9%
+  sampling               10.47 ms    0.7%
+top 25 kernels:
+    473.76 ms  31.2%  _ZN7ck_tile6kentryILi2ENS_15MoeFlatmmKernelINS_33GemmSpatiallyLocalTilePartitionerINS_13TileGemmShapeINS_8sequ
+     89.17 ms   5.9%  void wvSplitKrc_<__hip_bfloat16, 64, 16, 4, 8, 1, 16, 1, 1, 1>(int, int, int, int, int, int, __hip_bfloat16 co
+     85.87 ms   5.7%  _ZN5aiter32lamportAllReduceTwoShotWaveSplitIDF16bLi8EEEvPKT_PS1_NS_12LamportPeersEPjii.kd
+     78.58 ms   5.2%  _residual_norm_kernel.kd
+     61.72 ms   4.1%  _expert_rmsnorm_weighted_sum_kernel.kd
+     46.42 ms   3.1%  _ZN5aiter25lamportAllReduceWaveSplitIDF16bLi8EEEvPKT_PS1_NS_12LamportPeersEPjii.kd
+     44.22 ms   2.9%  Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT16x16x512_MI16x16x1_SN_LDSB1_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_A
+     42.44 ms   2.8%  void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P23<aiter::MoeSortingProblemMp<int, float
+     41.73 ms   2.8%  _unified_attention_gluon_kernel.kd
+     40.98 ms   2.7%  void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P0_v2<aiter::MoeSortingProblemMp<int, flo
+     39.20 ms   2.6%  void aiter::topk_reg_kernel<float, 4, true, false, true, false, float>(float*, float const*, float*, int*, uns
+     36.81 ms   2.4%  void wvSplitK_hf_sml_<__hip_bfloat16, 64, 2, 16, 8, 2, 4>(int, int, int, int, int, int, __hip_bfloat16 const*,
+     27.94 ms   1.8%  hgemm_bf16_t16x64x128x4_kst4_w1x4x1_gm0_bias0_lnt_pft_0.kd
+     26.05 ms   1.7%  triton_poi_fused_as_strided_clone_0.kd
+     24.88 ms   1.6%  _route_major_permute_map_kernel.kd
+     23.56 ms   1.6%  void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native::b
+     22.77 ms   1.5%  triton_poi_fused__to_copy_pow_relu_rocm_unquantized_gemm_1.kd
+     20.43 ms   1.3%  _qk_norm_rope_kernel.kd
+     19.26 ms   1.3%  void vllm::reshape_and_cache_flash_kernel<__hip_bfloat16, __hip_bfloat16, (vllm::Fp8KVCacheDataType)0>(__hip_b
+     17.79 ms   1.2%  reduce_segments_num_query_heads_8_TILE_SIZE_64_HEAD_SIZE_128_V_HEAD_SIZE_128_NUM_SEGMENTS_PER_SEQ_16_SEGMENT_B
+     15.41 ms   1.0%  Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT256x16x64_MI16x16x1_SN_LDSB1_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_A
+     15.03 ms   1.0%  void aiter::opus_moe_sorting_entry<aiter::MoeSortingKernel<aiter::MoeSortingProblemEx<int, float, 1, true, tru
+     12.92 ms   0.9%  Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT16x16x128_MI16x16x1_SN_LDSB0_AFC0_AG0_AGGSUA0_AGNTAB0_AFEM1_A
+     11.75 ms   0.8%  void wvSplitK_hf_sml_<__hip_bfloat16, 64, 1, 16, 8, 4, 4>(int, int, int, int, int, int, __hip_bfloat16 const*,
+     10.87 ms   0.7%  __amd_rocclr_copyBuffer.kd

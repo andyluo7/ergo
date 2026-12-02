@@ -1,0 +1,31 @@
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index ea94117928..a6dda13e6b 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -434,6 +434,7 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
+     # Only when set, so the draft keeps a KV cache layout the target shares.
+     ("attention_backend", "attention_config", "backend"),
+     ("kv_cache_dtype", "cache_config", "cache_dtype"),
++    ("kv_cache_dtype_skip_layers", "cache_config", "kv_cache_dtype_skip_layers"),
+ )
+ 
+ 
+@@ -513,6 +514,10 @@ class SpeculativeConfig:
+     """KV cache dtype for the draft model. When `None`, the draft inherits the
+     target model's `--kv-cache-dtype`. Custom dtypes registered by platform
+     backends are accepted."""
++    kv_cache_dtype_skip_layers: list[str] | None = None
++    """`--kv-cache-dtype-skip-layers` for the draft model. When `None`, the draft
++    inherits the target model's. `[]` quantizes every draft layer, e.g. a
++    sliding-window draft whose target skips its sliding-window layers."""
+     max_model_len: int | None = Field(default=None, ge=1)
+     """The maximum model length of the draft model. Used when testing the
+     ability to skip speculation for some sequences."""
+@@ -731,6 +736,7 @@ class SpeculativeConfig:
+             "moe_backend",
+             "attention_backend",
+             "kv_cache_dtype",
++            "kv_cache_dtype_skip_layers",
+             "max_model_len",
+             "revision",
+             "code_revision",
