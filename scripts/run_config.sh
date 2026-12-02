@@ -10,7 +10,7 @@ TAG=${TAG:-tep8-recommended}
 docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/null
 "$HERE/serve_recommended.sh" "$@" >/dev/null
 "$HERE/wait_ready.sh" "$NAME" || exit 1
-docker logs "$NAME" 2>&1 | grep "TP0" | grep -E "  attention |  moe " | sed "s/.*utils.py:[0-9]*\] //"
+docker logs "$NAME" 2>&1 | grep -E "Worker_(TP0|DP0)_" | grep -E "  attention |  moe " | sed "s/.*utils.py:[0-9]*\] //"
 docker logs "$NAME" 2>&1 | grep -m1 "GPU KV cache size" | sed "s/.*GPU KV/GPU KV/"
 "$HERE/smoke.sh" 2>&1 | grep -E "^CONTENT|^TOOL|decode" | cut -c1-120
 # shellcheck disable=SC2086

@@ -16,7 +16,7 @@ Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1
 | `scripts/bench.sh`, `scripts/summarize.py` | `vllm bench serve` sweep (random tokens, or InstructCoder for speculative decoding) and a one-line-per-point summary |
 | `scripts/run_config.sh`, `scripts/attn_sweep.sh`, `scripts/k_sweep.sh` | The experiment drivers behind the results: launch + smoke + InstructCoder + GSM8K; attention backend comparison; DSpark draft-length sweep |
 | `scripts/gsm8k_eval.py`, `scripts/score_gsm8k.py` | GSM8K (1319, 0-shot, greedy) eval and scorer |
-| `scripts/test_aiter_relu2.py` | Standalone AITER kernel check against a dequantized bf16 reference |
+| `scripts/test_aiter_relu2.py`, `scripts/bench_moe_blockm.py` | Standalone AITER kernel check against a dequantized bf16 reference; per-route overhead and `block_m` microbenchmark |
 | `results/` | Raw `vllm bench serve` JSON and per-question GSM8K results |
 
 ## Quick start
@@ -168,6 +168,40 @@ Same config with `MAX_SEQS=256` (`--max-num-seqs 256`), total output tok/s (per 
 - TP8+EP8 reaches 7.0K tok/s (880 per GPU) at 256 concurrent requests with k=4, still 32 tok/s per user.
 - KV capacity is 12.1M tokens with the draft model loaded, so these points are far from KV-bound.
 
+### DP8 + EP8 with the same flags
+
+`LAYOUT=dep8 K=4 MAX_SEQS=64` (64 requests per rank, 512 total), total output tok/s (per user), vs TP8+EP8 at k=4:
+
+| Concurrency | DP8+EP8 | TP8+EP8 |
+|---|---|---|
+| 1 | 111 (115) | 230 (236) |
+| 8 | 480 (71) | 962 (142) |
+| 64 | 2,683 (50) | 3,556 (64) |
+| 256 | 6,311 (28) | **7,033** (32) |
+| 512 | **10,087** (22.5) | — |
+
+- Up to 256 concurrent requests TP8+EP8 is better: about 2x per user at low load and 11% more throughput at 256.
+- DP8+EP8 holds 512 requests and still scales: 10.1K tok/s, 1,261 per GPU.
+- KV capacity is 865K tokens per rank (6.9M total) vs 12.1M on TP8+EP8, because DP8 replicates the attention weights.
+- GSM8K 97.6% (`results/gsm8k_dep8-rec-k4.jsonl`).
+
+### MoE kernel: decode is near-optimal, prefill pays for the route expansion
+
+`scripts/bench_moe_blockm.py`, one GPU, Ergo's per-rank shapes, ms per MoE layer. "Per-route" is what the patch runs, including the copy that expands the input to one row per route. "bmN" is per-route with CK-Tile `block_m` forced to N, excluding the copy.
+
+| Tokens (routes) | Native top-k=8 | Per-route | Overhead | bm16 | bm32 | bm64 |
+|---|---|---|---|---|---|---|
+| 1 (8) | 0.110 | 0.122 | 1.11x | 0.116 | 0.116 | 0.118 |
+| 64 (512) | 0.213 | 0.228 | 1.07x | 0.210 | 0.229 | 0.287 |
+| 448 (3,584) | 0.326 | 0.355 | 1.09x | 0.300 | 0.273 | 0.335 |
+| 1,024 (8,192) | 0.577 | 0.530 | 0.92x | 0.497 | 0.392 | 0.368 |
+| 4,096 (32,768) | 1.105 | 1.402 | 1.27x | 1.560 | 1.090 | 0.956 |
+| 8,192 (65,536) | 1.861 | 2.608 | 1.40x | 2.951 | 1.984 | 1.657 |
+
+- During decode (448 tokens is c=64 with k=6), the per-route overhead is within ~10% and AITER's `block_m` heuristic is at or near the best, so tuning has little left to give.
+- At prefill sizes, the expanded input copy (up to 1 GB per layer at 8K tokens) makes the MoE 1.3–1.4x slower than AITER's native call. Running the two stages directly, with top-8 sorting for stage 1 and top-1 sorting for stage 2, would remove the copy. With `block_m=64` from ~8K routes, that would be ~1.6x faster than now at 8K tokens.
+- `block_m=128` isn't supported by the CK-Tile dispatcher. AITER's tuned-config CSV can't select the CK-Tile ReLU² stage 1, and FlyDSL has no ReLU² MoE kernel, so `block_m` is the only tuning knob.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second round.
@@ -198,6 +232,7 @@ Default attention backend (`ROCM_ATTN`), bf16 KV cache, no speculative decoding.
 | GSM8K | + `TRITON_ATTN`, FP8 KV | **1281/1319 = 97.1%**, 0 truncated |
 | GSM8K | `ROCM_AITER_FA`, FP8 KV, DSpark k=8 (draft `ROCM_ATTN`) | **1279/1319 = 97.0%**, 0 truncated |
 | GSM8K | Recommended: `ROCM_AITER_FA`, FP8 KV, DSpark k=6 (draft `TRITON_ATTN`) | **1281/1319 = 97.1%**, 0 truncated |
+| GSM8K | Same flags on DP8+EP8, DSpark k=4 | **1287/1319 = 97.6%**, 0 truncated |
 | Chat + reasoning parser, tool call (`ergo` parsers), code generation | Every config above, all attention backends, and DP8+EP8 | correct |
 
 Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are ordinary arithmetic or reasoning slips, not malformed output.
@@ -208,8 +243,8 @@ Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are 
 - **Attention backend is `ROCM_AITER_FA`** for the target and `TRITON_ATTN` for the DSpark draft. The recipe uses FlashInfer/TRT-LLM attention and `FLASH_ATTN` for the draft.
 - **No `--draft-kv-pool`, batch-sharded sampling or balanced decode.** These aren't in this build.
 - **Python frontend.** The recipe uses `VLLM_USE_RUST_FRONTEND=1`; the Rust parts of PR #71117 are not in this image.
-- **Not tested yet:** DP8+EP8 with the new attention backend and DSpark, `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node.
-- **Not tuned:** AITER ran its default MoE configs for these shapes.
+- **Not tested yet:** `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node.
+- **Prefill MoE copy:** the per-route expansion copies the input once per route; see the MoE kernel section.
 
 ## Versions
 
