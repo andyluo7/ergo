@@ -2,17 +2,18 @@
 
 Day-0 bring-up of [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T-total / 55B-active MoE, MXFP4 experts) on 8x AMD Instinct MI350X with vLLM, using the [B300 vLLM recipe](https://recipes.vllm.ai/Amazon-FMR/Ergo?hardware=b300&frontend=rust) as the reference.
 
-**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8. The MoE runs on FlyDSL kernels from [amd-kernels](https://github.com/andyluo7/amd-kernels/tree/pr-ergo-fused-ep) (patch 0005; upstream PRs Inferact/amd-kernels#30, #31): the ReLU² experts with the per-expert output norm in one launch, and for DP8+EP8 a comm-fused expert-parallel layer, the ROCm counterpart of DeepGEMM MegaMoE. With AITER unified attention, FP8 KV and DSpark with adaptive verification:
-- **TP8+EP8** (best at low concurrency): **280 tok/s for a single user**, 5.3K tok/s at 64 concurrent requests, 8.7K at 256.
-- **DP8+EP8 with the fused EP layer** (best from 64 concurrent requests): **12.4K tok/s at 256** and **17.5K at 512**, 1.43x TP8+EP8 at 256 and 1.85x the same image without the fused layer at 512.
-- GSM8K 97.5–97.6% on both.
+**Status:** Ergo serves correctly on a single 8x MI350X node with both TP8+EP8 and DP8+EP8. The MoE runs on FlyDSL kernels from [amd-kernels](https://github.com/andyluo7/amd-kernels/tree/ergo-round4) (patches 0005–0006; upstream PRs Inferact/amd-kernels#30, #31): the ReLU² experts with the per-expert output norm in one launch, and for DP8+EP8 a comm-fused expert-parallel layer, the ROCm counterpart of DeepGEMM MegaMoE. The image builds the Rust frontend (`vllm-rs`) from the PR's sources. With AITER unified attention, FP8 KV and DSpark with adaptive verification:
+- **TP8+EP8** (best at low concurrency and long context): **321 tok/s for a single user**, 5.4K tok/s at 64 concurrent requests, 9.0K at 256; 8K-prompt TTFT 409 ms.
+- **DP8+EP8 with the fused EP layer** (best from 64 concurrent requests): **12.9K tok/s at 256** and **17.8K at 512**.
+- GSM8K 97.2–97.5% on both.
 
 ## What's here
 
 | Path | Contents |
 |---|---|
-| `patches/0001`–`0005` | vLLM patches on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117): run Ergo's experts on AITER; without expanding the input; MXFP8 activations for mid-size calls; per-route bookkeeping in one launch; amd-kernels MoE (fused per-expert norm, opt-in fused EP) |
-| `docker/build.sh`, `docker/Dockerfile` | Builds the image from public sources: ROCm nightly + PR #71117 + the patches + amd-kernels (pinned commit) |
+| `patches/0001`–`0006` | vLLM patches on top of [vllm-project/vllm#71117](https://github.com/vllm-project/vllm/pull/71117): run Ergo's experts on AITER; without expanding the input; MXFP8 activations for mid-size calls; per-route bookkeeping in one launch; amd-kernels MoE (fused per-expert norm, opt-in fused EP); expert offset, opt-in FP8 return and TP8 fused all-reduce boundary |
+| `docker/build.sh`, `docker/Dockerfile` | Builds the image from public sources: ROCm nightly + PR #71117 + the patches + amd-kernels (pinned commit) + `vllm-rs` from the PR's Rust sources + the tuned GEMM rows |
+| `configs/ergo_bf16_tuned_gemm_mi350x.csv`, `docker/add_tuned_gemm.py` | AITER bf16 GEMM rows tuned for the TP8 decode projections on MI350X, added at build time (shapes AITER already tunes are skipped) |
 | `scripts/serve_recommended.sh` | Launch the recommended config (TP8+EP8 or DP8+EP8, `ROCM_AITER_UNIFIED_ATTN`, FP8 KV, DSpark k=8 with adaptive verification) |
 | `scripts/serve_tep8.sh`, `scripts/serve_dep8.sh` | Launch plain TP8+EP8 or DP8+EP8 |
 | `scripts/wait_ready.sh`, `scripts/smoke.sh` | Wait for the server; chat/reasoning, tool-call, code, and decode-timing checks |
@@ -37,9 +38,9 @@ hf download Amazon-FMR/Ergo --local-dir /data/Ergo
 hf download Amazon-FMR/Ergo-dspark --local-dir /data/Ergo-dspark
 
 # 3. Serve the recommended config, wait, check
-MAX_SEQS=256 scripts/serve_recommended.sh   # TP8+EP8 (latency)
+RUST_FRONTEND=1 DOCKER_ENV="-e VLLM_ROCM_ERGO_FUSED_AR_NORM=1" MAX_SEQS=256 scripts/serve_recommended.sh   # TP8+EP8 (latency)
 # or, for throughput from ~64 concurrent requests: DP8+EP8 with the fused EP layer
-# LAYOUT=dep8 FUSED_EP=1 MAX_SEQS=64 scripts/serve_recommended.sh
+# RUST_FRONTEND=1 LAYOUT=dep8 FUSED_EP=1 MAX_SEQS=64 scripts/serve_recommended.sh
 scripts/wait_ready.sh ergo-best
 scripts/smoke.sh
 
@@ -50,7 +51,7 @@ docker run --rm --network host -v $PWD:/w --entrypoint python3 vllm-rocm-ergo:ai
     /w/scripts/gsm8k_eval.py --out /w/gsm8k.jsonl
 ```
 
-`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `RUST_FRONTEND` (needs a Rust frontend with Ergo support, see below), `serve_dep8.sh` also `FUSED_EP`, `serve_recommended.sh` also `LAYOUT`, `K`, `ATTN`, `ADAPTIVE`, `DRAFT`, `DRAFT_ATTN` and `SPEC_EXTRA`; extra arguments go to `vllm serve`.
+`scripts/run_config.sh` does steps 3–4 in one go (it first stops any running `ergo-*` container). The serve scripts take `DATA`, `MODEL`, `IMG`, `PORT`, `MAX_LEN`, `MAX_SEQS` and `MOE_BACKEND` from the environment, `RUST_FRONTEND` (needs a Rust frontend with Ergo support, see below), `DOCKER_ENV` (extra `-e NAME=value` flags), `serve_dep8.sh` also `FUSED_EP`, `serve_recommended.sh` also `LAYOUT`, `K`, `ATTN`, `ADAPTIVE`, `DRAFT`, `DRAFT_ATTN` and `SPEC_EXTRA`; extra arguments go to `vllm serve`.
 
 The recommended config, spelled out:
 
@@ -63,11 +64,12 @@ vllm serve /data/Ergo --served-model-name Amazon-FMR/Ergo \
   --max-model-len 65536 --max-num-seqs 256 --max-num-batched-tokens 8192 \
   --enable-prefix-caching --async-scheduling \
   --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo
-# env: VLLM_ROCM_USE_AITER=1
+# env: VLLM_ROCM_USE_AITER=1 VLLM_USE_RUST_FRONTEND=1 VLLM_ROCM_ERGO_FUSED_AR_NORM=1
 ```
 
 Variants:
-- For throughput, DP8+EP8 (`--data-parallel-size 8`, `--max-num-seqs 64` per rank) with `VLLM_ROCM_ERGO_FUSED_EP=1`: the routed experts run as one fused expert-parallel kernel per layer on decode steps. 17.5K tok/s at 512 concurrent requests, against 9.5K without it (and 10.1K with fixed k=4, the previous best).
+- For throughput, DP8+EP8 (`--data-parallel-size 8`, `--max-num-seqs 64` per rank) with `VLLM_ROCM_ERGO_FUSED_EP=1`: the routed experts run as one fused expert-parallel kernel per layer on decode steps. 17.8K tok/s at 512 concurrent requests, against 9.5K without it. Keep k=8 with adaptive verification: with the fused layer it beats fixed k=4 at every concurrency.
+- Long prompts at low concurrency favor TP8+EP8: at 32K tokens, 142 vs 87 tok/s for one request and 413 vs 198 at 8 (DP8 runs a request's attention on one GPU).
 - `--attention-backend ROCM_AITER_FA` is within a few percent at low concurrency but can't run adaptive verification.
 
 Keep the attention backends explicit. Without `--attention-backend`, vLLM picks `ROCM_ATTN` for Ergo, which decodes about 4.5x slower at 16K context. The B300 recipe's FlashInfer / `FLASH_ATTN` choices are CUDA-only. To check, the startup log's `Backends selected` table should list the target's 64 attention layers as `ROCM_AITER_UNIFIED_ATTN` and the draft's 5 as `TRITON_ATTN`.
@@ -366,6 +368,45 @@ Both match a torch reference (cosine >= 0.99999) and are bitwise repeatable.
 - A first version ran prefill steps through the fused kernel in 1,024-token chunks too. TTFT got worse (1,176 / 3,040 / 6,565 ms, `results/dep8-v6-fused-*`), so prefill now stays on the all-gather path.
 - DP8+EP8 with the fused layer is now the throughput config from 64 concurrent requests. TP8+EP8 keeps the lower single-user latency (3.5 ms vs 5.2 ms per output token) and TTFT.
 
+### Fourth round: frontend, profiles, kernels and GEMM tuning (`patches/0006`)
+
+Fresh profiles of the patch-0005 configs set the targets. TP8+EP8 decode at 1 and 64 concurrent requests: the
+single-rank MoE kernel 31–36 % of GPU time, the skinny attention / shared-expert GEMMs 23–25 %, three custom
+all-reduces per layer 10 %, the Triton sublayer boundary 6 %, GPU idle 2.5 %. DP8+EP8 at 256: dense bf16 GEMMs 47 %
+(each rank runs the full projections at about 300 rows) and the fused EP layer 37 %. AITER reported 6 dense GEMM shapes
+untuned at startup. What came of each:
+
+| Change | Result |
+|---|---|
+| **Rust frontend** (`RUST_FRONTEND=1`; `vllm-rs` built from PR #71117, which the nightly's binary lacks) | TP8+EP8 +0–5 % throughput, TTFT 4x lower at 256 concurrent (365 vs 1,466 ms); DP8+EP8 +3–5 % from 256, TTFT 2.4x lower at 256. GSM8K 96.8–97.0 % (greedy outputs differ slightly from the Python frontend's) |
+| **Tuned AITER GEMM rows** for the TP8 projections (79 rows, `configs/`) | TP8+EP8 decode step at 1 concurrent 4 % faster; other concurrencies unchanged |
+| **Fused all-reduce + boundary** (amd-kernels `norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8`, `VLLM_ROCM_ERGO_FUSED_AR_NORM=1`) on the post-FFN boundary, up to 144 rows | Kernel 1.06–1.48x over the two custom all-reduces + Triton boundary; TP8+EP8 decode step 3 % faster at 1 concurrent, ~1 % elsewhere. The post-attention boundary (one input) only matches the stock pair, so it keeps the stock path |
+| Expert offset (the single-rank kernel takes the router's global ids) | One launch less per layer; within noise end to end |
+| FP8 return in the fused EP layer (`FUSED_EP_FP8=1`) | Kernel 2–6 % faster from 128 tokens per rank, slower below 64; left opt-in |
+| Fixed k=4 on DP8+EP8 with the fused layer | Slower than adaptive k=8 at 64 / 256 / 512 (5,010 / 11,849 / 17,203 vs 5,627 / 12,432 / 17,459) |
+| Single-rank tile table at the DP8 decode token counts | Already the fastest at 9–1,024 tokens |
+
+Final configs (Rust frontend, tuned rows, fused post-FFN boundary on TP8+EP8; `results/tep8-v13-*`, `dep8-v13-*`),
+total output tok/s, vs the end of the previous round (`final-v6-*`, `dep8-v9-fused-ic` / `dep8-v8-fused-ic`):
+
+| Concurrency | TP8+EP8 | before | DP8+EP8 (fused EP) | before |
+|---|---|---|---|---|
+| 1 | **321** | 280 | 186 | 186 |
+| 8 | **1,353** | 1,274 | — | — |
+| 64 | **5,372** | 5,270 | 5,464 | 5,627 |
+| 256 | 9,007 | 8,665 | **12,867** | 12,432 |
+| 512 | — | — | **17,784** | 17,459 |
+| GSM8K | 97.5 % | 97.5 % | 97.2 % | 97.6 % |
+| 8K-input TTFT c=1 / 4 / 16 | 409 / 592 / 3,041 ms | 444 / 617 / 3,140 ms | 658 / 1,480 / 3,609 ms | 756 / 1,686 / 3,860 ms |
+
+Long context (random prompts, 512 output tokens, `results/long-*`): TP8+EP8 142 tok/s for one 32K-token request
+(5.5 ms TPOT, 810 ms TTFT) and 413 at 8; DP8+EP8 87 and 198.
+
+Not done: tuning the DP8 projections (10240 x 8192, 8192 x 8192): AITER's tuner spends about 5 min per shape and GPU
+on FlyDSL candidates, and without them (asm, skinny, hipBLASLt only) its picks are slower than the default Triton
+kernel the DP8 profile shows. The single-rank MoE kernel above 1,024 tokens (prefill) needs a multi-workgroup sort;
+fused EP for prefill awaits the prefill-size fused EP of Inferact/amd-kernels#29.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.
@@ -402,6 +443,8 @@ Default attention backend (`ROCM_ATTN`), bf16 KV cache, no speculative decoding.
 | GSM8K | + one-launch bookkeeping (0004) | **1280/1319 = 97.0%**, 0 truncated |
 | GSM8K | **Recommended: + amd-kernels MoE (0005), TP8+EP8** | **1286/1319 = 97.5%**, 0 truncated |
 | GSM8K | **0005 on DP8+EP8 with the fused EP layer** | **1287/1319 = 97.6%**, 0 truncated |
+| GSM8K | **Round 4: TP8+EP8, Rust frontend, tuned GEMMs, fused post-FFN boundary** | **1286/1319 = 97.5%**, 0 truncated |
+| GSM8K | **Round 4: DP8+EP8 fused EP, Rust frontend** | **1282/1319 = 97.2%**, 0 truncated |
 | Chat + reasoning parser, tool call (`ergo` parsers), code generation | Every config above, all attention backends, and DP8+EP8 | correct |
 
 Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are ordinary arithmetic or reasoning slips, not malformed output.
@@ -413,8 +456,8 @@ Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are 
 - **Attention backend is `ROCM_AITER_UNIFIED_ATTN`** for the target and `TRITON_ATTN` for the DSpark draft. The recipe uses FlashInfer/TRT-LLM attention and `FLASH_ATTN` for the draft.
 - **Draft KV stays bf16.** The draft's five layers use a sliding window, so `--kv-cache-dtype-skip-layers sliding_window` keeps them bf16. Quantizing them too (`docs/experiment_fp8_draft_kv.diff`) collapsed acceptance to 1.09.
 - **No `--draft-kv-pool` or balanced decode.** These aren't in this build. `--enable-batch-sharded-sampling` is, but measured no gain here.
-- **Python frontend.** The recipe uses `VLLM_USE_RUST_FRONTEND=1`. The ROCm nightly ships the Rust frontend binary (`vllm/vllm-rs`), but built without PR #71117's Rust parts: it has no Ergo tokenizer or `ergo` tool/reasoning parsers, and with `RUST_FRONTEND=1` (passed by the serve scripts) the server stops at startup with `invalid OpenAI frontend configuration`. Using it needs `vllm-rs` built from the PR's source.
-- **Not tested yet:** `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X, multi-node, agentic multi-turn benchmarks (SemiAnalysis AgentX) with prefix caching.
+- **Rust frontend built from the PR.** The ROCm nightly ships `vllm/vllm-rs` without PR #71117's Rust parts (no Ergo renderer, tokenizer or `ergo` parsers: `VLLM_USE_RUST_FRONTEND=1` stops at startup with `invalid OpenAI frontend configuration`), so the image builds it from the PR's sources. Greedy GSM8K outputs differ slightly from the Python frontend's (96.8–97.5 % across runs).
+- **Not tested yet:** `Ergo-mxfp8` / `Ergo-bf16` checkpoints, MI355X (the tile tables and GEMM rows are tuned on MI350X), multi-node, agentic multi-turn benchmarks (SemiAnalysis AgentX) with prefix caching.
 
 ## Versions
 
@@ -423,5 +466,6 @@ Per-question GSM8K output is in `results/gsm8k_*.jsonl`. The misses checked are 
 | Base image | `vllm/vllm-openai-rocm:nightly-217c2e30eac02c272966b9606c5f3368fd4d08a2` |
 | vLLM PR | [#71117](https://github.com/vllm-project/vllm/pull/71117) at `e21ff01bf2d822c6a9d176f733b168febc5549f3` |
 | AITER | `amd-aiter 0.1.29.post1` (in the base image) |
-| amd-kernels | [andyluo7/amd-kernels](https://github.com/andyluo7/amd-kernels/tree/pr-ergo-fused-ep) at `1a3889b2bf399c34fd5e34a23ebc8c1c9c6ce0c1` (Inferact/amd-kernels#30, #31) |
+| amd-kernels | [andyluo7/amd-kernels](https://github.com/andyluo7/amd-kernels/tree/ergo-round4) at `a42ab35d6e09a23a851aed097d21d982e81b7380` (Inferact/amd-kernels#30, #31 plus the round-4 kernels) |
+| Rust frontend | `vllm-rs` built from the PR's `rust/` at the PR commit above (toolchain from its `rust-toolchain.toml`) |
 | Model | `Amazon-FMR/Ergo` at `5700ec7df58ec686f71aff5705e640c03aa530f9` |

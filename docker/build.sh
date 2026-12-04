@@ -27,6 +27,10 @@ if [ -n "$(git diff --cached --name-only --diff-filter=D "$BASE_SHA" -- vllm)" ]
   echo "files deleted since the nightly; extend the Dockerfile to remove them" >&2
   exit 1
 fi
+# The Rust frontend (vllm-rs) sources of the PR: its Ergo renderer, tokenizer and parsers are not in the nightly's
+# prebuilt binary.
+cp -r rust rust-toolchain.toml "$WORK/ctx/"
+cp "$HERE/configs/ergo_bf16_tuned_gemm_mi350x.csv" "$HERE/docker/add_tuned_gemm.py" "$WORK/ctx/"
 cp "$HERE/docker/Dockerfile" "$WORK/ctx/"
 docker build --build-arg BASE="vllm/vllm-openai-rocm:nightly-$BASE_SHA" -t "$TAG" "$WORK/ctx"
 echo "built $TAG"
