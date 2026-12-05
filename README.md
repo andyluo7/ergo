@@ -407,6 +407,12 @@ on FlyDSL candidates, and without them (asm, skinny, hipBLASLt only) its picks a
 kernel the DP8 profile shows. The single-rank MoE kernel above 1,024 tokens (prefill) needs a multi-workgroup sort;
 fused EP for prefill awaits the prefill-size fused EP of Inferact/amd-kernels#29.
 
+### Fifth round: SemiAnalysis AgentX (`patches/0007`–`0009`, in progress)
+
+See [`agentx/`](agentx/README.md). Patch 0007 removes the Triton compiles that hit while serving. Patch 0008 runs the
+DSpark draft's non-causal attention split-K (540 → 40 µs per layer at 128K context). Patch 0009 speeds up the router.
+AgentX at 8 concurrent sessions goes from 289 to 365 output tok/s, and per-user interactivity from 221 to 284 tok/s.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.

@@ -1,0 +1,1 @@
+agentx-tep8-v16-mbt8192-c64    out=1187 tok/s in=171705 tok/s req=1679 err=0.0% TTFT p50/p90/p99=415/5118/72882 ms ITL p50/p99=21.85/124.2 ms intvty p50=46 e2e p50/p99=8.8/207.7 s prefix_hit=0.880 (theory 0.967) AL=4.28 preempt=0

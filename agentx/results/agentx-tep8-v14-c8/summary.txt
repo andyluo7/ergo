@@ -1,0 +1,1 @@
+agentx-tep8-v14-c8             out=302 tok/s in=41403 tok/s req=381 err=0.0% TTFT p50/p90/p99=146/726/2856 ms ITL p50/p99=4.55/28.4 ms intvty p50=219 e2e p50/p99=1.7/54.2 s prefix_hit=0.927 (theory 0.978) AL=4.28 preempt=0

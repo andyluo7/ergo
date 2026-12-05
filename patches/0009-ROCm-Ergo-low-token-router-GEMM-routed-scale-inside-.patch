@@ -1,0 +1,72 @@
+From 8521e0e75e3360acfecd8d09b2800d2fbd16ee49 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Sat, 5 Dec 2026 17:10:35 +1100
+Subject: [PATCH] [ROCm] Ergo: low-token router GEMM, routed scale inside
+ AITER's biased top-k
+
+- ErgoMoE: router logits through fp32_router_gemm_dispatch on ROCm (the
+  gfx950 low-token kernel up to 32 tokens, torch.mm above): 11 -> 5.3 us
+  per layer at a 9-token verify step.
+- fused_topk_bias: pass routed_scaling_factor to biased_grouped_topk, which
+  applies it after the renormalization, instead of a separate multiply.
+
+Decode at 128K context, one request: +6.6% steps per second (MI350X,
+TP8+EP8, k=8). Same expert ids as before; weights within 1e-7.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../fused_moe/router/fused_topk_bias_router.py     |  4 ++--
+ vllm/models/ergo/nvidia/moe.py                     | 14 +++++++++++---
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py b/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py
+index 9595006210..f44b848b10 100644
+--- a/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py
++++ b/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py
+@@ -274,9 +274,9 @@ def fused_topk_bias(
+                 num_expert_group=num_expert_group,
+                 topk_group=num_expert_group,
+                 need_renorm=renormalize,
++                # In the kernel, after the renormalization: one launch less.
++                routed_scaling_factor=routed_scaling_factor,
+             )
+-            if routed_scaling_factor != 1.0:
+-                topk_weights *= routed_scaling_factor
+             return topk_weights, topk_ids
+ 
+     if (
+diff --git a/vllm/models/ergo/nvidia/moe.py b/vllm/models/ergo/nvidia/moe.py
+index 162c7a5bbb..f706a4dec2 100644
+--- a/vllm/models/ergo/nvidia/moe.py
++++ b/vllm/models/ergo/nvidia/moe.py
+@@ -23,6 +23,8 @@ from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
+ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
++# Registers torch.ops.vllm.fp32_router_gemm_dispatch.
++from vllm.model_executor.layers.fused_moe.router import gate_linear  # noqa: F401
+ from vllm.model_executor.layers.fused_moe.router.base_router import (
+     get_moe_padding_mask,
+ )
+@@ -402,9 +404,15 @@ class ErgoMoE(nn.Module):
+         shared = self._shared_expert(x)
+         num_tokens = x.shape[0]
+         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
+-        router_logits = torch.mm(
+-            routed_input, self.gate_kernel.t(), out_dtype=torch.float32
+-        )
++        if current_platform.is_rocm():
++            # The low-token gfx950 kernel at decode sizes, torch.mm above.
++            router_logits = torch.ops.vllm.fp32_router_gemm_dispatch(
++                routed_input, self.gate_kernel, False
++            )
++        else:
++            router_logits = torch.mm(
++                routed_input, self.gate_kernel.t(), out_dtype=torch.float32
++            )
+         if self.use_fused_ep:
+             routed = torch.ops.vllm.ergo_fused_ep_moe(
+                 routed_input, router_logits, self.prefix
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,1 @@
+agentx-tep8-warm-c8            out=290 tok/s in=40692 tok/s req=372 err=0.0% TTFT p50/p90/p99=148/757/3813 ms ITL p50/p99=4.45/40.5 ms intvty p50=224 e2e p50/p99=1.7/50.2 s prefix_hit=0.927 (theory 0.979) AL=4.28 preempt=0

@@ -3,6 +3,8 @@
 # start an InstructCoder load at each concurrency, wait past the prefill burst, record a
 # short torch-profiler window, then bucket rank 0's kernels with analyze_trace.py.
 # usage: TAG=rec-k6 [CONCS="1 64"] scripts/prof_run.sh [extra serve args]
+# DATASET=random (with ISL/OSL, see bench.sh) profiles long-context decode; WARM_S must then
+# cover the prefill.
 HERE=$(cd "$(dirname "$0")" && pwd)
 export DATA=${DATA:-/data} NAME=${NAME:-ergo-best}
 export RESULTS=${RESULTS:-$DATA/ergo-results}
@@ -14,10 +16,10 @@ docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/nu
   --profiler-config "{\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/raw\",\"torch_profiler_with_stack\":false}" \
   "$@" >/dev/null
 "$HERE/wait_ready.sh" "$NAME" || exit 1
-DATASET=instructcoder MIN_PROMPTS=4 "$HERE/bench.sh" "prof-$TAG-warm" 1 >/dev/null 2>&1
+DATASET=${DATASET:-instructcoder} MIN_PROMPTS=4 "$HERE/bench.sh" "prof-$TAG-warm" 1 >/dev/null 2>&1
 for c in ${CONCS:-1 64}; do
   rm -rf "$OUT/raw"
-  DATASET=instructcoder MIN_PROMPTS=$c "$HERE/bench.sh" "prof-$TAG-c$c" "$c" >/dev/null 2>&1 &
+  DATASET=${DATASET:-instructcoder} MIN_PROMPTS=$c "$HERE/bench.sh" "prof-$TAG-c$c" "$c" >/dev/null 2>&1 &
   sleep "${WARM_S:-8}"
   curl -sf -X POST "localhost:${PORT:-8000}/start_profile" >/dev/null
   sleep "${WINDOW_S:-2}"
