@@ -1,0 +1,1 @@
+agentx-tep8-v22-final-c32      out=1040 tok/s in=142760 tok/s req=1483 err=0.0% TTFT p50/p90/p99=198/1058/18069 ms ITL p50/p99=8.15/58.4 ms intvty p50=123 e2e p50/p99=2.6/85.2 s prefix_hit=0.906 (theory 0.965) AL=4.28 preempt=0

@@ -1,0 +1,202 @@
+From 5bbb329e606f8485e46b37619fa0a867841fd687 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Sun, 6 Dec 2026 03:36:22 +1100
+Subject: [PATCH] =?UTF-8?q?moe:=20prefill-size=20calls=20of=20the=20single?=
+ =?UTF-8?q?-rank=20ReLU=C2=B2=20MXFP4=20experts=20(up=20to=2032,767=20toke?=
+ =?UTF-8?q?ns)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Above MAX_TOKENS the entry runs the row quant, a device-side sort (torch,
+no host sync), GEMM1, GEMM2 and the normalizing combine as separate
+launches at block_m 64, so each expert's weights stream once per call
+instead of once per 1,024-token chunk. Bit-identical to the fused launch at
+1,024 tokens.
+
+One MI350X, TP8 + EP8 rank, bf16 rows: 0.97 / 1.34 / 2.14 / 4.54 ms at
+4K / 8K / 16K / 32K tokens (quant, sort and combine included), vs 2.97 ms
+for AITER's two CK-Tile stages alone at 16K.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../host.py                                   | 65 ++++++++++++++++++-
+ .../kernel.py                                 | 17 +++++
+ .../test_experts.py                           | 36 ++++++++++
+ 3 files changed, 115 insertions(+), 3 deletions(-)
+
+diff --git a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
+index 3a50a75..9043d6a 100644
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
+@@ -11,9 +11,15 @@ from amd_kernels.common.tensor_shim import _run_compiled
+ from amd_kernels.warm_up import entry
+ 
+ from .kernel import (E, H, I, NE_MAX, READY_STRIDE, TOPK, compile_combine, compile_experts, compile_gemm1,
+-                     compile_gemm2, compile_sort, max_blocks)
++                     compile_gemm2, compile_quant, compile_sort, max_blocks)
+ 
+ MAX_TOKENS = 1024
++# Prefill-size calls (``MAX_TOKENS`` < n <= ``MAX_CALL_TOKENS``): quant, a device-side sort (torch), GEMM1, GEMM2 and
++# the combine as separate launches. The bound keeps the slot offsets ``n * 8 * 8192`` within 32 bits.
++MAX_CALL_TOKENS = (1 << 31) // (TOPK * H) - 1
++# (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs, GEMM1 ring stages, GEMM2 columns, GEMM2 prefetch, GEMM2
++# ring stages, cached weight loads, waves per workgroup, combine threads); bm 64 measured fastest at 2K-16K tokens
++LARGE_CONFIG = (64, 1, 3, 4, 3, 256, 4, 3, 3, 8, 256)
+ # upper token bound -> (bm, GEMM1 K-waves, GEMM1 prefetch, GEMM1 16-column pairs per wave, GEMM1 ring stages,
+ # GEMM2 columns, GEMM2 prefetch, GEMM2 ring stages, cached weight loads for experts with several blocks (1 GEMM2,
+ # 2 GEMM1, 3 both), waves per workgroup, tokens per combine workgroup);
+@@ -25,7 +31,7 @@ DISPATCH = (
+     (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
+ )
+ SORT_TIERS = (16, 32, 64, 128, 192, 256, 384, 448, 512, 768, MAX_TOKENS)
+-WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}))
++WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH} | {2 * MAX_TOKENS}))
+ 
+ 
+ def config_for(n_tokens: int):
+@@ -169,8 +175,14 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
+     ``[n, 8, 8192]`` (zero where not routed)."""
+     n = x.shape[0]
+     ne = w.n_experts
+-    assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_TOKENS
++    assert x.shape[1] == H and topk_ids.shape == (n, TOPK) and 1 <= n <= MAX_CALL_TOKENS
+     assert norm_scale.shape == (ne, H) and norm_scale.dtype == torch.float32 and norm_scale.is_contiguous()
++    if n > MAX_TOKENS:
++        assert not return_slots
++        if out is None:
++            out = torch.empty((n, H), dtype=torch.bfloat16, device=x.device)
++        assert out.shape == (n, H) and out.dtype == torch.bfloat16 and out.is_contiguous()
++        return _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset)
+     cfg = config_for(n)
+     bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cw = cfg
+     xq, xs, quant = _activation(x, x_scales)
+@@ -199,6 +211,53 @@ def mxfp4_experts(x, x_scales, w: ExpertWeights, topk_weights, topk_ids, norm_sc
+     return out
+ 
+ 
++def sort_rows(topk_ids, topk_weights, block_m, ne=E, expert_offset=0):
++    """``moe_sort``'s outputs for any token count, from device-side torch ops (no host sync): rows of an expert in
++    route order, each expert padded to whole ``block_m`` blocks."""
++    n = topk_ids.shape[0]
++    dev = topk_ids.device
++    flat = topk_ids.reshape(-1).long() - expert_offset
++    key = torch.where((flat >= 0) & (flat < ne), flat, torch.full_like(flat, ne))
++    order = torch.argsort(key, stable=True)
++    sorted_key = key[order]
++    counts = torch.zeros(ne + 1, dtype=torch.long, device=dev).scatter_add_(0, key, torch.ones_like(key))
++    padded = (counts[:ne] + block_m - 1) // block_m * block_m
++    nb = max_blocks(n, block_m, ne)
++    ms = nb * block_m
++    local = sorted_key < ne
++    expert = sorted_key.clamp(max=ne - 1)
++    rank = torch.arange(flat.numel(), device=dev) - (torch.cumsum(counts, 0) - counts)[sorted_key]
++    row = torch.where(local, (torch.cumsum(padded, 0) - padded)[expert] + rank, torch.full_like(rank, ms))
++    ids = torch.full((ms + 1,), n, dtype=torch.int32, device=dev)
++    wts = torch.zeros(ms + 1, dtype=torch.float32, device=dev)
++    ids.scatter_(0, row, ((order // TOPK) | ((order % TOPK) << 24)).int())
++    wts.scatter_(0, row, topk_weights.reshape(-1).float()[order])
++    blocks = torch.cumsum(padded // block_m, 0)
++    eids = torch.searchsorted(blocks, torch.arange(nb, device=dev), right=True).clamp(max=ne - 1).int()
++    return ids[:ms], wts[:ms], eids, padded.sum().view(1).int()
++
++
++def _experts_large(x, x_scales, w, topk_weights, topk_ids, norm_scale, eps, out, expert_offset):
++    n = x.shape[0]
++    ne = w.n_experts
++    bm, kw, pf1, ni, nb1, tn, pf2, nb2, hot, nwv, cthreads = LARGE_CONFIG
++    xq, xs, quant = _activation(x, x_scales)
++    if quant:
++        _run_compiled(compile_quant(), x.view(-1), xq.view(-1), xs.view(-1), n, torch.cuda.current_stream())
++    ids, wts, eids, nv = sort_rows(topk_ids, topk_weights, bm, ne=ne, expert_offset=expert_offset)
++    q, s = gemm1_relu2_quant(xq, xs, w, ids, eids, nv, bm=bm, kw=kw, pf=pf1, rows=ids.numel(), ni=ni, nbuf=nb1,
++                             nwv=nwv, hot=bool(hot & 2))
++    # slots of routes the sort dropped are never read: no zero fill
++    slots = torch.empty((n, TOPK, H), dtype=torch.bfloat16, device=x.device)
++    _run_compiled(compile_gemm2(tn=tn, bm=bm, pf=pf2, nbuf=nb2, hot=bool(hot & 1), nwv=nwv, ne=ne), q, s,
++                  w.w2.view(-1), w.w2_scale.view(-1), slots.view(-1), ids, wts, eids, nv, n, q.numel() // I,
++                  max_blocks(n, bm, ne), torch.cuda.current_stream())
++    local_ids = topk_ids.contiguous().int() - expert_offset
++    _run_compiled(compile_combine(ne=ne, threads=cthreads), local_ids.view(-1), topk_weights.contiguous().float().view(-1),
++                  norm_scale.view(-1), slots.view(-1), out.view(-1), n, _eps_bits(eps), torch.cuda.current_stream())
++    return out
++
++
+ def _mode(x, x_scales, *args, **kwargs):
+     """What a call fixes about its kernels besides the row count (``amd_kernels.warm_up``): bf16 or MXFP8 rows,
+     slots or the combined rows, the local expert count."""
+diff --git a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+index 28a5c11..e09dfed 100644
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+@@ -934,6 +934,23 @@ def _quant_tile(row, X, XQ, XS, m):
+                                 mask=ok & (tx % 4 == 0))
+ 
+ 
++@functools.cache
++@launcher
++def compile_quant():
++    """One workgroup per bf16 row of ``X``: e4m3 codes ``XQ`` and row-major e8m0 ``XS`` (``_quant_tile``), for calls
++    above the sort launch's token tiers."""
++
++    @flyc.kernel(name="mxfp8_quant_rows_h8192", known_block_size=[THREADS, 1, 1])
++    def kernel(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32):
++        _quant_tile(fx.Int32(fx.block_idx.x), X, XQ, XS, n_tok)
++
++    @flyc.jit
++    def launch_quant(X: fx.Tensor, XQ: fx.Tensor, XS: fx.Tensor, n_tok: fx.Int32, stream: fx.Stream):
++        kernel(X, XQ, XS, n_tok).launch(grid=(n_tok, 1, 1), block=(THREADS, 1, 1), stream=stream)
++    launch_quant.kernel_name = "mxfp8_quant_rows_h8192"
++    return launch_quant
++
++
+ @functools.cache
+ @launcher
+ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
+diff --git a/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py b/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py
+index d0595c9..b2e942f 100644
+--- a/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py
++++ b/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py
+@@ -128,3 +128,39 @@ def test_sixty_four_local_experts(experts64, n, dist):
+     xc, xs = make_activation(n, seed=n + 64)
+     ids, wt = make_routes(n, dist, seed=n + 64, e=64)
+     check(experts64, xc, xs, ids, wt)
++
++
++@pytest.mark.parametrize("dist", ["uniform", "skew"])
++@pytest.mark.parametrize("n", [1025, 2048, 4096])
++@torch.inference_mode()
++def test_prefill_size_calls(experts, n, dist):
++    """Above ``MAX_TOKENS`` (separate launches, device-side sort): against the reference, with bf16 rows quantized by
++    the kernel equal to MXFP8 rows passed in, and the router's global ids with ``expert_offset``."""
++    raw, w, ns = experts
++    g = torch.Generator(device="cuda").manual_seed(n)
++    x = torch.randn((n, 8192), device="cuda", generator=g).bfloat16()
++    xc, xs = ref.quantize_mxfp8(x)
++    ids, wt = make_routes(n, dist, seed=n)
++    got = mxfp4_experts(xc, xs, w, wt, ids, ns, EPS)
++    expected = ref.experts_reference(xc, xs, *raw, wt, ids, ns, EPS)
++    live = expected.double().norm(dim=1) > 0
++    assert torch.isfinite(got.float()).all() and (got[~live] == 0).all()
++    assert cosine(got, expected) >= COS_MIN
++    # the per-row floor of the 1,024-token tests, one decade lower: thousands of rows reach further into the tail
++    row = torch.nn.functional.cosine_similarity(got.double(), expected.double(), dim=1)
++    assert row[live].min() >= 0.9998
++    assert torch.equal(mxfp4_experts(x, None, w, wt, ids, ns, EPS), got)
++    glob = torch.where(ids >= 0, ids + 96, torch.full_like(ids, 7))  # rank 3's experts, others on rank 0
++    assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), got)
++
++
++@torch.inference_mode()
++def test_prefill_path_equals_fused_launch(experts):
++    """The separate launches of prefill-size calls give the fused launch's bits at 1,024 tokens."""
++    _, w, ns = experts
++    n = 1024
++    xc, xs = make_activation(n, seed=11)
++    ids, wt = make_routes(n, "skew", seed=11)
++    out = torch.empty((n, 8192), dtype=torch.bfloat16, device="cuda")
++    host._experts_large(xc, xs, w, wt, ids, ns, EPS, out, 0)
++    assert torch.equal(out, mxfp4_experts(xc, xs, w, wt, ids, ns, EPS))
+-- 
+2.50.1 (Apple Git-155)
+

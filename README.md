@@ -407,17 +407,18 @@ on FlyDSL candidates, and without them (asm, skinny, hipBLASLt only) its picks a
 kernel the DP8 profile shows. The single-rank MoE kernel above 1,024 tokens (prefill) needs a multi-workgroup sort;
 fused EP for prefill awaits the prefill-size fused EP of Inferact/amd-kernels#29.
 
-### Fifth round: SemiAnalysis AgentX (`patches/0007`–`0010`)
+### Fifth round: SemiAnalysis AgentX (`patches/0007`–`0011`, `patches/amd-kernels/`)
 
 See [`agentx/`](agentx/README.md).
 - `0007`: removes the Triton compiles that hit while serving.
 - `0008`: runs the DSpark draft's non-causal attention split-K (540 → 40 µs per layer at 128K context).
 - `0009`: speeds up the router.
 - `0010`: sends long prefill chunks through AITER's FP8 flash attention.
+- `0011` with `amd-kernels/0002`: runs prefill-size MoE calls through the single-rank FlyDSL kernel.
+- `amd-kernels/0001`: 64 local experts, for TP4 + EP4. That layout was measured and loses on KV capacity.
 - Flags: INT4 QuickReduce for prefill-size all-reduces, optional EPLB.
-- `patches/amd-kernels/0001`: lets the single-rank MoE kernel hold 64 local experts, for TP4 + EP4. On AgentX, DP2 × TP4 loses to TP8 + EP8 because each TP4 instance has a tenth of the KV capacity.
 
-AgentX output tok/s at 1 / 8 / 16 / 32 / 64 concurrent sessions: 152 / 365 / 515 / 1,034 / 1,386. At c=8 that is up from 289 in round 4, and per-user interactivity from 221 to 284 tok/s.
+AgentX output tok/s at 1 / 8 / 16 / 32 / 64 concurrent sessions: 153 / 367 / 545 / 1,040 / 1,411. At c=8 that is up from 289 in round 4, and per-user interactivity from 221 to 291 tok/s.
 
 ## Results
 

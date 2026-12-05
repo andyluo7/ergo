@@ -4,26 +4,28 @@ Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on
 
 ## Current recipe and numbers
 
-- **Patches:** `patches/0001`–`0010`.
+- **Patches:** `patches/0001`–`0011`, and `patches/amd-kernels/0001`–`0002` on top of the pinned amd-kernels commit.
 - **Server:** `scripts/serve_recommended.sh` (TP8+EP8, `ROCM_AITER_UNIFIED_ATTN`, FP8 KV on the global layers, DSpark k=8) with:
   - environment: `RUST_FRONTEND=1`, `VLLM_ROCM_ERGO_FUSED_AR_NORM=1`, `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`, `VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`;
   - `--max-model-len 1048576`, `--max-num-seqs` 2 x concurrency;
   - `--max-num-batched-tokens` 16384 below c=32, 32768 from c=32;
-  - optional at c=64: `--enable-eplb` with 32 redundant experts, for a better TTFT tail.
+  - optional at c=64: `--enable-eplb` with 32 redundant experts. Measured on `0010` only (+1 %, better TTFT tail; GSM8K 97.2 %).
 
-| Concurrency | Output tok/s | Per GPU | Interactivity p50 (tok/s/user) | TTFT p50 / p90 (ms) |
-|---|---|---|---|---|
-| 1 | 152 | 19 | 358 | 176 / 1,084 |
-| 8 | 365 | 46 | 284 | 129 / 547 |
-| 16 | 515 | 64 | 215 | 156 / 1,125 |
-| 32 | 1,034 | 129 | 110 | 207 / 1,217 |
-| 64 | 1,386 | 173 | 54 | 326 / 1,756 |
-| 64, EPLB | 1,398 | 175 | 53 | 329 / 1,464 |
+All rows below are one image (`0011` + amd-kernels `0002`) with these flags, in one sweep (`results/agentx-tep8-v22-final-*`):
 
-How the rows were measured:
-- **c=1 and c=8:** the `0009` image without the INT4 flags. Those flags only reach all-reduces of 16 MB and up (prefill chunks of 1,024 rows or more), so they shouldn't move these points much, but these two rows weren't re-measured with them.
-- **c=16:** `0009` with the INT4 flags.
-- **c=32 and c=64:** `0010`, 32K batched tokens.
+| Concurrency | Output tok/s | Per GPU | Interactivity p50 (tok/s/user) | TTFT p50 / p90 (ms) | ITL p50 (ms) |
+|---|---|---|---|---|---|
+| 1 | 153 | 19 | 358 | 153 / 717 | 2.80 |
+| 8 | 367 | 46 | 291 | 123 / 369 | 3.44 |
+| 16 | 545 | 68 | 210 | 156 / 822 | 4.76 |
+| 32 | 1,040 | 130 | 123 | 198 / 1,058 | 8.15 |
+| 64 | 1,411 | 176 | 57 | 309 / 1,635 | 17.55 |
+
+Round 4 at c=8 gave 289 tok/s and 221 tok/s/user.
+
+GSM8K on this image: 97.35 % (97.1–97.5 % on earlier images).
+
+Errors: none, except one at c=64 (1 of 1,905 requests). The client got "cannot write to closing transport" while sending a request body. The server log was gone by the time I looked, so I couldn't confirm the server's side.
 
 Above 64 concurrent sessions the node is past saturation; see the c=128 rows below.
 
@@ -63,6 +65,11 @@ Output tok/s for the whole node. Interactivity is aiperf's per-user output tok/s
 | 32 | + `0010`, INT4, 32K batched tokens | 1,034 | 110 | 207 / 1,217 / 6,864 | 9.07 / 58.0 |
 | 64 | + `0010`, INT4, 32K batched tokens | 1,386 | 54 | 326 / 1,756 / 27,479 | 18.66 / 142.9 |
 | 64 | + `0010`, INT4, 32K, EPLB (32 redundant) | 1,398 | 53 | 329 / 1,464 / 22,388 | 19.03 / 138.9 |
+| 1 | + `0011`, final flags | 153 | 358 | 153 / 717 / 2,079 | 2.80 / 5.7 |
+| 8 | + `0011`, final flags | 367 | 291 | 123 / 369 / 1,552 | 3.44 / 16.7 |
+| 16 | + `0011`, final flags | 545 | 210 | 156 / 822 / 26,449 | 4.76 / 79.8 |
+| 32 | + `0011`, final flags | 1,040 | 123 | 198 / 1,058 / 18,069 | 8.15 / 58.4 |
+| 64 | + `0011`, final flags | **1,411** | **57** | 309 / 1,635 / 30,387 | 17.55 / 117.4 |
 
 No errors in any run. Per-point aiperf exports and vLLM counters are in `results/`.
 
@@ -159,15 +166,31 @@ At c=64, prefill attention on the 16 global layers is 32 % of GPU time.
 
 The gain is small because, at AgentX batch sizes, decode reads most local experts once per step either way.
 
-### Prefill MoE
+### Prefill MoE (`patches/amd-kernels/0002`, `patches/0011`)
 
-The AITER path already uses the best CK-Tile config at prefill sizes:
-- bf16 activations at block_m 64 from 16K routes;
-- MXFP8 activations at block_m 32 below that, because block_m 64 is wrong for FP8 activations (ROCm/aiter#9099).
+Ergo's per-expert output norm needs each route's GEMM2 row on its own before the weighted sum. AITER's CK-Tile path does this with a per-route stage 2 and a Triton finalize. Its block_m choice is already the best one: bf16 activations at block_m 64 from 16K routes, MXFP8 at block_m 32 below that, because FP8 activations at block_m 64 return wrong results (ROCm/aiter#9099).
 
-At 16K tokens, the per-route stage 2 that Ergo's per-expert norm needs is 2.97 ms against 2.65 ms for AITER's native top-k mode, a 12 % overhead.
+The single-rank FlyDSL kernel was faster but stopped at 1,024 tokens. Running prefill through it in 1,024-token pieces would re-read all 32 local experts' weights per piece: about 292 µs per piece, so about 4.7 ms for 16K tokens.
 
-Running prefill through the single-rank FlyDSL kernel in 1,024-token pieces would be slower: about 292 µs per piece, because every piece re-reads all 32 local experts, so about 4.7 ms for 16K tokens. A real gain needs that kernel to take prefill-size batches natively (a multi-workgroup sort). That kernel is in amd-kernels#30, which isn't merged yet, so this is left for after it lands.
+`patches/amd-kernels/0002` takes calls of up to 32,767 tokens:
+- **How:** separate launches for the row quant, a device-side sort (torch, no host sync), GEMM1 and GEMM2 at block_m 64, and the normalizing combine.
+- **Why it's faster:** each expert's weights stream once per call.
+- **Correctness:** bit-identical to the fused launch at 1,024 tokens. New tests at 1,025–4,096 tokens check it against the reference: the overall-match threshold is unchanged; the per-row floor is 0.9998 instead of 0.9999, because thousands of rows reach further into the tail. All 76 kernel tests pass.
+- **The 32,767-token cap:** 32-bit slot offsets. A full 32,768-token batch falls back to the AITER path.
+
+`patches/0011` sends vLLM's prefill chunks to it whenever the installed amd-kernels takes calls above 1,024 tokens.
+
+One rank, bf16 rows, all steps included:
+
+| Tokens | 4K | 8K | 16K | 32K |
+|---|---|---|---|---|
+| FlyDSL, prefill-size calls | 0.97 ms | 1.34 ms | 2.14 ms | 4.54 ms |
+| AITER's two CK-Tile stages alone (no sort, quant or finalize) | 0.90 ms | | 2.97 ms | 5.82 ms |
+
+Results with `0010` + `0011`:
+- **TTFT at c=1:** 472 ms for a 16K-token prompt (610 before), 1,424 ms for 64K (1,879 before).
+- **AgentX:** c=64 1,386 → 1,411 tok/s and interactivity 54 → 57; c=32 1,034 → 1,040, interactivity 110 → 123.
+- **GSM8K:** 97.35 %.
 
 ### TP4 + EP4 (`patches/amd-kernels/0001`)
 
@@ -195,8 +218,8 @@ Each instance holds 3.7M KV tokens against about 37M for TP8 + EP8. At 32 sessio
 | DSpark k=4 / 6 at their golden acceptance lengths (3.44 / 3.96) | Same throughput as k=8 at 8 and 32 concurrent; lower at 1 |
 | Batched tokens 32K vs 16K at c=64 | +2 % (8K: −2 %) |
 
-## Open
+## Upstream
 
-**Prefill MoE.** At c=64 the MoE is 19 % of GPU time. The CK-Tile path reaches about 0.74 PFLOPS at 16K tokens per rank (2.97 ms per layer), about a third of bf16 MFMA peak. Faster prefill MoE needs one of:
-- **FP8 activations at block_m 64:** the CK-Tile kernels return wrong results there today (ROCm/aiter#9099; the guard ROCm/aiter#9100 is still open). Fixing that is CK kernel work in AITER.
-- **A prefill-size mode in the single-rank FlyDSL kernel:** a multi-workgroup sort with weights read once per call. That kernel is Inferact/amd-kernels#30, not merged yet.
+Everything is in this repo; nothing is posted upstream yet.
+- **`patches/0007`–`0011`:** vLLM changes. `0008` (Triton split-K for non-causal short queries) and `0009`'s routed-scale change are model-independent.
+- **`patches/amd-kernels/0001`–`0002`:** single-rank kernel changes. They sit on Inferact/amd-kernels#30, so they would follow that PR.
