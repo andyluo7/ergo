@@ -407,11 +407,16 @@ on FlyDSL candidates, and without them (asm, skinny, hipBLASLt only) its picks a
 kernel the DP8 profile shows. The single-rank MoE kernel above 1,024 tokens (prefill) needs a multi-workgroup sort;
 fused EP for prefill awaits the prefill-size fused EP of Inferact/amd-kernels#29.
 
-### Fifth round: SemiAnalysis AgentX (`patches/0007`–`0009`, in progress)
+### Fifth round: SemiAnalysis AgentX (`patches/0007`–`0010`)
 
-See [`agentx/`](agentx/README.md). Patch 0007 removes the Triton compiles that hit while serving. Patch 0008 runs the
-DSpark draft's non-causal attention split-K (540 → 40 µs per layer at 128K context). Patch 0009 speeds up the router.
-AgentX at 8 concurrent sessions goes from 289 to 365 output tok/s, and per-user interactivity from 221 to 284 tok/s.
+See [`agentx/`](agentx/README.md).
+- `0007`: removes the Triton compiles that hit while serving.
+- `0008`: runs the DSpark draft's non-causal attention split-K (540 → 40 µs per layer at 128K context).
+- `0009`: speeds up the router.
+- `0010`: sends long prefill chunks through AITER's FP8 flash attention.
+- Flags: INT4 QuickReduce for prefill-size all-reduces, optional EPLB.
+
+AgentX output tok/s at 1 / 8 / 16 / 32 / 64 concurrent sessions: 152 / 365 / 515 / 1,034 / 1,386. At c=8 that is up from 289 in round 4, and per-user interactivity from 221 to 284 tok/s.
 
 ## Results
 

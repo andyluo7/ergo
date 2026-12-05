@@ -11,6 +11,7 @@ H=8192, I=4096, top-8), AITER CK-Tile Relu2 MXFP4 a16w4:
 """
 
 import dataclasses
+import os
 import time
 
 import aiter.fused_moe as fm
@@ -22,7 +23,8 @@ torch.manual_seed(0)
 dev = "cuda"
 E_GLOB, E, H, I, K = 256, 32, 8192, 4096, 8
 RANK = 3
-TOKENS = [1, 8, 64, 448, 512, 1024, 4096, 8192]  # T before expansion; 448 = c64 x (k6 + 1)
+# T before expansion; 448 = c64 x (k6 + 1). TOKENS="16384 32768" for prefill chunks.
+TOKENS = [int(t) for t in os.environ.get("TOKENS", "1 8 64 448 512 1024 4096 8192").split()]
 BLOCK_MS = [16, 32, 64, 128]
 
 

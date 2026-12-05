@@ -1,0 +1,1 @@
+agentx-tep8-v19-qr4-mbt32768-c64 out=1386 tok/s in=198507 tok/s req=1886 err=0.0% TTFT p50/p90/p99=326/1756/27479 ms ITL p50/p99=18.66/142.9 ms intvty p50=54 e2e p50/p99=7.3/175.2 s prefix_hit=0.891 (theory 0.968) AL=4.28 preempt=0

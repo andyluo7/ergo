@@ -1,23 +1,29 @@
 # Ergo MXFP4 on 8x MI350X: SemiAnalysis AgentX
 
-Work in progress. These are intermediate results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on one 8x MI350X node, TP8 + EP8.
+Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on one 8x MI350X node, TP8 + EP8.
 
 ## Current recipe and numbers
 
-- **Patches:** `patches/0001`–`0009`.
+- **Patches:** `patches/0001`–`0010`.
 - **Server:** `scripts/serve_recommended.sh` (TP8+EP8, `ROCM_AITER_UNIFIED_ATTN`, FP8 KV on the global layers, DSpark k=8) with:
   - environment: `RUST_FRONTEND=1`, `VLLM_ROCM_ERGO_FUSED_AR_NORM=1`, `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`, `VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`;
-  - `--max-model-len 1048576`, `--max-num-seqs` 2 x concurrency, `--max-num-batched-tokens` 16384 (32768 at c=64).
+  - `--max-model-len 1048576`, `--max-num-seqs` 2 x concurrency;
+  - `--max-num-batched-tokens` 16384 below c=32, 32768 from c=32;
+  - optional at c=64: `--enable-eplb` with 32 redundant experts, for a better TTFT tail.
 
 | Concurrency | Output tok/s | Per GPU | Interactivity p50 (tok/s/user) | TTFT p50 / p90 (ms) |
 |---|---|---|---|---|
 | 1 | 152 | 19 | 358 | 176 / 1,084 |
 | 8 | 365 | 46 | 284 | 129 / 547 |
 | 16 | 515 | 64 | 215 | 156 / 1,125 |
-| 32 | 1,014 | 127 | 108 | 211 / 1,115 |
-| 64 | 1,368 | 171 | 52 | 343 / 2,195 |
+| 32 | 1,034 | 129 | 110 | 207 / 1,217 |
+| 64 | 1,386 | 173 | 54 | 326 / 1,756 |
+| 64, EPLB | 1,398 | 175 | 53 | 329 / 1,464 |
 
-The c=1 and c=8 rows are the `0009` image without the INT4 flags. Those flags only reach all-reduces of 16 MB and up (prefill chunks of 1,024 rows or more), so they shouldn't move these points much, but these two rows weren't re-measured with them.
+How the rows were measured:
+- **c=1 and c=8:** the `0009` image without the INT4 flags. Those flags only reach all-reduces of 16 MB and up (prefill chunks of 1,024 rows or more), so they shouldn't move these points much, but these two rows weren't re-measured with them.
+- **c=16:** `0009` with the INT4 flags.
+- **c=32 and c=64:** `0010`, 32K batched tokens.
 
 Above 64 concurrent sessions the node is past saturation; see the c=128 rows below.
 
@@ -54,6 +60,9 @@ Output tok/s for the whole node. Interactivity is aiperf's per-user output tok/s
 | 128 | + `0009`, INT4 (256 seqs) | 768 | 13 | 1,310 / 88,801 / 181,218 | 75.21 / 202.5 |
 | 128 | + `0009`, INT4, 64 seqs | 909 | 27 | 68,957 / 113,395 / 178,420 | 36.77 / 161.0 |
 | 128 | + `0009`, INT4, 96 seqs | 807 | 19 | 28,532 / 104,471 / 179,301 | 52.87 / 202.9 |
+| 32 | + `0010`, INT4, 32K batched tokens | 1,034 | 110 | 207 / 1,217 / 6,864 | 9.07 / 58.0 |
+| 64 | + `0010`, INT4, 32K batched tokens | 1,386 | 54 | 326 / 1,756 / 27,479 | 18.66 / 142.9 |
+| 64 | + `0010`, INT4, 32K, EPLB (32 redundant) | 1,398 | 53 | 329 / 1,464 / 22,388 | 19.03 / 138.9 |
 
 No errors in any run. Per-point aiperf exports and vLLM counters are in `results/`.
 
@@ -124,6 +133,46 @@ RCCL already runs at about 345 GB/s bus bandwidth, near the link limit, so only 
 
 GSM8K is within run-to-run noise. AgentX: c=64 +11 % output and +13 % interactivity (1,214 → 1,350 tok/s; 46 → 52); c=32 +2 % (996 → 1,014). The c=64 row also includes `0009`, whose share at that concurrency is small.
 
+### `patches/0010`: long prefill chunks through FP8 flash attention
+
+At c=64, prefill attention on the 16 global layers is 32 % of GPU time.
+
+- **Benchmark (one GPU):** AITER's unified attention reaches 1.2–1.4 PFLOPS (fp8) for a chunk over a long cached prefix. AITER's FP8 flash attention on a gathered contiguous copy of the sequence's K/V, gather included:
+
+  | Chunk | Flash attention vs unified |
+  |---|---|
+  | 16K–32K tokens | 1.23–1.26x |
+  | 8K tokens | 0.87x |
+
+  The paged prefill kernel (`mha_batch_prefill`) has no FP8 instance for vLLM's 64-token interleaved K/V pages.
+- **The patch:** the batch's last sequence takes the flash-attention path when its chunk is 12K tokens or more and it is the only long one. The rest of the batch keeps unified attention.
+- **Accuracy:** on mixed test batches the outputs match unified attention to FP8 rounding (max abs difference 0.003–0.01).
+- **AgentX c=64 (32K batched tokens):** output 1,368 → 1,386 tok/s; TTFT p90 2.2 → 1.8 s, p99 36 → 27 s.
+
+### EPLB (flags only)
+
+`--enable-eplb --eplb-config '{"num_redundant_experts":32}'` gives 36 experts per rank, inside the single-rank kernel's limit of 63. Ergo's model already supports redundant experts.
+
+- **Balance:** at c=64, balancedness went from 0.52–0.73 in the first steps to 0.80–0.90 after rearrangement.
+- **AgentX:** output +1 % (1,386 → 1,398 tok/s); TTFT p90 1.8 → 1.5 s, p99 27 → 22 s.
+- **Accuracy:** GSM8K 97.2 %.
+
+The gain is small because, at AgentX batch sizes, decode reads most local experts once per step either way.
+
+### Prefill MoE
+
+The AITER path already uses the best CK-Tile config at prefill sizes:
+- bf16 activations at block_m 64 from 16K routes;
+- MXFP8 activations at block_m 32 below that, because block_m 64 is wrong for FP8 activations (ROCm/aiter#9099).
+
+At 16K tokens, the per-route stage 2 that Ergo's per-expert norm needs is 2.97 ms against 2.65 ms for AITER's native top-k mode, a 12 % overhead.
+
+Running prefill through the single-rank FlyDSL kernel in 1,024-token pieces would be slower: about 292 µs per piece, because every piece re-reads all 32 local experts, so about 4.7 ms for 16K tokens. A real gain needs that kernel to take prefill-size batches natively (a multi-workgroup sort). That kernel is in amd-kernels#30, which isn't merged yet, so this is left for after it lands.
+
+### TP4 (not pursued)
+
+On one node TP4 means two engines (DP2 × TP4). vLLM's data-parallel scheduling picks the least-loaded engine and ignores the session, so an AgentX conversation's turns would move between engines and lose most of the ~95 % prefix-cache hits. The fused all-reduce boundary kernel is also built for 8 ranks.
+
 ### Tried, no gain
 
 | Change | Result |
@@ -134,14 +183,6 @@ GSM8K is within run-to-run noise. AgentX: c=64 +11 % output and +13 % interactiv
 
 ## Open
 
-- **Prefill attention:** 32 % of GPU time at c=64. AITER's unified attention reaches 1.2–1.4 PFLOPS (fp8, one GPU) for a 2K–16K-token chunk over a 32K–512K prefix. AITER's fp8 flash attention (contiguous KV), on the same shapes:
-
-  | Chunk | Unified attention | fp8 flash attention |
-  |---|---|---|
-  | 16K tokens | 1.39 PFLOPS | 1.77 PFLOPS (1.27x) |
-  | 8K tokens | 1.35 PFLOPS | 1.18 PFLOPS |
-  | 2K tokens | 1.18 PFLOPS | 0.30 PFLOPS |
-
-  So routing only large prefill chunks through a paged fp8 flash-attention kernel (`mha_batch_prefill`) could save up to about 7 % at c=64.
-- **Prefill MoE:** 19 % of GPU time at c=64. The single-rank MoE kernel stops at 1,024 tokens, so prefill chunks run AITER's CK kernel.
-- **Not started:** EPLB and a TP4 layout. Both help less at AgentX's batch sizes than prefill work does.
+- **Prefill-size MoE:** a prefill-size mode in the single-rank FlyDSL MoE kernel, after amd-kernels#30.
+- **FP8 activations at block_m 64:** for mid-size MoE calls, once ROCm/aiter#9100 lands.
+- **Several long prefill chunks per batch:** `0010` only takes the last sequence's chunk, so batches with more than one long chunk stay on unified attention.
