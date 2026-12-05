@@ -18,6 +18,7 @@ Output tok/s for the whole node. Interactivity is aiperf's per-user output tok/s
 
 | Concurrency | Image | Output tok/s | Interactivity p50 | TTFT p50 / p90 / p99 (ms) | ITL p50 / p99 (ms) |
 |---|---|---|---|---|---|
+| 1 | + `0009` | 152 | 358 | 176 / 1,084 / 3,297 | 2.79 / 5.3 |
 | 8 | round 4 (`0001`–`0006`) | 289 | 221 | 142 / 758 / 3,711 | 4.53 / 37.3 |
 | 8 | + `0007` (no mid-serving JIT) | 302 | 219 | 146 / 726 / 2,856 | 4.55 / 28.4 |
 | 8 | + `0008` (draft split-K attention) | 365 | 277 | 135 / 624 / 2,882 | 3.61 / 19.0 |
@@ -27,6 +28,8 @@ Output tok/s for the whole node. Interactivity is aiperf's per-user output tok/s
 | 64 | + `0008` | 1,214 | 46 | 418 / 3,487 / 58,342 | 21.55 / 195.7 |
 | 64 | + `0008`, 32K batched tokens | 1,238 | 46 | 398 / 2,748 / 51,362 | 21.60 / 188.8 |
 | 64 | + `0008`, 8K batched tokens | 1,187 | 46 | 415 / 5,118 / 72,882 | 21.85 / 124.2 |
+| 32 | + `0009`, INT4 prefill all-reduce | 1,014 | 108 | 211 / 1,115 / 7,357 | 9.29 / 71.1 |
+| 64 | + `0009`, INT4 prefill all-reduce | **1,350** | **52** | 362 / 2,310 / 45,117 | 19.29 / 147.7 |
 
 No errors in any run. Per-point aiperf exports and vLLM counters are in `results/`.
 
@@ -75,6 +78,27 @@ Draft attention dropped to 40 µs per layer. The Triton unified attention tests 
 
 Together that is +6.6 % decode steps per second at 128K context and one request. The same experts are selected, and weights match within 1e-7.
 
+### INT4 QuickReduce for prefill-size all-reduces (flags only)
+
+`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`.
+
+At c=64 in steady state (2 s profile, 8 min into the run), GPU time splits:
+
+| Kernels | Share |
+|---|---|
+| TP8 all-reduces of prefill-chunk activations (RCCL) | 34 % |
+| Global-layer prefill attention over long prefixes (11–25 ms per call) | 32 % |
+| MoE | 19 % |
+
+RCCL already runs at about 345 GB/s bus bandwidth, near the link limit, so only fewer bytes help. These flags send messages of 16 MB and up (prefill chunks of 1,024 rows or more) through QuickReduce with INT4 codes. Decode-size all-reduces stay on the custom bf16 path.
+
+| | RCCL (bf16) | INT8 | INT4 |
+|---|---|---|---|
+| TTFT, 16K / 64K-token prompt (c=1) | 763 / 2,344 ms | 727 / 2,237 ms | 610 / 1,879 ms |
+| GSM8K (two runs each) | 97.1 / 97.5 % | 95.5 % (one run) | 97.5 / 96.7 % |
+
+GSM8K is within run-to-run noise. AgentX: c=64 +11 % output and +13 % interactivity (1,214 → 1,350 tok/s; 46 → 52); c=32 +2 % (996 → 1,014). The c=64 row also includes `0009`, whose share at that concurrency is small.
+
 ### Tried, no gain
 
 | Change | Result |
@@ -85,6 +109,5 @@ Together that is +6.6 % decode steps per second at 128K context and one request.
 
 ## Open
 
-- **c=1:** the server failed during startup at `--max-num-seqs 8`. Being reproduced.
-- **Prefill:** prefill and mixed steps bound the 32–64 concurrency points. Two leads: the single-rank MoE kernel above 1,024 tokens, and the TP8 all-reduce of prefill-chunk activations, about half of prefill kernel time in a 128K-prompt profile.
+- **Prefill MoE:** the single-rank MoE kernel above 1,024 tokens (AITER's CK kernel runs prefill chunks today).
 - **Not started:** EPLB and a TP4 layout. Both help less at AgentX's batch sizes than prefill work does.

@@ -1,7 +1,7 @@
-From 8521e0e75e3360acfecd8d09b2800d2fbd16ee49 Mon Sep 17 00:00:00 2001
+From 61177dfbf8c8e2b6f0c075785e969d3491face31 Mon Sep 17 00:00:00 2001
 From: andyluo7 <andy.luo@amd.com>
 Date: Sat, 5 Dec 2026 17:10:35 +1100
-Subject: [PATCH] [ROCm] Ergo: low-token router GEMM, routed scale inside
+Subject: [PATCH 9/9] [ROCm] Ergo: low-token router GEMM, routed scale inside
  AITER's biased top-k
 
 - ErgoMoE: router logits through fp32_router_gemm_dispatch on ROCm (the

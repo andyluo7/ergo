@@ -1,7 +1,7 @@
-From 582a7e6d9c9d6d804f136dcad9f29cdfb3059198 Mon Sep 17 00:00:00 2001
+From 6563bbe20cdaa7cfab771a95cc4cef4a19e543c0 Mon Sep 17 00:00:00 2001
 From: andyluo7 <andy.luo@amd.com>
 Date: Sat, 5 Dec 2026 11:25:40 +1100
-Subject: [PATCH] [ROCm] Ergo: no mid-serving Triton JIT (AITER unified
+Subject: [PATCH 7/9] [ROCm] Ergo: no mid-serving Triton JIT (AITER unified
  attention warmup, specialization fixes)
 
 - Warm AITER unified attention over a grid of batches (sequences, query and
@@ -16,12 +16,12 @@ Co-Authored-By: Claude <noreply@anthropic.com>
 ---
  .../fused_moe/experts/rocm_aiter_moe.py       |   5 +-
  vllm/model_executor/warmup/kernel_warmup.py   |   6 +
- .../warmup/rocm_aiter_unified_attn_warmup.py  | 187 ++++++++++++++++++
+ .../warmup/rocm_aiter_unified_attn_warmup.py  | 189 ++++++++++++++++++
  vllm/models/ergo/nvidia/moe.py                |  13 +-
- vllm/models/ergo/nvidia/ops/moe.py            |  33 ++++
+ vllm/models/ergo/nvidia/ops/moe.py            |  33 +++
  .../backends/rocm_aiter_unified_attn.py       |  92 ++++++---
  .../ops/triton_reshape_and_cache_flash.py     |   5 +-
- 7 files changed, 308 insertions(+), 33 deletions(-)
+ 7 files changed, 310 insertions(+), 33 deletions(-)
  create mode 100644 vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py b/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
@@ -66,10 +66,10 @@ index 40deefe714..0ad3bc5d10 100644
              "muse_spark_text"
 diff --git a/vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py b/vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py
 new file mode 100644
-index 0000000000..87867a85ad
+index 0000000000..67f31081e4
 --- /dev/null
 +++ b/vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,189 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Compile AITER unified attention's launch variants before serving.
@@ -104,10 +104,11 @@ index 0000000000..87867a85ad
 +
 +# Scratch cache bytes: above 2 GiB, as a serving-size cache is.
 +_SCRATCH_BYTES = (2 << 30) + (64 << 20)
-+# Upper bound on the keys of one warmup batch over all its sequences: 16
-+# sequences of 1M keys on the all-block-0 table fault in a full server (not
-+# standalone, nor with real block tables), so the batches stop short of it.
-+_MAX_KEYS = 1 << 23
++# The gfx950 kernel reads block-table entries past a sequence's last block.
++# Serving only gets there with a sequence at max_model_len in the last row;
++# the warmup batches do it on purpose, so its table has a spare row and spare
++# columns (without them, 8 sequences of 1M keys fault the server).
++_TABLE_PAD = 64
 +# Upper bound on query tokens x key length of one warmup launch beyond short
 +# keys; past it, prefill launches pick their variant by query length alone.
 +_MAX_WORK = 1 << 32
@@ -145,8 +146,6 @@ index 0000000000..87867a85ad
 +            for key_len in key_lens:
 +                if key_len < first or (key_len > 4096 and first * key_len > _MAX_WORK):
 +                    continue
-+                if num_seqs * key_len > _MAX_KEYS:
-+                    continue
 +                yield [first] + [decode_len] * (num_seqs - 1), key_len
 +
 +
@@ -168,7 +167,10 @@ index 0000000000..87867a85ad
 +    max_seqs = max(len(q) for q, _ in batches)
 +    max_tokens = max(sum(q) for q, _ in batches)
 +    block_table = torch.zeros(
-+        max_seqs, cdiv(max_model_len, block_size), dtype=torch.int32, device=device
++        max_seqs + 1,
++        cdiv(max_model_len, block_size) + _TABLE_PAD,
++        dtype=torch.int32,
++        device=device,
 +    )
 +    query = torch.zeros(
 +        max_tokens, impl.num_heads, impl.head_size, dtype=dtype, device=device

@@ -1,8 +1,8 @@
-From 7d9d752f233bb2f28c2fef82aadc145682927b1e Mon Sep 17 00:00:00 2001
+From e9c9c4a7f19732fc44bbb693db5a15d9327ac0be Mon Sep 17 00:00:00 2001
 From: andyluo7 <andy.luo@amd.com>
 Date: Sat, 5 Dec 2026 12:40:25 +1100
-Subject: [PATCH] [ROCm][Attention] Split-K for non-causal draft blocks, window
- segments with a query margin
+Subject: [PATCH 8/9] [ROCm][Attention] Split-K for non-causal draft blocks,
+ window segments with a query margin
 
 The DSpark drafter attends non-causally with an 8-token query block per
 request, so the Triton launcher sent it to the 2D kernel: one program per
