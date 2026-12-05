@@ -1,0 +1,1 @@
+agentx-tep8-v18-qr4-c16        out=515 tok/s in=69023 tok/s req=594 err=0.0% TTFT p50/p90/p99=156/1125/19137 ms ITL p50/p99=4.66/114.9 ms intvty p50=215 e2e p50/p99=2.4/63.5 s prefix_hit=0.898 (theory 0.968) AL=4.28 preempt=0

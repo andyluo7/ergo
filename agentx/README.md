@@ -2,6 +2,25 @@
 
 Work in progress. These are intermediate results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on one 8x MI350X node, TP8 + EP8.
 
+## Current recipe and numbers
+
+- **Patches:** `patches/0001`–`0009`.
+- **Server:** `scripts/serve_recommended.sh` (TP8+EP8, `ROCM_AITER_UNIFIED_ATTN`, FP8 KV on the global layers, DSpark k=8) with:
+  - environment: `RUST_FRONTEND=1`, `VLLM_ROCM_ERGO_FUSED_AR_NORM=1`, `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`, `VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`;
+  - `--max-model-len 1048576`, `--max-num-seqs` 2 x concurrency, `--max-num-batched-tokens` 16384 (32768 at c=64).
+
+| Concurrency | Output tok/s | Per GPU | Interactivity p50 (tok/s/user) | TTFT p50 / p90 (ms) |
+|---|---|---|---|---|
+| 1 | 152 | 19 | 358 | 176 / 1,084 |
+| 8 | 365 | 46 | 284 | 129 / 547 |
+| 16 | 515 | 64 | 215 | 156 / 1,125 |
+| 32 | 1,014 | 127 | 108 | 211 / 1,115 |
+| 64 | 1,368 | 171 | 52 | 343 / 2,195 |
+
+The c=1 and c=8 rows are the `0009` image without the INT4 flags. Those flags only reach all-reduces of 16 MB and up (prefill chunks of 1,024 rows or more), so they shouldn't move these points much, but these two rows weren't re-measured with them.
+
+Above 64 concurrent sessions the node is past saturation; see the c=128 rows below.
+
 ## Setup
 
 - **Client:** `agentx profile` from `agentx-harness==1.0.14`, public corpus `semianalysis_cc_traces_weka_062126` (uncapped, up to ~520K-token inputs). FAST mode as in InferenceX: 1200 s, one warm-up request per lane. One fresh server per point. Script: `scripts/agentx_point.sh`; one-line summaries: `scripts/agentx_summary.py`.
@@ -29,7 +48,12 @@ Output tok/s for the whole node. Interactivity is aiperf's per-user output tok/s
 | 64 | + `0008`, 32K batched tokens | 1,238 | 46 | 398 / 2,748 / 51,362 | 21.60 / 188.8 |
 | 64 | + `0008`, 8K batched tokens | 1,187 | 46 | 415 / 5,118 / 72,882 | 21.85 / 124.2 |
 | 32 | + `0009`, INT4 prefill all-reduce | 1,014 | 108 | 211 / 1,115 / 7,357 | 9.29 / 71.1 |
-| 64 | + `0009`, INT4 prefill all-reduce | **1,350** | **52** | 362 / 2,310 / 45,117 | 19.29 / 147.7 |
+| 64 | + `0009`, INT4 prefill all-reduce | 1,350 | 52 | 362 / 2,310 / 45,117 | 19.29 / 147.7 |
+| 16 | + `0009`, INT4 | 515 | 215 | 156 / 1,125 / 19,137 | 4.66 / 114.9 |
+| 64 | + `0009`, INT4, 32K batched tokens | **1,368** | **52** | 343 / 2,195 / 35,592 | 19.28 / 132.2 |
+| 128 | + `0009`, INT4 (256 seqs) | 768 | 13 | 1,310 / 88,801 / 181,218 | 75.21 / 202.5 |
+| 128 | + `0009`, INT4, 64 seqs | 909 | 27 | 68,957 / 113,395 / 178,420 | 36.77 / 161.0 |
+| 128 | + `0009`, INT4, 96 seqs | 807 | 19 | 28,532 / 104,471 / 179,301 | 52.87 / 202.9 |
 
 No errors in any run. Per-point aiperf exports and vLLM counters are in `results/`.
 
@@ -39,6 +63,7 @@ No errors in any run. Per-point aiperf exports and vLLM counters are in `results
 - **Prefix caching works:** during the measured window the server hits 94–97 % against a theoretical 96–98 %. The counters in `summary.txt` also include each lane's cold warm-up request, so they read a few points lower.
 - **KV capacity is ample:** at most 24 % of the KV pool is in use at 64 concurrent requests (37M tokens), so CPU offload isn't needed at these concurrencies.
 - **ITL is flat with context length:** at c=8 it barely changes from 32K to 500K-token inputs.
+- **c=128 is past saturation:** with 2 x concurrency sequences, up to 158 requests run at once (about 1,400 tokens per decode step plus prefill) and up to 120 queue. The server's prefix-hit rate falls to 87–89 % against a theoretical 95 %. Output drops below c=64 whether the running batch is capped at 64, 96 or 256 sequences.
 
 ## Changes
 
@@ -109,5 +134,14 @@ GSM8K is within run-to-run noise. AgentX: c=64 +11 % output and +13 % interactiv
 
 ## Open
 
-- **Prefill MoE:** the single-rank MoE kernel above 1,024 tokens (AITER's CK kernel runs prefill chunks today).
+- **Prefill attention:** 32 % of GPU time at c=64. AITER's unified attention reaches 1.2–1.4 PFLOPS (fp8, one GPU) for a 2K–16K-token chunk over a 32K–512K prefix. AITER's fp8 flash attention (contiguous KV), on the same shapes:
+
+  | Chunk | Unified attention | fp8 flash attention |
+  |---|---|---|
+  | 16K tokens | 1.39 PFLOPS | 1.77 PFLOPS (1.27x) |
+  | 8K tokens | 1.35 PFLOPS | 1.18 PFLOPS |
+  | 2K tokens | 1.18 PFLOPS | 0.30 PFLOPS |
+
+  So routing only large prefill chunks through a paged fp8 flash-attention kernel (`mha_batch_prefill`) could save up to about 7 % at c=64.
+- **Prefill MoE:** 19 % of GPU time at c=64. The single-rank MoE kernel stops at 1,024 tokens, so prefill chunks run AITER's CK kernel.
 - **Not started:** EPLB and a TP4 layout. Both help less at AgentX's batch sizes than prefill work does.
