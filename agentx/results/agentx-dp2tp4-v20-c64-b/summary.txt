@@ -1,0 +1,1 @@
+agentx-dp2tp4-v20-c64-b        out=387 tok/s in=57641 tok/s req=713 err=0.0% TTFT p50/p90/p99=405/4372/55611 ms ITL p50/p99=22.60/484.1 ms intvty p50=44 e2e p50/p99=6.4/325.8 s prefix_hit=0.787 (theory 0.954) AL=4.28 preempt=0

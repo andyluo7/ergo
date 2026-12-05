@@ -1,0 +1,105 @@
+From c10dad99ccf0597b16c62d4567f203977a285b82 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Sun, 6 Dec 2026 02:01:04 +1100
+Subject: [PATCH] =?UTF-8?q?moe:=20single-rank=20ReLU=C2=B2=20MXFP4=20exper?=
+ =?UTF-8?q?ts=20up=20to=2064=20local=20experts=20(TP4=20+=20EP4)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The sort's counters get one slot past NE_MAX for routes to other ranks, so
+the wave scan holds a full 64 experts. Test with 64 local experts.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../README.md                                   |  2 +-
+ .../kernel.py                                   |  6 +++---
+ .../reference.py                                |  2 +-
+ .../test_experts.py                             | 17 +++++++++++++++++
+ 4 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md
+index 07bdf1e..fa65ae3 100644
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md
+@@ -4,7 +4,7 @@
+ 
+ One expert-parallel rank's routed experts of a 256-expert top-8 MoE whose experts are gate-only ReLU² and whose every
+ expert output gets an RMSNorm with that expert's scale before the weighted top-k sum (Amazon Ergo): 32 local experts
+-(the count is the weights' first dimension, up to 63), hidden 8192, intermediate 4096, FlyDSL only. Weights MXFP4
++(the count is the weights' first dimension, up to 64), hidden 8192, intermediate 4096, FlyDSL only. Weights MXFP4
+ (e2m1 + e8m0 per 32 K) in the layouts of AITER's `shuffle_weight_a16w4` / `shuffle_scale_a16w4` with `gate_up=False`
+ (the MXFP4 MoE weights a serving stack already shuffled for AITER serve as they are); activations MXFP8 (e4m3 + e8m0 per 32) or bf16 (quantized in the
+ routing launch). Per route: GEMM1 on the scaled FP4 x FP8 MFMA (fp32), `relu(g)^2` in fp32, requantized to MXFP8 in
+diff --git a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+index 8bb57a7..28a5c11 100644
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+@@ -43,7 +43,7 @@ from amd_kernels.common import buffer_ops
+ from amd_kernels.warm_up import launcher
+ 
+ H, I, E, TOPK = 8192, 4096, 32, 8  # E: the tuned default of the local expert count (EPLB: up to NE_MAX)
+-NE_MAX = 63  # the sort's wave scan and counters hold up to 63 experts
++NE_MAX = 64  # the sort's wave scan holds 64 experts (one per lane); routes elsewhere count in slot NE_MAX
+ KT1, KT2 = H // 128, I // 128  # 128-K MFMA steps of GEMM1 / GEMM2
+ THREADS = 256
+ SC1 = 16  # cache policy bit: device-scope (write-through) stores
+@@ -953,7 +953,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
+ 
+     @fx.struct
+     class Shared:
+-        count: fx.Array[fx.Int32, 64]
++        count: fx.Array[fx.Int32, NE_MAX + 1]
+         start: fx.Array[fx.Int32, 64]
+         nvs: fx.Array[fx.Int32, 4]
+         ids: fx.Array[fx.Int32, ms + 1]
+@@ -986,7 +986,7 @@ def compile_sort(*, block_m, max_tokens, quant=False, ne=E):
+                 if r < ms + 1:
+                     ids[r] = n_tok
+                     wts[r] = 0
+-            if tx < 64:
++            if tx < NE_MAX + 1:
+                 count[tx] = 0
+             fx.gpu.barrier()
+             ranks = [_lds_atomic_add_i32(count + v.select(e, fx.Int32(ne)), 1) for _, v, e, _w in pr]
+diff --git a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/reference.py b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/reference.py
+index 43c33d8..5ef8681 100644
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/reference.py
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/reference.py
+@@ -5,7 +5,7 @@
+ Operands. Activations MXFP8: e4m3 codes ``[M, 8192]`` with one e8m0 byte per 32 columns (row-major ``[M, 256]``).
+ Weights MXFP4: e2m1 codes packed two per byte along K (low nibble first) with one e8m0 per 32 K; checkpoint layouts
+ ``w1 [E, 4096, 4096]`` (gate-only), ``w1_scale [E, 4096, 256]``, ``w2 [E, 8192, 2048]``, ``w2_scale [E, 8192, 128]``,
+-E = 32 local experts by default (EPLB: up to 63; E is the first dimension of the weights). Per-expert output norm
++E = 32 local experts by default (EPLB or EP4: up to 64; E is the first dimension of the weights). Per-expert output norm
+ scales ``norm_scale [E, 8192]`` fp32. The kernels read the weights in the layouts of AITER's ``shuffle_weight_a16w4`` /
+ ``shuffle_scale_a16w4`` with ``gate_up=False`` (``w1_layout`` and ``w2_layout`` here are the weight permutations).
+ 
+diff --git a/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py b/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py
+index 344a812..d0595c9 100644
+--- a/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py
++++ b/tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_experts.py
+@@ -111,3 +111,20 @@ def test_expert_offset_takes_global_ids(experts, n):
+     local = torch.where((glob >= 96) & (glob < 128), glob - 96, torch.full_like(glob, -1))
+     want = check(experts, xc, xs, local, wt)
+     assert torch.equal(mxfp4_experts(xc, xs, w, wt, glob, ns, EPS, expert_offset=96), want)
++
++
++@pytest.fixture(scope="module")
++def experts64():
++    require_gfx950()
++    raw = make_experts(seed=3, e=64)
++    return raw, ExpertWeights.from_row_major(*raw), make_norm_scale(seed=3, e=64)
++
++
++@pytest.mark.parametrize("dist", ["uniform", "local"])
++@pytest.mark.parametrize("n", [1, 16, 448, 1024])
++@torch.inference_mode()
++def test_sixty_four_local_experts(experts64, n, dist):
++    """TP4 + EP4: 64 of 256 experts per rank, the sort's full wave of counters."""
++    xc, xs = make_activation(n, seed=n + 64)
++    ids, wt = make_routes(n, dist, seed=n + 64, e=64)
++    check(experts64, xc, xs, ids, wt)
+-- 
+2.50.1 (Apple Git-155)
+

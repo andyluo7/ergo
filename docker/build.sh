@@ -31,6 +31,7 @@ fi
 # prebuilt binary.
 cp -r rust rust-toolchain.toml "$WORK/ctx/"
 cp "$HERE/configs/ergo_bf16_tuned_gemm_mi350x.csv" "$HERE/docker/add_tuned_gemm.py" "$WORK/ctx/"
+mkdir -p "$WORK/ctx/ak-patches" && cp "$HERE"/patches/amd-kernels/*.patch "$WORK/ctx/ak-patches/"
 cp "$HERE/docker/Dockerfile" "$WORK/ctx/"
 docker build --build-arg BASE="vllm/vllm-openai-rocm:nightly-$BASE_SHA" -t "$TAG" "$WORK/ctx"
 echo "built $TAG"

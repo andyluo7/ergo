@@ -145,9 +145,9 @@ At c=64, prefill attention on the 16 global layers is 32 % of GPU time.
   | 8K tokens | 0.87x |
 
   The paged prefill kernel (`mha_batch_prefill`) has no FP8 instance for vLLM's 64-token interleaved K/V pages.
-- **The patch:** the batch's last sequence takes the flash-attention path when its chunk is 12K tokens or more and it is the only long one. The rest of the batch keeps unified attention.
-- **Accuracy:** on mixed test batches the outputs match unified attention to FP8 rounding (max abs difference 0.003–0.01).
-- **AgentX c=64 (32K batched tokens):** output 1,368 → 1,386 tok/s; TTFT p90 2.2 → 1.8 s, p99 36 → 27 s.
+- **The patch:** sequences with chunks of 12K tokens or more at the end of the batch (where new prefills go) take the flash-attention path, one call each. The rest of the batch keeps unified attention.
+- **Accuracy:** on mixed test batches with one or two long chunks, the outputs match unified attention to FP8 rounding (max abs difference 0.003–0.01).
+- **AgentX c=64 (32K batched tokens):** output 1,368 → 1,386 tok/s; TTFT p90 2.2 → 1.8 s, p99 36 → 27 s. This was measured with the one-chunk version; the several-chunk version passes the test batches but wasn't re-run on AgentX.
 
 ### EPLB (flags only)
 
@@ -169,9 +169,23 @@ At 16K tokens, the per-route stage 2 that Ergo's per-expert norm needs is 2.97 m
 
 Running prefill through the single-rank FlyDSL kernel in 1,024-token pieces would be slower: about 292 µs per piece, because every piece re-reads all 32 local experts, so about 4.7 ms for 16K tokens. A real gain needs that kernel to take prefill-size batches natively (a multi-workgroup sort). That kernel is in amd-kernels#30, which isn't merged yet, so this is left for after it lands.
 
-### TP4 (not pursued)
+### TP4 + EP4 (`patches/amd-kernels/0001`)
 
-On one node TP4 means two engines (DP2 × TP4). vLLM's data-parallel scheduling picks the least-loaded engine and ignores the session, so an AgentX conversation's turns would move between engines and lose most of the ~95 % prefix-cache hits. The fused all-reduce boundary kernel is also built for 8 ranks.
+TP4 + EP4 needs 64 local experts per rank. The single-rank MoE kernel's sort held at most 63 experts, because one counter slot is kept for other ranks' routes. `patches/amd-kernels/0001` gives that slot its own place, so all 64 lanes of the scan can hold experts. Its new 64-expert tests pass along with the existing ones (69 in total). The image build applies it on top of the pinned amd-kernels commit.
+
+One TP4 + EP4 instance on four GPUs (`TP=4 GPUS=0,1,2,3` in `serve_tep8.sh`; the fused all-reduce boundary is 8-rank only, so it's off):
+
+- **Accuracy:** GSM8K 97.4 %.
+- **InstructCoder:** 274 tok/s at c=1 and 1,046 at c=8. Per GPU at c=8 that is 1.5x TP8 + EP8 (1,392 on eight GPUs).
+
+For AgentX, two such instances (`scripts/agentx_dp2tp4.sh`) each replayed half the sessions. That is DP2 × TP4 with perfect session affinity, which vLLM's least-loaded data-parallel routing would not give:
+
+| Sessions (total) | Output tok/s (sum) | Interactivity p50 | Prefix hit (vs theory) | TP8 + EP8 |
+|---|---|---|---|---|
+| 32 | 916 | 117 / 129 | 88–90 % (96–97 %) | 1,034 tok/s, 110 |
+| 64 | 819 | 41 / 44 | 79 % (95–96 %) | 1,386 tok/s, 54 |
+
+Each instance holds 3.7M KV tokens against about 37M for TP8 + EP8. At 32 sessions per instance the working set no longer fits, prefix hits drop, and the extra prefill outweighs the cheaper decode. Per-user speed at c=32 is a little higher, but TP8 + EP8 stays the better layout for AgentX on one node.
 
 ### Tried, no gain
 
@@ -183,6 +197,6 @@ On one node TP4 means two engines (DP2 × TP4). vLLM's data-parallel scheduling 
 
 ## Open
 
-- **Prefill-size MoE:** a prefill-size mode in the single-rank FlyDSL MoE kernel, after amd-kernels#30.
-- **FP8 activations at block_m 64:** for mid-size MoE calls, once ROCm/aiter#9100 lands.
-- **Several long prefill chunks per batch:** `0010` only takes the last sequence's chunk, so batches with more than one long chunk stay on unified attention.
+**Prefill MoE.** At c=64 the MoE is 19 % of GPU time. The CK-Tile path reaches about 0.74 PFLOPS at 16K tokens per rank (2.97 ms per layer), about a third of bf16 MFMA peak. Faster prefill MoE needs one of:
+- **FP8 activations at block_m 64:** the CK-Tile kernels return wrong results there today (ROCm/aiter#9099; the guard ROCm/aiter#9100 is still open). Fixing that is CK kernel work in AITER.
+- **A prefill-size mode in the single-rank FlyDSL kernel:** a multi-workgroup sort with weights read once per call. That kernel is Inferact/amd-kernels#30, not merged yet.

@@ -415,6 +415,7 @@ See [`agentx/`](agentx/README.md).
 - `0009`: speeds up the router.
 - `0010`: sends long prefill chunks through AITER's FP8 flash attention.
 - Flags: INT4 QuickReduce for prefill-size all-reduces, optional EPLB.
+- `patches/amd-kernels/0001`: lets the single-rank MoE kernel hold 64 local experts, for TP4 + EP4. On AgentX, DP2 × TP4 loses to TP8 + EP8 because each TP4 instance has a tenth of the KV capacity.
 
 AgentX output tok/s at 1 / 8 / 16 / 32 / 64 concurrent sessions: 152 / 365 / 515 / 1,034 / 1,386. At c=8 that is up from 289 in round 4, and per-user interactivity from 221 to 284 tok/s.
 
