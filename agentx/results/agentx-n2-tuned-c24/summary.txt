@@ -1,0 +1,1 @@
+agentx-n2-tuned-c24            out=778 tok/s in=98326 tok/s req=1006 err=0.0% TTFT p50/p90/p99=1480/3441/13952 ms ITL p50/p99=4.52/51.3 ms intvty p50=221 e2e p50/p99=3.1/59.1 s prefix_hit=0.899 (theory 0.964) AL=3.96 preempt=0

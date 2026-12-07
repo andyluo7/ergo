@@ -1,0 +1,665 @@
+From 60fd496f86bc40adb4aba2f7c0d478ac1877aa97 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Mon, 7 Dec 2026 23:54:18 +1100
+Subject: [PATCH 13/14] [ROCm] Ergo monokernel: two-shot all-reduce, one
+ row-sum hand-off per boundary, pipelined experts
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ tests/models/ergo/amd_mono/check_layer.py     |  11 +-
+ .../models/ergo/amd/mono/common/precompile.py |  18 ++
+ vllm/models/ergo/amd/mono/layer.py            |  24 +-
+ vllm/models/ergo/amd/mono/stages/allreduce.py |  69 +++++
+ vllm/models/ergo/amd/mono/stages/boundary.py  | 272 ++++++++++--------
+ vllm/models/ergo/amd/mono/stages/experts.py   |   5 +-
+ vllm/models/ergo/amd/mono/stages/shared.py    |   5 +-
+ 7 files changed, 270 insertions(+), 134 deletions(-)
+ create mode 100644 vllm/models/ergo/amd/mono/stages/allreduce.py
+
+diff --git a/tests/models/ergo/amd_mono/check_layer.py b/tests/models/ergo/amd_mono/check_layer.py
+index e8a43fd8e..09266a155 100644
+--- a/tests/models/ergo/amd_mono/check_layer.py
++++ b/tests/models/ergo/amd_mono/check_layer.py
+@@ -279,6 +279,9 @@ def main():
+                 n = TP * s * H // 2
+                 ar3 = peer.bytes[off : off + 8 * n].view(torch.int32).view(TP, s, H // 2, 2)
+                 mine = ar3[rank, :, :, 0].contiguous().view(BF).view(s, H)
++                if s > 4:  # two-shot: slot [rank] holds my partial of my columns only
++                    cols = slice(rank * (H // TP), (rank + 1) * (H // TP))
++                    mine, ref["routed_part"] = mine[:, cols], ref["routed_part"][:, cols]
+                 c_r = cos(mine, ref["routed_part"])
+                 msgs.append(f"routed {c_r:.6f}")
+                 ok &= c_r > 0.999
+@@ -314,7 +317,13 @@ def main():
+                 off, n = lay["tl"]
+                 tl = scratch[off : off + n].view(torch.int64).view(K.BLOCKS, -1).cpu()
+                 t0 = tl[:, 0].min()
+-                for p in range(17):
++                meds = []
++                for p in (4, 9, 12, 13, 15, 18, 16):
++                    v = tl[:, p]
++                    v = v[v > 0]
++                    meds.append(f"{p}:{float((v - t0).float().median()) / 100:.1f}")
++                print(f"  rank {rank} medians " + " ".join(meds), flush=True)
++                for p in range(24):
+                     v = tl[:, p]
+                     v = v[v > 0]
+                     if v.numel():
+diff --git a/vllm/models/ergo/amd/mono/common/precompile.py b/vllm/models/ergo/amd/mono/common/precompile.py
+index b1b99aff4..0dd5e33b8 100644
+--- a/vllm/models/ergo/amd/mono/common/precompile.py
++++ b/vllm/models/ergo/amd/mono/common/precompile.py
+@@ -22,3 +22,21 @@ def compile_only(launch) -> None:
+             os.environ.pop("COMPILE_ONLY", None)
+         else:
+             os.environ["COMPILE_ONLY"] = old
++
++
++def run_compiled(launcher, *args) -> None:
++    """Launch through the compiled callable of a FlyDSL launcher (compiled on
++    the first call): a jit launcher's own call re-checks its signature each
++    time, too slow on the host for a launch a layer."""
++    import flydsl.compiler as flyc
++    from flydsl.utils import env
++
++    if env.compile.compile_only:
++        flyc.compile(launcher, *args)
++        return
++    compiled = getattr(launcher, "_cf", None)
++    if compiled is not None:
++        compiled(*args)
++        return
++    # flyc.compile runs the launch once; its result serves the later calls
++    launcher._cf = flyc.compile(launcher, *args)
+diff --git a/vllm/models/ergo/amd/mono/layer.py b/vllm/models/ergo/amd/mono/layer.py
+index 20d8f76d6..8df964d6d 100644
+--- a/vllm/models/ergo/amd/mono/layer.py
++++ b/vllm/models/ergo/amd/mono/layer.py
+@@ -36,6 +36,7 @@ from vllm.models.ergo.amd.mono.base import (
+ )
+ from vllm.models.ergo.amd.mono.common import guard
+ from vllm.models.ergo.amd.mono.common.plan import kernel_sources, key_tuple
++from vllm.models.ergo.amd.mono.common.precompile import run_compiled
+ from vllm.models.ergo.amd.mono.common.stamps import TL_POINTS, stamp, timeline_row
+ from vllm.models.ergo.amd.mono.common.sync import (
+     Mailbox,
+@@ -50,7 +51,6 @@ from vllm.models.ergo.amd.mono.stages import experts as E
+ from vllm.models.ergo.amd.mono.stages import gemv
+ from vllm.models.ergo.amd.mono.stages import route as R
+ from vllm.models.ergo.amd.mono.stages import shared as SH
+-from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
+ 
+ SOURCES = kernel_sources(__name__)
+ H, S_MAX, TP = L.HIDDEN, L.MAX_TOKENS, L.TP
+@@ -125,7 +125,8 @@ def scratch_layout(s: int) -> dict:
+     picks = s * L.TOPK
+     lay = pair_layout(
+         {
+-            **{f"msq{i}": NRED * s for i in range(1, 6)},
++            "stat1": NRED * s * B.STAT_SLOTS,
++            "stat2": NRED * s * B.STAT_SLOTS,
+             "xqf": NRED,
+             "rpart": R.R_TASKS * s * L.ROWS,
+             "rlog": s * L.EXPERTS,
+@@ -151,7 +152,7 @@ def scratch_layout(s: int) -> dict:
+ 
+ 
+ MAILBOXES = (
+-    "msq1", "msq2", "msq3", "msq4", "msq5", "xqf", "rpart", "rlog", "spart", "hsf",
++    "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
+     "ugf", "ssqe", "rstd",
+ )  # fmt: skip
+ BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+@@ -239,6 +240,7 @@ def build_layer(key: LayerBuild):
+         scan: fx.Array[fx.Int32, WAVES, 16]
+         ssq: fx.Array[fx.Float32, L.LOCAL * S_MAX, 16]
+         rstd: fx.Array[fx.Float32, S_MAX * L.TOPK, 16]
++        stats: fx.Array[fx.Float32, S_MAX * B.STAT_SLOTS, 16]
+ 
+     keyed = key_tuple(key, SOURCES)
+     name = f"ergo_mono_layer_s{s}" + ("" if key.upto == "all" else f"_{key.upto}")
+@@ -305,7 +307,9 @@ def build_layer(key: LayerBuild):
+                 "eps": key.eps,
+                 "put": mb.put,
+                 "put_bf": mb.put_bf,
++                "put_words": mb.put_words,
+                 "poll": mb.poll,
++                "poll_masked": mb.poll_masked,
+                 "publish": lambda a, i, v, who: publish(mb.put, a, i, v, who),
+                 "red": lds.red.ptr,
+                 "rs": lds.rs.ptr,
+@@ -314,6 +318,7 @@ def build_layer(key: LayerBuild):
+                 "y_lds": st_lds.y.peek().y.ptr,
+                 "ssq_lds": lds.ssq.ptr,
+                 "rstd_lds": lds.rstd.ptr,
++                "stats": lds.stats.ptr,
+                 "rt": {
+                     "route": lds.route.ptr,
+                     "flag": lds.flag.ptr,
+@@ -360,21 +365,26 @@ def build_layer(key: LayerBuild):
+             # ---- wo and its all-reduce push (the router's and the shared
+             # up's weights in flight first), then the attention boundary
+             if is_r:
++                issued = B.o_issue(c)
+                 rops = R.router_loads(c, bid - R0)
+-                B.run_oproj(c, [B.o_loads(c, bid + BLOCKS * j) for j in range(2)])
++                B.run_oproj(c, issued)
++                stamp(c, 17)
+                 B.wait_x(c)
+                 stamp(c, 5)
+                 R.stage_router(c, bid - R0, rops)
+                 stamp(c, 6)
+             if is_u:
++                issued = B.o_issue(c)
+                 uops = SH.up_loads(c, bid - U0)
+-                B.run_oproj(c, [B.o_loads(c, bid + BLOCKS * j) for j in range(2)])
++                B.run_oproj(c, issued)
++                stamp(c, 17)
+                 B.wait_x(c)
+                 stamp(c, 5)
+                 SH.stage_up(c, bid - U0, uops)
+                 stamp(c, 6)
+             if ~(is_r | is_u):
+-                B.run_oproj(c, [B.o_loads(c, bid + BLOCKS * j) for j in range(2)])
++                B.run_oproj(c, B.o_issue(c))
++                stamp(c, 17)
+             stamp(c, 1)
+             if bid < NRED:
+                 B.stage_attn_boundary(c, bid)
+@@ -491,6 +501,6 @@ def run_layer(key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, la
+     }
+     missing = set(ABI) - set(vals)
+     L.need(not missing, f"missing launch arguments {sorted(missing)}")
+-    _run_compiled(
++    run_compiled(
+         build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream()
+     )
+diff --git a/vllm/models/ergo/amd/mono/stages/allreduce.py b/vllm/models/ergo/amd/mono/stages/allreduce.py
+new file mode 100644
+index 000000000..3a9167754
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/allreduce.py
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The launch's TP all-reduces of bf16 [S, H] partials over the peer regions
++`[src rank][token][hidden]` (tagged pairs). One-shot at a few rows: every rank
++pushes its partial to every rank, which sums them in rank order. Two-shot
++above (`two_shot`): a rank pushes each column only to the column's owner
++(rank col / (H / TP)), which sums the ranks' partials in rank order and pushes
++the bf16 sum to every other rank's slot [owner] (free there: the owner pushes
++its partial of its own columns only to itself); 2 / 8 of the one-shot's
++bytes a link, one hop more. Every rank reads the same bits either way."""
++
++import flydsl.expr as fx
++from flydsl.expr import range_constexpr
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import sum_partials
++from vllm.models.ergo.amd.mono.common.sync import Addr
++from vllm.models.ergo.amd.mono.ops import bf2_f32, traced
++
++H, TP = L.HIDDEN, L.TP
++OWN_COLS = H // TP
++
++
++def two_shot(s):
++    return s > 4
++
++
++def _peer_at(peers, p):
++    """`peers[p]` for a traced rank p."""
++    v = peers[0].value
++    for q in range(1, TP):
++        v = (p == q).select(peers[q].value, v)
++    return Addr(peers[0].region, peers[0].space, v)
++
++
++@traced
++def push(c, region, t, col, vs):
++    """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)."""
++    at = (c["rank"] * c["S"] + t) * H + col
++    if fx.const_expr(two_shot(c["S"])):
++        c["put_bf"](_peer_at(c["peer"][region], col // OWN_COLS), at, vs)
++    else:
++        for p in range_constexpr(TP):
++            c["put_bf"](c["peer"][region][p], at, vs)
++
++
++@traced
++def reduce(c, region, t, col):
++    """The fp32 sum (rank order) of every rank's pair of (token t, columns
++    col, col + 1)."""
++    s = c["S"]
++    own = c["peer"][region + "_own"]
++
++    def pair_of(src):
++        return ((src * s + t) * H + col) // 2
++
++    if fx.const_expr(not two_shot(s)):
++        return sum_partials(c["poll"], own, pair_of, TP)
++    owner = col // OWN_COLS
++    lo, hi = fx.Float32(0.0), fx.Float32(0.0)
++    if owner == c["rank"]:
++        lo, hi = sum_partials(c["poll"], own, pair_of, TP)
++        at = (owner * s + t) * H + col
++        for p in range_constexpr(TP):
++            if p != c["rank"]:
++                c["put_bf"](c["peer"][region][p], at, [lo, hi])
++    else:
++        lo, hi = bf2_f32(c["poll"]([(own, pair_of(owner), 1)])[0][0])
++    return lo, hi
+diff --git a/vllm/models/ergo/amd/mono/stages/boundary.py b/vllm/models/ergo/amd/mono/stages/boundary.py
+index 4e951016d..d6ef8ee2e 100644
+--- a/vllm/models/ergo/amd/mono/stages/boundary.py
++++ b/vllm/models/ergo/amd/mono/stages/boundary.py
+@@ -19,12 +19,13 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
+ from flydsl._mlir import ir
+ from flydsl._mlir.dialects import llvm
+ from flydsl.expr import gpu, range_constexpr
++from flydsl.expr.typing import T
+ from flydsl.expr import math as fmath
+ from flydsl.expr.typing import T
+ 
+ from vllm.models.ergo.amd.mono import layout as L
+ from vllm.models.ergo.amd.mono.common.stamps import stamp
+-from vllm.models.ergo.amd.mono.base import WAVES, row_sum, sum_partials
++from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+ from vllm.models.ergo.amd.mono.ops import (
+     CM_DEV,
+     bf16_pair,
+@@ -37,6 +38,7 @@ from vllm.models.ergo.amd.mono.ops import (
+     xred,
+     xshfl,
+ )
++from vllm.models.ergo.amd.mono.stages import allreduce as AR
+ from vllm.models.ergo.amd.mono.stages import gemv
+ 
+ H = L.HIDDEN
+@@ -114,108 +116,139 @@ def stage_o(c, rg, ops):
+         rp = tid % (L.ROWS // 2)
+         v0 = bf16_round(row_sum(red, 2 * rp, i))
+         v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
+-        at = (c["rank"] * s + i) * H + rg * L.ROWS + 2 * rp
+-        for p in range_constexpr(L.TP):
+-            c["put_bf"](c["peer"]["ar1"][p], at, [v0, v1])
++        AR.push(c, "ar1", i, rg * L.ROWS + 2 * rp, [v0, v1])
+     gpu.barrier()
+ 
+ 
++def o_issue(c):
++    """The core rows (16 B a thread) and this CTA's wo weights (rows 16 (bid +
++    256 j) ..), issued first: loads return in issue order, so a prefetch
++    issued after them does not hold them back."""
++    s, tid = c["S"], c["tid"]
++    words = s * L.CORE // 8
++    core = [
++        fx.Vector(
++            bo.buffer_load(
++                rsrc(c["args"]["core"]),
++                fx.min(tid + 512 * i, words - 1) * 4,
++                vec_width=4,
++                dtype=T.i32,
++            )
++        )
++        for i in range(-(-words // 512))
++    ]
++    return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
++
++
+ @traced
+-def run_oproj(c, oops):
+-    """This CTA's wo tasks (rows 16 (bid + 256 j) ..) on the core rows, their
+-    weights `oops` in flight."""
+-    gemv.rows_to_lds(
+-        c["tid"], c["args"]["core"], L.CORE, c["S"], c["xl"], L.CORE + gemv.LDS_PAD
+-    )
++def run_oproj(c, issued):
++    """This CTA's wo tasks on the core rows (`o_issue`'s loads)."""
++    s, tid = c["S"], c["tid"]
++    core, oops = issued
++    words = s * L.CORE // 8
++    xrow = L.CORE + gemv.LDS_PAD
++    for i in range_constexpr(len(core)):
++        e = fx.min(tid + 512 * i, words - 1)
++        if tid + 512 * i < words:
++            fx.ptr_store(
++                core[i], c["xl"] + (e // (L.CORE // 8) * xrow + e % (L.CORE // 8) * 8) // 2
++            )
++    gpu.barrier()
+     for j in range_constexpr(len(oops)):
+         stage_o(c, c["bid"] + 256 * j, oops[j])
+ 
+ 
+-# ---------------------------------------------------------------- rstd
++# ---------------------------------------------------------------- row sums
++STAT_SLOTS = 12  # a (task, token)'s partial sums in a STAT region
++
++
+ @traced
+-def load_rstd(c, region, rs):
+-    """Every boundary task's partial sums of squares in `region` -> each
+-    token's rstd (fp32 sum in task order) -> LDS `rs`. A wave waits on the
+-    last token's first, so the full polls don't spin."""
+-    s, tid, lane, red = c["S"], c["tid"], c["lane"], c["red"]
+-    if tid < NRED:
+-        c["poll"]([(region, tid * s + s - 1, 1)])
+-    gpu.barrier()
++def _put_stats(c, region, j, t, mine, vals):
++    """This task's partial sums `vals` of token t (each over the wave's 128
++    columns) -> STAT pairs (j, t)."""
++    sums = [wave_sum(v) for v in vals]
++    if mine & (c["lane"] == 0):
++        # two pairs a store: a buffer store carries at most 4 dwords
++        for q in range_constexpr(0, len(sums), 2):
++            c["put_words"](
++                region,
++                (j * c["S"] + t) * STAT_SLOTS + q,
++                [x.bitcast(fx.Int32) for x in sums[q : q + 2]],
++            )
++
++
++@traced
++def load_stats(c, region, nv):
++    """Every boundary task's `nv` partial sums of each token -> their totals
++    in LDS `stats` [token][STAT_SLOTS], a lane a task, summed over the wave in
++    one fixed order (the same on every task)."""
++    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+     for p in range_constexpr(token_passes(s)):
+-        t = tid // 64 + WAVES * p
++        t = wave + WAVES * p
+         if t < s:
+-            v = c["poll"]([(region, lane * s + t, 1)])[0][0]
+-            fx.ptr_store(f32_of(v), red + (t * 64 + lane))
+-    gpu.barrier()
+-    if tid < s:
+-        tot = fx.ptr_load(red + tid * 64)
+-        for q in range_constexpr(1, NRED):
+-            tot = tot + fx.ptr_load(red + (tid * 64 + q))
+-        r = hw_rsq(tot * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
+-        fx.ptr_store(r, rs + tid)
++            got = c["poll_masked"](
++                [
++                    (region, (lane * s + t) * STAT_SLOTS + q, min(2, nv - q))
++                    for q in range(0, nv, 2)
++                ]
++            )
++            for v in range_constexpr(nv):
++                tot = wave_sum(f32_of(got[v // 2][v % 2]))
++                if lane == 0:
++                    fx.ptr_store(tot, c["stats"] + (t * STAT_SLOTS + v))
+     gpu.barrier()
+ 
+ 
+-@traced
+-def _put_ssq(c, region, j, t, mine, sq):
+-    sq = wave_sum(sq)
+-    if mine & (c["lane"] == 0):
+-        c["put"](region, j * c["S"] + t, sq)
++def _stat(c, t, v):
++    return fx.ptr_load(c["stats"] + (t * STAT_SLOTS + v))
++
++
++def _rsq(c, ssq):
++    return hw_rsq(ssq * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
+ 
+ 
+ # ---------------------------------------------------------------- after attention
+ @traced
+ def stage_attn_boundary(c, j):
+-    """Columns 128 j .. (module docstring): AR1 -> branch; rstd1; RES1;
+-    rstd2; x -> XBUF, XQ, XQS; then XQF pair j."""
++    """Columns 128 j .. (module docstring): AR1 -> branch b; one hand-off of
++    the row sums that give both norms: with P = bc1 pw, Q = rc1 residual and
++    z = r1 P b + Q, sum z^2 = r1^2 sum (P b)^2 + 2 r1 sum P b Q + sum Q^2; z ->
++    RES1; x = bf16(z r2 ffn_w) -> XBUF, XQ, XQS; then XQF pair j."""
+     s, tid, lane = c["S"], c["tid"], c["lane"]
+     a = c["args"]
+     np_ = token_passes(s)
+     col = j * COLS + 2 * lane
+-    br = []
+-    for p in range_constexpr(np_):
+-        tt = tid // 64 + WAVES * p
+-        t = fx.min(tt, s - 1)
+-        lo, hi = sum_partials(
+-            c["poll"],
+-            c["peer"]["ar1_own"],
+-            lambda src, t=t: ((src * s + t) * H + col) // 2,
+-            L.TP,
+-        )
+-        b0, b1 = bf16_round(lo), bf16_round(hi)
+-        br.append((b0, b1))
+-        _put_ssq(c, c["msq1"], j, t, tt < s, b0 * b0 + b1 * b1)
+-    stamp(c, 2)
+-    load_rstd(c, c["msq1"], c["rs"])
+-    stamp(c, 3)
+     pw0, pw1 = _f2(a["post_attn_w"], col)
+     bc0, bc1 = _f2(a["attn_bc"], col)
+     rc0, rc1 = _f2(a["attn_rc"], col)
+-    res = []
++    p0, p1 = bc0 * pw0, bc1 * pw1
++    br = []
+     for p in range_constexpr(np_):
+         tt = tid // 64 + WAVES * p
+         t = fx.min(tt, s - 1)
+-        r = fx.ptr_load(c["rs"] + t)
+         x0, x1 = _f2(a["residual"], t * H + col)
+-        b0, b1 = br[p]
+-        z0 = bc0 * (b0 * r * pw0) + rc0 * x0
+-        z1 = bc1 * (b1 * r * pw1) + rc1 * x1
+-        res.append((z0, z1))
+-        if tt < s:
+-            bo.buffer_store(
+-                fx.Vector.from_elements([z0, z1], fx.Float32),
+-                rsrc(c["res1"]),
+-                t * H + col,
+-            )
+-        _put_ssq(c, c["msq2"], j, t, tt < s, z0 * z0 + z1 * z1)
+-    load_rstd(c, c["msq2"], c["rs"])
++        lo, hi = AR.reduce(c, "ar1", t, col)
++        b0, b1 = bf16_round(lo), bf16_round(hi)
++        q0, q1 = rc0 * x0, rc1 * x1
++        br.append((b0, b1, x0, x1))
++        _put_stats(
++            c, c["stat1"], j, t, tt < s,
++            [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
++             p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1],
++        )  # fmt: skip
++    stamp(c, 2)
++    load_stats(c, c["stat1"], 4)
++    stamp(c, 3)
+     fw0, fw1 = _f2(a["ffn_w"], col)
+     for p in range_constexpr(np_):
+         tt = tid // 64 + WAVES * p
+         t = fx.min(tt, s - 1)
+-        r = fx.ptr_load(c["rs"] + t)
+-        z0, z1 = res[p]
+-        y0, y1 = bf16_round(z0 * r * fw0), bf16_round(z1 * r * fw1)
++        r1 = _rsq(c, _stat(c, t, 0))
++        r2 = _rsq(c, r1 * r1 * _stat(c, t, 1) + fx.Float32(2.0) * r1 * _stat(c, t, 2) + _stat(c, t, 3))
++        b0, b1, x0, x1 = br[p]
++        z0 = bc0 * (b0 * r1 * pw0) + rc0 * x0
++        z1 = bc1 * (b1 * r1 * pw1) + rc1 * x1
++        y0, y1 = bf16_round(z0 * r2 * fw0), bf16_round(z1 * r2 * fw1)
+         # the MXFP8 block of 32 columns: 16 lanes
+         amax = fx.max(fx.Float32(fmath.absf(y0)), fx.Float32(fmath.absf(y1)))
+         for off in range_constexpr(4):
+@@ -227,6 +260,11 @@ def stage_attn_boundary(c, j):
+         c16 = xshfl(code, 16)
+         codes = code | (c16 << 8) | (xshfl(code, 32) << 16) | (xshfl(c16, 32) << 24)
+         if tt < s:
++            bo.buffer_store(
++                fx.Vector.from_elements([z0, z1], fx.Float32),
++                rsrc(c["res1"]),
++                t * H + col,
++            )
+             bo.buffer_store(
+                 _pair(y0, y1), rsrc(c["xbuf"]), (t * H + col) // 2, cache_modifier=CM_DEV
+             )
+@@ -252,74 +290,68 @@ def wait_x(c):
+ # ---------------------------------------------------------------- after the FFN
+ @traced
+ def stage_ffn_boundary(c, j):
+-    """Columns 128 j .. (module docstring): AR2 -> shared, rstd3, the shared
+-    term; AR3 -> routed, + shared -> branch; rstd4; the residual mix ->
+-    `res_out`; rstd5; the next input -> `out`."""
++    """Columns 128 j .. (module docstring): AR2 -> shared S, AR3 -> routed R;
++    one hand-off of the row sums that give all three norms. With Sn = S
++    shared_scale, the branch is R + r3 Sn, P = bc2 pw2, Q = rc2 RES1 and the
++    residual z = r4 P (R + r3 Sn) + Q, so sum S^2, the branch's and z's sums
++    of squares expand into sums known before r3 and r4 (the bf16 roundings of
++    the shared term and the branch left out of the norms' sums). z ->
++    `res_out`; the next input bf16(z r5 next_w) -> `out`."""
+     s, tid, lane = c["S"], c["tid"], c["lane"]
+     a = c["args"]
+     np_ = token_passes(s)
+     col = j * COLS + 2 * lane
+-    sh = []
+-    for p in range_constexpr(np_):
+-        tt = tid // 64 + WAVES * p
+-        t = fx.min(tt, s - 1)
+-        lo, hi = sum_partials(
+-            c["poll"],
+-            c["peer"]["ar2_own"],
+-            lambda src, t=t: ((src * s + t) * H + col) // 2,
+-            L.TP,
+-        )
+-        v0, v1 = bf16_round(lo), bf16_round(hi)
+-        sh.append((v0, v1))
+-        _put_ssq(c, c["msq3"], j, t, tt < s, v0 * v0 + v1 * v1)
+-    load_rstd(c, c["msq3"], c["rs"])
+     ss0, ss1 = _f2(a["shared_scale"], col)
+-    br = []
+-    for p in range_constexpr(np_):
+-        tt = tid // 64 + WAVES * p
+-        t = fx.min(tt, s - 1)
+-        r = fx.ptr_load(c["rs"] + t)
+-        v0, v1 = sh[p]
+-        lo, hi = sum_partials(
+-            c["poll"],
+-            c["peer"]["ar3_own"],
+-            lambda src, t=t: ((src * s + t) * H + col) // 2,
+-            L.TP,
+-        )
+-        b0 = bf16_round(bf16_round(lo) + bf16_round(v0 * r * ss0))
+-        b1 = bf16_round(bf16_round(hi) + bf16_round(v1 * r * ss1))
+-        br.append((b0, b1))
+-        _put_ssq(c, c["msq4"], j, t, tt < s, b0 * b0 + b1 * b1)
+-    load_rstd(c, c["msq4"], c["rs"])
+     pw0, pw1 = _f2(a["post_ffn_w"], col)
+     bc0, bc1 = _f2(a["ffn_bc"], col)
+     rc0, rc1 = _f2(a["ffn_rc"], col)
+-    res = []
++    p0, p1 = bc0 * pw0, bc1 * pw1
++    vals = []
+     for p in range_constexpr(np_):
+         tt = tid // 64 + WAVES * p
+         t = fx.min(tt, s - 1)
+-        r = fx.ptr_load(c["rs"] + t)
+         x0, x1 = _f2(c["res1"], t * H + col)
+-        b0, b1 = br[p]
+-        z0 = bc0 * (b0 * r * pw0) + rc0 * x0
+-        z1 = bc1 * (b1 * r * pw1) + rc1 * x1
+-        res.append((z0, z1))
++        s0, s1 = AR.reduce(c, "ar2", t, col)
++        g0, g1 = AR.reduce(c, "ar3", t, col)
++        s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
++        n0, n1 = s0 * ss0, s1 * ss1
++        q0, q1 = rc0 * x0, rc1 * x1
++        vals.append((s0, s1, g0, g1, x0, x1))
++        pp0, pp1 = p0 * p0, p1 * p1
++        _put_stats(
++            c, c["stat2"], j, t, tt < s,
++            [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
++             n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
++             pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
++             p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
++             q0 * q0 + q1 * q1],
++        )  # fmt: skip
++    stamp(c, 18)
++    load_stats(c, c["stat2"], 10)
++    stamp(c, 19)
++    nw0, nw1 = _f2(a["next_w"], col)
++    for p in range_constexpr(np_):
++        tt = tid // 64 + WAVES * p
++        t = fx.min(tt, s - 1)
++        r3 = _rsq(c, _stat(c, t, 0))
++        r4 = _rsq(c, _stat(c, t, 1) + fx.Float32(2.0) * r3 * _stat(c, t, 2) + r3 * r3 * _stat(c, t, 3))
++        zz = (
++            r4 * r4 * (_stat(c, t, 4) + fx.Float32(2.0) * r3 * _stat(c, t, 5) + r3 * r3 * _stat(c, t, 6))
++            + fx.Float32(2.0) * r4 * (_stat(c, t, 7) + r3 * _stat(c, t, 8))
++            + _stat(c, t, 9)
++        )
++        r5 = _rsq(c, zz)
++        s0, s1, g0, g1, x0, x1 = vals[p]
++        b0 = bf16_round(g0 + bf16_round(s0 * r3 * ss0))
++        b1 = bf16_round(g1 + bf16_round(s1 * r3 * ss1))
++        z0 = bc0 * (b0 * r4 * pw0) + rc0 * x0
++        z1 = bc1 * (b1 * r4 * pw1) + rc1 * x1
+         if tt < s:
+             bo.buffer_store(
+                 fx.Vector.from_elements([z0, z1], fx.Float32),
+                 rsrc(a["res_out"]),
+                 t * H + col,
+             )
+-        _put_ssq(c, c["msq5"], j, t, tt < s, z0 * z0 + z1 * z1)
+-    load_rstd(c, c["msq5"], c["rs"])
+-    nw0, nw1 = _f2(a["next_w"], col)
+-    for p in range_constexpr(np_):
+-        tt = tid // 64 + WAVES * p
+-        t = fx.min(tt, s - 1)
+-        r = fx.ptr_load(c["rs"] + t)
+-        z0, z1 = res[p]
+-        if tt < s:
+             bo.buffer_store(
+-                _pair(z0 * r * nw0, z1 * r * nw1), rsrc(a["out"]), (t * H + col) // 2
++                _pair(z0 * r5 * nw0, z1 * r5 * nw1), rsrc(a["out"]), (t * H + col) // 2
+             )
+-
+diff --git a/vllm/models/ergo/amd/mono/stages/experts.py b/vllm/models/ergo/amd/mono/stages/experts.py
+index dbdb4a030..243a2bcef 100644
+--- a/vllm/models/ergo/amd/mono/stages/experts.py
++++ b/vllm/models/ergo/amd/mono/stages/experts.py
+@@ -36,6 +36,7 @@ from vllm.models.ergo.amd.mono.ops import (
+     xred,
+     xshfl,
+ )
++from vllm.models.ergo.amd.mono.stages import allreduce as AR
+ from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
+ from vllm.models.ergo.amd.mono.stages.route import pick_weight
+ 
+@@ -385,9 +386,7 @@ def stage_combine(c):
+                     )
+                     term = bf16_round(y * r * sc) * wt
+                     acc[d] = loc.select(acc[d] + term, acc[d])
+-            at = (c["rank"] * s + t) * H + rgd * ROWS + 2 * rp
+             v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
+-            for p in range_constexpr(L.TP):
+-                c["put_bf"](c["peer"]["ar3"][p], at, [v0, v1])
++            AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
+     gpu.barrier()
+ 
+diff --git a/vllm/models/ergo/amd/mono/stages/shared.py b/vllm/models/ergo/amd/mono/stages/shared.py
+index 956a79de8..8c5d55c75 100644
+--- a/vllm/models/ergo/amd/mono/stages/shared.py
++++ b/vllm/models/ergo/amd/mono/stages/shared.py
+@@ -12,6 +12,7 @@ from flydsl.expr import gpu, range_constexpr
+ from vllm.models.ergo.amd.mono import layout as L
+ from vllm.models.ergo.amd.mono.base import row_sum
+ from vllm.models.ergo.amd.mono.ops import CM_DEV, bf16_pair, bf16_round, rsrc, traced
++from vllm.models.ergo.amd.mono.stages import allreduce as AR
+ from vllm.models.ergo.amd.mono.stages import gemv
+ 
+ H, SI, ROWS = L.HIDDEN, L.SI, L.ROWS
+@@ -86,7 +87,5 @@ def stage_down(c, rgd, ops):
+         i, rp = tid // (ROWS // 2), tid % (ROWS // 2)
+         v0 = bf16_round(row_sum(red, 2 * rp, i))
+         v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
+-        at = (c["rank"] * s + i) * H + rgd * ROWS + 2 * rp
+-        for p in range_constexpr(L.TP):
+-            c["put_bf"](c["peer"]["ar2"][p], at, [v0, v1])
++        AR.push(c, "ar2", i, rgd * ROWS + 2 * rp, [v0, v1])
+     gpu.barrier()
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,1 @@
+agentx-n1-tuned-c12            out=428 tok/s in=63092 tok/s req=590 err=0.0% TTFT p50/p90/p99=816/2214/5131 ms ITL p50/p99=3.30/12.0 ms intvty p50=303 e2e p50/p99=2.0/29.1 s prefix_hit=0.913 (theory 0.969) AL=3.96 preempt=0

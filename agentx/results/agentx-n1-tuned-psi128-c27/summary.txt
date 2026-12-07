@@ -1,0 +1,1 @@
+agentx-n1-tuned-psi128-c27     out=914 tok/s in=116136 tok/s req=1299 err=0.0% TTFT p50/p90/p99=1949/4244/30172 ms ITL p50/p99=5.10/67.7 ms intvty p50=196 e2e p50/p99=3.7/68.2 s prefix_hit=0.904 (theory 0.963) AL=3.96 preempt=0

@@ -1,0 +1,1 @@
+agentx-n1-tuned-k8-c26         out=873 tok/s in=111990 tok/s req=1188 err=0.0% TTFT p50/p90/p99=1597/3792/20671 ms ITL p50/p99=5.02/89.5 ms intvty p50=199 e2e p50/p99=3.3/61.2 s prefix_hit=0.904 (theory 0.965) AL=4.28 preempt=0

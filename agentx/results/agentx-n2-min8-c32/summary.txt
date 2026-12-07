@@ -1,0 +1,1 @@
+agentx-n2-min8-c32             out=1047 tok/s in=142084 tok/s req=1475 err=0.0% TTFT p50/p90/p99=1543/4083/17789 ms ITL p50/p99=6.53/59.6 ms intvty p50=153 e2e p50/p99=3.6/84.1 s prefix_hit=0.906 (theory 0.965) AL=3.96 preempt=0

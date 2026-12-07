@@ -2,6 +2,36 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on one 8x MI350X node, TP8 + EP8.
 
+## Against SGLang on 8x B200 (December 2026)
+
+![Pareto](pareto_mi350x_vs_b200.png)
+
+Both systems measured by us with the same client, corpus and settings: `agentx-harness` 1.0.14, `semianalysis_cc_traces_weka_062126`, FAST mode (1200 s, one warm-up request per lane), DSpark k=6 at InferenceX's golden acceptance length 3.96. Total throughput per GPU counts input (cached included) and output tokens; interactivity is 1 / P90 of the per-request inter-token latency. B200: `lmsysorg/sglang:ergo` with the SGLang cookbook's Balanced MegaMoE + DSpark + FP8 KV flags (`scripts/b200_sglang_point.sh`, raw artifacts not included). MI350X: the points below (`agentx_pareto.py` on `pareto_mi350x_vs_b200.csv`).
+
+Every measured B200 point is beaten on both axes by a measured MI350X point:
+
+| B200 point | B200 tok/s/GPU @ tok/s/user | MI350X point | MI350X tok/s/GPU @ tok/s/user |
+|---|---|---|---|
+| c1 | 2,879 @ 270.2 | c1 | 2,896 @ 296.1 |
+| c8, `--prefill-decode-interval 96` | 6,092 @ 207.8 | c10 | 7,390 @ 214.2 |
+| c16, pdi 96 | 9,068 @ 152.8 | c20 | 10,043 @ 157.1 |
+| c24, pdi 96 | 11,950 @ 129.0 | c24 | 12,388 @ 132.4 |
+| c32, pdi 96 | 13,340 @ 113.2 | c26 | 14,173 @ 114.9 |
+| c32, max running 40, pdi 48 | 14,751 @ 111.0 | c27, 16K batched tokens, psi 128 | 14,900 @ 113.0 |
+| c32 (default) | 15,191 @ 54.2 | c32 | 17,830 @ 91.4 |
+| c64, max running 72, pdi 16 | 10,946 @ 51.7 | c64, 32 active, psi 16 | 25,033 @ 41.7 |
+
+The margin at B200's 111 tok/s/user point is within run-to-run noise (about 2 % in throughput and up to 5-8 % in interactivity between repeated runs near the knee); elsewhere it is 3-30 %. At the same concurrency c16 B200 stays about 2 % ahead in throughput: its prefill (time to first token p50 183 ms vs our ~1 s) completes more agent turns, while our P90 interactivity is equal. The c1, c8 and c64 MI350X points are from the `0011` image (sections below); the rest are this round's.
+
+MI350X recipe for this round: `0001`-`0014` (the monokernel in `0012`-`0013` is off without `--monokernel`), the tuned GEMM rows, `scripts/serve_recommended.sh` with `K=6`, golden AL 3.96, `--max-num-batched-tokens 32768` (16384 where noted), `--prefill-schedule-interval 96` (psi; 128 where noted), and the environment `VLLM_ROCM_ERGO_FUSED_AR_NORM=1 VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`, Rust frontend. Results: `results/agentx-n1-*`, `results/agentx-n2-*` (two 8x MI350X nodes, 1000 W).
+
+What this round changed and what each did:
+
+- `0012`: the shared expert on a second stream (`VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1`), which also removes Inductor's copy of the MoE input; `0014` runs its relu2 in place (two launches instead of four). c16: 8,708 @ 148.4 -> 8,892 @ 153.2.
+- Tuned bf16 GEMM rows for M 16-32 (5 rows; the tuner found no valid candidate for the other M 16-64 shapes). Within noise at c16, c24 129.3 -> 132.4.
+- `0014`: `--prefill-schedule-min-decodes N` (the throttle only with at least N decoding requests, SGLang's `--prefill-decode-interval-min-bs`) and `--prefill-schedule-free-tokens N` (never throttle a prefill of at most N new tokens). Both cut TTFT (c16 p50 1,030 -> 165-650 ms) but cost P90 interactivity; none is on the frontier.
+- `0012`-`0013`: an MoE-layer monokernel (`vllm/models/ergo/amd/mono`, one FlyDSL launch from the attention output to the next layer's input, 1-16 rows, `--monokernel`). Correct (outputs within 1e-6 cosine of a torch reference on 8 GPUs, coherent serving output), but not faster than the stock path yet: 63 / 114 / 138 us per layer at 1 / 8 / 16 rows against ~120 us for the same part of the stock layer at 8 rows; serving TPOT c1 2.42 vs 2.48 ms, c2 3.07 vs 2.54 ms.
+
 ## Current recipe and numbers
 
 - **Patches:** `patches/0001`–`0011`, and `patches/amd-kernels/0001`–`0002` on top of the pinned amd-kernels commit.

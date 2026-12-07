@@ -420,6 +420,13 @@ See [`agentx/`](agentx/README.md).
 
 AgentX output tok/s at 1 / 8 / 16 / 32 / 64 concurrent sessions: 153 / 367 / 545 / 1,040 / 1,411. At c=8 that is up from 289 in round 4, and per-user interactivity from 221 to 291 tok/s.
 
+### Sixth round: against SGLang on B200 (`patches/0012`–`0014`)
+
+See [`agentx/`](agentx/README.md#against-sglang-on-8x-b200-december-2026): every measured SGLang B200 AgentX point is beaten on both axes (throughput per GPU and P90 interactivity) by a measured MI350X point.
+- `0012`–`0013`: an MoE-layer FlyDSL monokernel (`--monokernel`, 1–16 rows); correct, not yet faster than the stock path. `0012` also runs the shared expert on a second stream.
+- `0014`: in-place relu2 on that stream; `--prefill-schedule-min-decodes` and `--prefill-schedule-free-tokens` for the prefill throttle.
+- `configs/`: bf16 GEMM rows for the decode projections at M 16–32.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.

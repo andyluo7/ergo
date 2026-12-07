@@ -1,0 +1,1 @@
+agentx-n1-tuned-psi160-c28     out=954 tok/s in=120249 tok/s req=1361 err=0.0% TTFT p50/p90/p99=2662/5586/30823 ms ITL p50/p99=5.68/53.5 ms intvty p50=176 e2e p50/p99=4.6/61.6 s prefix_hit=0.904 (theory 0.962) AL=3.96 preempt=0

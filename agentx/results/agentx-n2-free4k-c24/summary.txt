@@ -1,0 +1,1 @@
+agentx-n2-free4k-c24           out=795 tok/s in=99764 tok/s req=1023 err=0.0% TTFT p50/p90/p99=216/2925/25696 ms ITL p50/p99=4.86/38.8 ms intvty p50=206 e2e p50/p99=2.2/53.8 s prefix_hit=0.900 (theory 0.964) AL=3.96 preempt=0

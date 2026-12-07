@@ -1,0 +1,1 @@
+agentx-n2-stock-relu2-c28      out=980 tok/s in=123806 tok/s req=1397 err=0.0% TTFT p50/p90/p99=1905/4196/28512 ms ITL p50/p99=5.68/56.3 ms intvty p50=176 e2e p50/p99=3.8/58.6 s prefix_hit=0.906 (theory 0.962) AL=3.96 preempt=0

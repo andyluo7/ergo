@@ -1,0 +1,1 @@
+agentx-n2-tuned-mbt16k-c27     out=948 tok/s in=121455 tok/s req=1367 err=0.0% TTFT p50/p90/p99=1507/3378/21536 ms ITL p50/p99=5.67/42.1 ms intvty p50=176 e2e p50/p99=3.5/63.5 s prefix_hit=0.907 (theory 0.963) AL=3.96 preempt=0

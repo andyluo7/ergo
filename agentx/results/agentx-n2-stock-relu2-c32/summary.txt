@@ -1,0 +1,1 @@
+agentx-n2-stock-relu2-c32      out=1046 tok/s in=141595 tok/s req=1470 err=0.0% TTFT p50/p90/p99=1954/4261/26163 ms ITL p50/p99=6.34/47.8 ms intvty p50=157 e2e p50/p99=3.9/65.3 s prefix_hit=0.906 (theory 0.965) AL=3.96 preempt=0
