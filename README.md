@@ -449,7 +449,7 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
   shared-expert stream follows the fused boundary. GSM8K: TP4 98.50 %, TP8 97.75 %, DP8 98.00 %; throughput equal
   to the switch version with acceptance fixed at 3.96 (routes vs switches, output tok/s: TP4 c1 / c8 / c16
   282 / 1,163 / 1,639 vs 282 / 1,159 / 1,647, two rounds each; TP8 350 / 1,662 / 2,482 vs 351 / 1,661 / 2,467;
-  DP8 c8 / c32 918 / 2,300 vs 917 / 2,320).
+  DP8 c8 / c32 918 / 2,300 vs 918 / 2,335, two rounds each: 1.5 % at c32, inside the 2,286-2,349 spread of the runs).
 - **DBO all-reduce overlap with EP on one DP rank** (`ergo/dbo-tp-ep`, one condition in `ParallelConfig`): with one
   DP rank, EP shards the experts over the TP group without all-to-all, so `all-reduce-overlap` applies. TP8,
   prefill split at 2,048 tokens: TTFT 16K 523 -> 501 ms, 64K 1,790 -> 1,494 ms; 24K-prompt c8 487 -> 549 tok/s
