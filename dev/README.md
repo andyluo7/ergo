@@ -16,18 +16,22 @@ Helpers used while building round 6 (the monokernel and the B200 comparison); no
 | `scripts/validate_main.sh`, `docker-main/` | an image from vLLM main + the split branches; smoke, GSM8K and AgentX on it |
 | `marlowe_review.md` | MarloweAI's SGLang Ergo stack on MI355X: what we borrowed (TP4 + EP4) and what is left |
 
-## Split branches on vLLM main (not yet proposed upstream)
+## Split branches on vLLM main
 
-`andyluo7/vllm`, each on vLLM main `f656ef94f` (Ergo merged as #71117):
+`andyluo7/vllm`, each on vLLM main `f656ef94f` (Ergo merged as #71117). Upstream status and the drafted PR bodies:
+[`upstream/README.md`](upstream/README.md).
 
 | branch | content |
 |---|---|
-| `ergo/triton-draft-splitk` | Triton attention: split-K for non-causal (DSpark draft) blocks, window segments with a query margin (patch 0008) |
+| `ergo/triton-draft-splitk` | Triton attention: split-K for non-causal (DSpark draft) blocks, window segments with a query margin (patch 0008); same change as vllm#61760 |
 | `ergo/aiter-unified-attn` | AITER unified attention warm-up (no mid-serving JIT) and long prefill chunks through AITER FP8 flash attention (0007, 0010) |
 | `ergo/prefill-throttle-options` | `--prefill-schedule-min-decodes`, `--prefill-schedule-free-tokens`, with a scheduler test (0014) |
-| `ergo/rocm-moe` | Ergo on ROCm: AITER / amd-kernels ReLU² MXFP4 experts, fused EP, fused all-reduce boundary (TP4 / TP8), shared-expert stream, router scale (0001-0006, 0009, 0011, parts of 0012 / 0014) |
-| `ergo/rocm-all` | all of the above, the tested combination (image `docker-main/`: GSM8K 97.12 %) |
-| `ergo/monokernel-wip` | `rocm-all` + the MoE-layer monokernel (0012-0013), not for upstream yet |
+| `ergo/dbo-tp-ep` | DBO `all-reduce-overlap` with expert parallelism on one DP rank |
+| `ergo/rocm-torch-compile` | the backbone compiled on ROCm (also in `rocm-moe`) |
+| `ergo/rocm-moe` | Ergo on ROCm: AITER / amd-kernels ReLU² MXFP4 experts, fused EP, fused all-reduce boundary (TP4 / TP8), shared-expert stream, router scale, torch.compile on ROCm; the amd-kernels calls are `kernel_config.amd_kernels` routes (`relu2_norm_experts`, `fused_ep`, `allreduce_boundary`) |
+| `ergo/rocm-all-v2` | all of the above, the tested combination (`scripts/rebuild_branches.sh`; `ergo/rocm-all` is the round-7 build) |
+| `ergo/monokernel-wip-v2` | `rocm-all-v2` + the MoE-layer monokernel with sentinel all-reduce words and the next layer's attention front, not for upstream yet |
 
-amd-kernels: `andyluo7/amd-kernels` branches `ergo-ne64` (64 local experts, prefill-size calls) and `ergo-ranks4`
-(fused all-reduce boundary on 4 ranks).
+amd-kernels: `andyluo7/amd-kernels` branches `pr-ergo-relu2-norm-experts` (#30), `pr-ergo-fused-ep` (#31) and
+`pr-ergo-allreduce-boundary` (the 4/8-rank fused all-reduce boundary; no PR yet), each with its op-entry family and
+entry tests.

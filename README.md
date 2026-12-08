@@ -434,6 +434,36 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
 - `0015`: Ergo takes that boundary at TP4 (and with it the shared-expert stream).
 - The whole series is also rebased on vLLM main as split branches (`dev/README.md`); no upstream PRs opened yet.
 
+### Eighth round: main-branch gap, upstream preparation, prefix cache, monokernel v2 and DBO (December 2026)
+
+- **Main-branch AgentX gap.** On vLLM main the stack decodes at the same kernel speed but AgentX P90 interactivity
+  was 6-12 % lower. Compiling the backbone on ROCm (`support_torch_compile(enable_if=is_rocm)`: piecewise graphs
+  for mixed prefill-decode steps, which ran eager) recovers about half of the TP4 gap. A TP8 gap of about 7 %
+  remains: decode kernels are equal, server steps run about 5 % longer; AITER 0.1.30 vs 0.1.29 and main's own
+  changes are the suspects (an old-AITER swap into the main image fails on an undefined symbol).
+- **Prefix cache.** The server hits 0.904 of the 0.911 its block hashes allow; the 0.967 "theory" counted
+  aiperf trace hash ids, which do not map to vLLM's blocks (`dev/scripts/hit_analysis.py`).
+- **amd_kernels routes.** amd-kernels' Ergo kernels now have op entries (`moe/relu2_norm_experts_common`,
+  `norm/ergo_boundary_common`, with entry tests), and vLLM's Ergo calls them through `kernel_config.amd_kernels`
+  routes (`relu2_norm_experts`, `fused_ep`, `allreduce_boundary`) instead of `VLLM_ROCM_ERGO_*` switches; the
+  shared-expert stream follows the fused boundary. GSM8K: TP4 98.50 %, TP8 97.75 %, DP8 98.00 %; throughput equal
+  to the switch version with acceptance fixed at 3.96 (routes vs switches, output tok/s: TP4 c1 / c8 / c16
+  282 / 1,163 / 1,639 vs 282 / 1,159 / 1,647, two rounds each; TP8 350 / 1,662 / 2,482 vs 351 / 1,661 / 2,467;
+  DP8 c8 / c32 918 / 2,300 vs 917 / 2,320).
+- **DBO all-reduce overlap with EP on one DP rank** (`ergo/dbo-tp-ep`, one condition in `ParallelConfig`): with one
+  DP rank, EP shards the experts over the TP group without all-to-all, so `all-reduce-overlap` applies. TP8,
+  prefill split at 2,048 tokens: TTFT 16K 523 -> 501 ms, 64K 1,790 -> 1,494 ms; 24K-prompt c8 487 -> 549 tok/s
+  (acceptance fixed); GSM8K 97.75 -> 98.00 %.
+- **Monokernel v2.** Sentinel all-reduce words (no tags) are neutral. Splitting the experts' gate GEMM by output
+  columns was slower (+9 us a layer at 16 rows) and is dropped (`dev/monokernel/rejected_column_owned_ug.patch`).
+  The launch now also runs the next layer's attention front (wqkv GEMV, q / k RMSNorm, RoPE) on the CTAs the FFN
+  boundary leaves idle: +7-10 us a launch, minus the stock qkv GEMM and norm-RoPE kernels. Served with the front:
+  c1 369 vs 355 tok/s stock (+4 %), c2 601 vs 630, c4 / c8 equal; GSM8K 98.25 %. First point where the monokernel
+  beats the stock path.
+- **Upstream.** Checked against open PRs first: split-K for draft blocks duplicates vllm#61760, the AITER warm-up
+  overlaps vllm#49170, the ROCm MoE stack is being upstreamed by vllm#71245 / #71955 / #71956 / #71957 (from
+  amd-kernels #30 / #31), and DBO overlaps vllm#72854. Plan, bodies and commands: `dev/upstream/`.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.

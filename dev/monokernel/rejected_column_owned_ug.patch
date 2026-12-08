@@ -1,0 +1,175 @@
+diff --git a/vllm/models/ergo/amd/mono/layer.py b/vllm/models/ergo/amd/mono/layer.py
+index 0c88cac982..f030089f66 100644
+--- a/vllm/models/ergo/amd/mono/layer.py
++++ b/vllm/models/ergo/amd/mono/layer.py
+@@ -133,6 +133,7 @@ def scratch_layout(s: int) -> dict:
+             "spart": SH.UP_GROUPS * s * L.ROWS,
+             "hsf": SH.UP_GROUPS,
+             "ugf": L.LOCAL * E.UG_GROUPS,
++            "ugpart": L.LOCAL * E.UG_GROUPS * L.MAX_TOKENS * E.UG_COLS,
+             "ssqe": picks * BLOCKS,
+             "rstd": picks,
+         }.items()
+@@ -153,7 +154,7 @@ def scratch_layout(s: int) -> dict:
+ 
+ MAILBOXES = (
+     "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
+-    "ugf", "ssqe", "rstd",
++    "ugf", "ugpart", "ssqe", "rstd",
+ )  # fmt: skip
+ BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+ 
+diff --git a/vllm/models/ergo/amd/mono/stages/experts.py b/vllm/models/ergo/amd/mono/stages/experts.py
+index 243a2bcef4..6572472e9e 100644
+--- a/vllm/models/ergo/amd/mono/stages/experts.py
++++ b/vllm/models/ergo/amd/mono/stages/experts.py
+@@ -4,10 +4,13 @@
+ ones) on the scaled MFMA, MXFP8 activations x MXFP4 weights, with Ergo's
+ per-expert output RMSNorm, as amd-kernels' single-rank experts compute them:
+ 
+-    ug      (|U| x 128 tasks, every CTA): 32 intermediate columns of a slot's
+-            expert, K 8192 split over 4 wave pairs, against every token's
+-            MXFP8 x in LDS; relu2 in fp32, MXFP8 (a 32-column block) -> the
+-            pick's INTER row and e8m0 word (INTERS), then UGF
++    ug      (every CTA, column-owned): CTA pair (2 g, 2 g + 1) owns 32
++            intermediate columns (group g) of every slot's expert, each CTA a
++            K half split over 4 wave pairs, against every token's MXFP8 x in
++            LDS: equal bytes a CTA whatever the routes. The odd CTA hands its
++            fp32 partial to the even one (UGPART), which adds it, relu2 in
++            fp32, MXFP8 (a 32-column block) -> the pick's INTER row and e8m0
++            word (INTERS), then UGF
+     down    (512 x 16 hidden rows, two a CTA): every slot's w2 rows, K 4096
+             split over the 8 waves, against its picks' INTER -> bf16 y in LDS;
+             the CTA's partial sum of squares a pick -> SSQE
+@@ -44,7 +47,9 @@ H, I, TOPK, LOCAL = L.HIDDEN, L.INTER, L.TOPK, L.LOCAL
+ ROWS, MAXT = L.ROWS, L.MAX_TOKENS
+ UG_COLS = 32  # intermediate columns an ug task: one MX block
+ UG_GROUPS = I // UG_COLS  # 128
+-UG_STEPS = H // L.FP4_STEP // 4  # 16: a wave's K quarter of w1
++UG_KSPLIT = BLOCKS // UG_GROUPS  # 2: the CTAs of a column group, a K part each
++UG_PART_STEPS = H // L.FP4_STEP // UG_KSPLIT  # 32 K steps a CTA
++UG_STEPS = UG_PART_STEPS // 4  # 8: a wave pair's K quarter of the CTA's part
+ DN_STEPS = I // L.FP4_STEP // WAVES  # 4: a wave's K eighth of w2
+ DOWN_TASKS = H // ROWS  # 512
+ XQ_PITCH = H + 16  # bytes of a token's MXFP8 x row in LDS
+@@ -128,18 +133,18 @@ def _expert(rt, u):
+     return uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + u), 0), LOCAL - 1))
+ 
+ 
+-def ug_loads(c, task):
+-    """Task `task`'s w1 operands for this wave (row group 2 g + wave % 2, K
+-    quarter wave / 2) and its scale words (a word two steps)."""
++def ug_loads(c, u, g, h):
++    """Slot u's w1 operands of column group g, K part h, for this wave (row
++    group 2 g + wave % 2, K quarter wave / 2 of the part) and its scale words
++    (a word two steps)."""
+     lane, wave, a, rt = c["lane"], c["wave"], c["args"], c["rt"]
+-    u, g = task // UG_GROUPS, task % UG_GROUPS
+     e = _expert(rt, u)
+     nw = L.w1_expert_bytes()
+     # bounded: a stray offset reads zeros, never past the weights
+     r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
+     r_s = rsrc(a["w13s"], LOCAL * I * (H // 32))
+     rg = 2 * g + wave % 2
+-    st0 = (wave // 2) * UG_STEPS
++    st0 = h * UG_PART_STEPS + (wave // 2) * UG_STEPS
+     tiles = [
+         _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), CM_NT)
+         for i in range(UG_STEPS)
+@@ -152,14 +157,15 @@ def ug_loads(c, task):
+ 
+ 
+ @traced
+-def ug_task(c, task, ops):
+-    """Task (slot u, column group g): the gate rows x every token's x ->
+-    relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert, then UGF."""
++def ug_task(c, u, g, h, ops):
++    """Slot u, column group g, K part h: the gate rows x every token's x; the
++    odd part hands its fp32 sums to the even one, which finishes: relu2 ->
++    MXFP8 -> INTER / INTERS of each pick of u's expert, then UGF."""
+     s, tid, lane, wave, red, rt = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["rt"]
+     tiles, words = ops
+-    u, g = task // UG_GROUPS, task % UG_GROUPS
++    task = u * UG_GROUPS + g
+     gg, t = lane // 16, fx.min(lane % 16, s - 1)
+-    st0 = (wave // 2) * UG_STEPS
++    st0 = h * UG_PART_STEPS + (wave // 2) * UG_STEPS
+     xl = c["xq_lds"]
+     sbase = s * XQ_PITCH // 4
+     acc = fx.Vector.filled(4, 0.0, fx.Float32)
+@@ -180,22 +186,28 @@ def ug_task(c, task, ops):
+     v = fx.Float32(0.0)
+     for kq in range_constexpr(4):
+         v = v + _red_at(red, 2 * kq + col // 16, col % 16, fx.min(ti, s - 1))
+-    v = fx.max(v, fx.Float32(0.0))
+-    v = v * v
+-    amax = v
+-    for off in range_constexpr(5):
+-        amax = xred(amax, 1 << off, fx.max)
+-    code = e8m0(amax)
+-    pair = fp8x2(v, xshfl(v, 1), code)
+-    word = pair | (xshfl(pair, 2) << 16)
+-    k = fx.ptr_load(rt["kof"] + (fx.min(u, LOCAL - 1) * MAXT + fx.min(ti, s - 1)))
+-    if (ti < s) & (k >= 0):
+-        pick = ti * TOPK + k
+-        if col % 4 == 0:
+-            bo.buffer_store(word, rsrc(c["inter"], s * TOPK * I), (pick * I + g * UG_COLS + col) // 4, cache_modifier=CM_DEV)
+-        if col == 0:
+-            bo.buffer_store(code, rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4), pick * INTERS_WORDS + g, cache_modifier=CM_DEV)
+-    c["publish"](c["ugf"], task, 1, tid == 0)
++    part_at = (task * MAXT + ti) * UG_COLS + col
++    if h == 1:  # CTA-uniform: the odd part hands off its sums
++        c["put"](c["ugpart"], part_at, v)
++        gpu.barrier()  # `red` is rewritten by the next slot
++    if h == 0:
++        v = v + c["poll"]([(c["ugpart"], part_at, 1)])[0][0].bitcast(fx.Float32)
++        v = fx.max(v, fx.Float32(0.0))
++        v = v * v
++        amax = v
++        for off in range_constexpr(5):
++            amax = xred(amax, 1 << off, fx.max)
++        code = e8m0(amax)
++        pair = fp8x2(v, xshfl(v, 1), code)
++        word = pair | (xshfl(pair, 2) << 16)
++        k = fx.ptr_load(rt["kof"] + (fx.min(u, LOCAL - 1) * MAXT + fx.min(ti, s - 1)))
++        if (ti < s) & (k >= 0):
++            pick = ti * TOPK + k
++            if col % 4 == 0:
++                bo.buffer_store(word, rsrc(c["inter"], s * TOPK * I), (pick * I + g * UG_COLS + col) // 4, cache_modifier=CM_DEV)
++            if col == 0:
++                bo.buffer_store(code, rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4), pick * INTERS_WORDS + g, cache_modifier=CM_DEV)
++        c["publish"](c["ugf"], task, 1, tid == 0)
+ 
+ 
+ def _red_at(red, w, r, t):
+@@ -205,19 +217,19 @@ def _red_at(red, w, r, t):
+ 
+ @traced
+ def run_ug(c, nu):
+-    """The union's ug tasks over every CTA, from CTA 255 down; the next task's
+-    weights in flight under this one's MFMAs (the first ones under the x copy
+-    into LDS)."""
+-    total = nu * UG_GROUPS
+-    last = total - 1
+-    task = BLOCKS - 1 - c["bid"]
+-    ops = ug_loads(c, fx.max(fx.min(task, last), 0))
++    """This CTA's column group and K part over every slot of the union; the
++    next slot's weights in flight under this one's MFMAs (the first ones under
++    the x copy into LDS)."""
++    g, h = c["bid"] // UG_KSPLIT, c["bid"] % UG_KSPLIT
++    last = fx.max(nu - 1, 0)
++    ops = ug_loads(c, fx.Int32(0), g, h)
+     xq_to_lds(c)
+-    while task < total:
+-        nxt = ug_loads(c, fx.max(fx.min(task + BLOCKS, last), 0))
+-        ug_task(c, task, ops)
++    u = fx.Int32(0)
++    while u < nu:
++        nxt = ug_loads(c, fx.min(u + 1, last), g, h)
++        ug_task(c, u, g, h, ops)
+         ops = nxt
+-        task = task + BLOCKS
++        u = u + 1
+ 
+ 
+ # ---------------------------------------------------------------- down
