@@ -453,7 +453,8 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
 - **DBO all-reduce overlap with EP on one DP rank** (`ergo/dbo-tp-ep`, one condition in `ParallelConfig`): with one
   DP rank, EP shards the experts over the TP group without all-to-all, so `all-reduce-overlap` applies. TP8,
   prefill split at 2,048 tokens: TTFT 16K 523 -> 501 ms, 64K 1,790 -> 1,494 ms; 24K-prompt c8 487 -> 549 tok/s
-  (acceptance fixed); GSM8K 97.75 -> 98.00 %.
+  (acceptance fixed); GSM8K 97.75 -> 98.00 %. TP4 + EP4: 16K 710 -> 722 ms (no gain), 64K 2,576 -> 2,195 ms,
+  c8 338 -> 383 tok/s; GSM8K 98.25 -> 97.75 % (within noise). Posted on vllm#72854, which adds a broader schedule.
 - **Monokernel v2.** Sentinel all-reduce words (no tags) are neutral. Splitting the experts' gate GEMM by output
   columns was slower (+9 us a layer at 16 rows) and is dropped (`dev/monokernel/rejected_column_owned_ug.patch`).
   The launch now also runs the next layer's attention front (wqkv GEMV, q / k RMSNorm, RoPE) on the CTAs the FFN
