@@ -1,0 +1,38 @@
+From c13508350ee3b32015764a4b5add7b07aa285c28 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 9 Dec 2026 02:40:23 +1100
+Subject: [PATCH 13/14] [ROCm] Ergo: fused all-reduce boundary from 18 rows at
+ TP4
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/models/ergo/nvidia/ops/fused_ar_norm.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/models/ergo/nvidia/ops/fused_ar_norm.py b/vllm/models/ergo/nvidia/ops/fused_ar_norm.py
+index 02e17689eb..d7baee847b 100644
+--- a/vllm/models/ergo/nvidia/ops/fused_ar_norm.py
++++ b/vllm/models/ergo/nvidia/ops/fused_ar_norm.py
+@@ -28,7 +28,10 @@ def amd_kernels_boundary():
+ _COMMS: dict[int, object] = {}
+ # With the shared expert, the fused call beats the two custom all-reduces and
+ # the Triton boundary up to 144 rows on 8 x MI350X (1.06-1.48x), not at 288.
++# On 4 ranks it wins only from about 18 rows (0.79x at 1 row, 1.07-1.15x at
++# 36-72): the custom all-reduce is cheaper there.
+ _FUSED_MAX_ROWS = 144
++_FUSED_MIN_ROWS = {4: 18, 8: 1}
+ 
+ 
+ def _comm(device: torch.device):
+@@ -73,7 +76,7 @@ def _ergo_allreduce_residual_norm_impl(
+     rows = residual.shape[0]
+     if rows == 0:
+         return
+-    if rows <= _FUSED_MAX_ROWS:
++    if _FUSED_MIN_ROWS[get_tp_group().world_size] <= rows <= _FUSED_MAX_ROWS:
+         _comm(branch.device).allreduce_residual_norm(
+             branch,
+             residual,
+-- 
+2.50.1 (Apple Git-155)
+

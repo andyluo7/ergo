@@ -1,0 +1,5181 @@
+From ff3423dce0ed30d1c611fffb51f24efba2515281 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Tue, 8 Dec 2026 12:04:48 +1100
+Subject: [PATCH 1/4] [ROCm] Ergo: MoE-layer monokernel (WIP)
+
+One persistent FlyDSL launch per MoE decoder layer from the attention core to
+the next projection's input (wo, its all-reduce, both sublayer boundaries,
+the router, the shared expert and the EP routed experts with the per-expert
+output norm), for decode and verify steps of 1..16 rows captured in FULL
+graphs (--monokernel). One-shot all-reduces up to 4 rows, two-shot above; one
+row-sum hand-off per boundary; pipelined expert stages.
+
+Correct (cosine 0.999999 against the stock layer on 8 GPUs) but not faster
+than the stock path yet; not for upstream.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ tests/models/ergo/amd_mono/check_layer.py     | 340 +++++++++++
+ tests/models/ergo/amd_mono/check_peer.py      |  32 +
+ vllm/models/ergo/amd/mono/__init__.py         |   0
+ vllm/models/ergo/amd/mono/base.py             | 136 +++++
+ vllm/models/ergo/amd/mono/common/__init__.py  |  13 +
+ vllm/models/ergo/amd/mono/common/arch.py      |  80 +++
+ vllm/models/ergo/amd/mono/common/epoch.py     |  77 +++
+ vllm/models/ergo/amd/mono/common/guard.py     | 260 ++++++++
+ vllm/models/ergo/amd/mono/common/ops.py       | 556 ++++++++++++++++++
+ vllm/models/ergo/amd/mono/common/peer.py      | 166 ++++++
+ vllm/models/ergo/amd/mono/common/plan.py      | 202 +++++++
+ .../models/ergo/amd/mono/common/precompile.py |  42 ++
+ vllm/models/ergo/amd/mono/common/stamps.py    |  33 ++
+ vllm/models/ergo/amd/mono/common/sync.py      | 440 ++++++++++++++
+ vllm/models/ergo/amd/mono/layer.py            | 506 ++++++++++++++++
+ vllm/models/ergo/amd/mono/layout.py           |  98 +++
+ vllm/models/ergo/amd/mono/ops.py              | 458 +++++++++++++++
+ vllm/models/ergo/amd/mono/runtime.py          | 226 +++++++
+ vllm/models/ergo/amd/mono/stages/__init__.py  |   0
+ vllm/models/ergo/amd/mono/stages/allreduce.py |  69 +++
+ vllm/models/ergo/amd/mono/stages/boundary.py  | 357 +++++++++++
+ vllm/models/ergo/amd/mono/stages/experts.py   | 392 ++++++++++++
+ vllm/models/ergo/amd/mono/stages/gemv.py      | 163 +++++
+ vllm/models/ergo/amd/mono/stages/route.py     | 156 +++++
+ vllm/models/ergo/amd/mono/stages/shared.py    |  91 +++
+ vllm/models/ergo/nvidia/attention.py          |   8 +-
+ vllm/models/ergo/nvidia/model.py              |  20 +
+ 27 files changed, 4919 insertions(+), 2 deletions(-)
+ create mode 100644 tests/models/ergo/amd_mono/check_layer.py
+ create mode 100644 tests/models/ergo/amd_mono/check_peer.py
+ create mode 100644 vllm/models/ergo/amd/mono/__init__.py
+ create mode 100644 vllm/models/ergo/amd/mono/base.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/__init__.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/arch.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/epoch.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/guard.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/ops.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/peer.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/plan.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/precompile.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/stamps.py
+ create mode 100644 vllm/models/ergo/amd/mono/common/sync.py
+ create mode 100644 vllm/models/ergo/amd/mono/layer.py
+ create mode 100644 vllm/models/ergo/amd/mono/layout.py
+ create mode 100644 vllm/models/ergo/amd/mono/ops.py
+ create mode 100644 vllm/models/ergo/amd/mono/runtime.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/__init__.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/allreduce.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/boundary.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/experts.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/gemv.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/route.py
+ create mode 100644 vllm/models/ergo/amd/mono/stages/shared.py
+
+diff --git a/tests/models/ergo/amd_mono/check_layer.py b/tests/models/ergo/amd_mono/check_layer.py
+new file mode 100644
+index 0000000000..09266a1556
+--- /dev/null
++++ b/tests/models/ergo/amd_mono/check_layer.py
+@@ -0,0 +1,340 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The Ergo layer launch on 8 gfx950 GPUs (torchrun --nproc-per-node 8) against
++a torch reference on random weights at Ergo's TP8 + EP8 shapes.
++
++    torchrun --nproc-per-node 8 check_layer.py --upto all --widths 1 5 16
++"""
++
++import argparse
++import datetime
++import os
++import time
++
++import torch
++import torch.distributed as dist
++
++from vllm.models.ergo.amd.mono import layer as K
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.common import guard
++from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
++from vllm.models.ergo.amd.mono.common.precompile import compile_only
++
++H, TP, E, TOPK, LOCAL, I, SI = L.HIDDEN, L.TP, L.EXPERTS, L.TOPK, L.LOCAL, L.INTER, L.SI
++EPS = 1e-12
++BF, F32 = torch.bfloat16, torch.float32
++
++rank = int(os.environ["RANK"])
++torch.cuda.set_device(rank)
++DEV = torch.device("cuda", rank)
++dist.init_process_group("gloo", timeout=datetime.timedelta(hours=1))
++_GRID = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
++
++
++def log(msg):
++    if rank == 0:
++        print(msg, flush=True)
++
++
++def rnd(seed, shape, scale=1.0, dtype=F32):
++    g = torch.Generator(device=DEV).manual_seed(seed)
++    return (torch.randn(shape, generator=g, device=DEV) * scale).to(dtype)
++
++
++def rbytes(seed, shape, lo=0, hi=256):
++    g = torch.Generator(device=DEV).manual_seed(seed)
++    return torch.randint(lo, hi, shape, generator=g, device=DEV, dtype=torch.int32).to(
++        torch.uint8
++    )
++
++
++def dequant_mxfp4(codes, scales):
++    lut = torch.cat([_GRID, -_GRID]).to(codes.device)
++    v = torch.stack([lut[(codes & 0xF).long()], lut[(codes >> 4).long()]], -1).flatten(-2)
++    return v * torch.exp2(scales.float() - 127.0).repeat_interleave(32, dim=-1)
++
++
++def quantize_mxfp8(x):
++    m, k = x.shape
++    blocks = x.float().reshape(m, k // 32, 32)
++    u = (blocks.abs().amax(-1) * (1.0 / 448.0)).view(torch.int32)
++    e = (u >> 23) & 255
++    e = torch.where(((u & 0x7FFFFF) != 0) & (e < 255), e + 1, e).clamp_min(1)
++    codes = (blocks * torch.exp2(127.0 - e.float()).unsqueeze(-1)).clamp(-448.0, 448.0)
++    return codes.reshape(m, k).to(torch.float8_e4m3fn), e.to(torch.uint8)
++
++
++def dequant_mxfp8(codes, scales):
++    m, k = codes.shape
++    v = codes.float().reshape(m, k // 32, 32)
++    return (v * torch.exp2(scales.float() - 127.0).unsqueeze(-1)).reshape(m, k)
++
++
++def gather_sum(part):
++    """bf16 of every rank's bf16 `part` summed in rank order (fp32)."""
++    parts = [torch.empty_like(part.cpu()) for _ in range(TP)]
++    dist.all_gather(parts, part.cpu())
++    acc = parts[0].float()
++    for p in parts[1:]:
++        acc = acc + p.float()
++    return acc.to(BF).float().to(DEV)
++
++
++def rms(x):
++    return torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
++
++
++def make_weights(hot=0):
++    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
++
++    w = {
++        "w_o": rnd(100 + rank, (H, L.CORE), 0.03, BF),
++        "post_attn_w": 1 + rnd(1, (H,), 0.1),
++        "attn_bc": torch.sigmoid(rnd(2, (H,))),
++        "attn_rc": torch.sigmoid(rnd(3, (H,))),
++        "ffn_w": 1 + rnd(4, (H,), 0.1),
++        "w_gate": rnd(5, (E, H), 0.02, BF),
++        # `hot`: that many experts (spread over the ranks) win most picks, as
++        # real routing concentrates on fewer experts than uniform
++        "router_bias": rnd(6, (E,), 0.02)
++        + (hot > 0) * (torch.arange(E, device=DEV) % max(1, E // max(hot, 1)) == 0),
++        "w_su": rnd(200 + rank, (SI, H), 0.02, BF),
++        "w_sd": rnd(300 + rank, (H, SI), 0.02, BF),
++        "enorm": 1 + rnd(400 + rank, (LOCAL, H), 0.1),
++        "shared_scale": 1 + rnd(7, (H,), 0.1),
++        "post_ffn_w": 1 + rnd(8, (H,), 0.1),
++        "ffn_bc": torch.sigmoid(rnd(9, (H,))),
++        "ffn_rc": torch.sigmoid(rnd(10, (H,))),
++        "next_w": 1 + rnd(11, (H,), 0.1),
++    }
++    w1 = rbytes(500 + rank, (LOCAL, I, H // 2))
++    w1s = rbytes(600 + rank, (LOCAL, I, H // 32), 119, 122)
++    w2 = rbytes(700 + rank, (LOCAL, H, I // 2))
++    w2s = rbytes(800 + rank, (LOCAL, H, I // 32), 119, 122)
++    w["ref"] = (w1, w1s, w2, w2s)
++    w["w13"] = shuffle_weight_a16w4(w1, 16, False).contiguous()
++    w["w13s"] = shuffle_scale_a16w4(w1s.reshape(-1, H // 32), LOCAL, False).contiguous()
++    w["w2"] = shuffle_weight_a16w4(w2, 16, False).contiguous()
++    w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, I // 32), LOCAL, False).contiguous()
++    return w
++
++
++def make_inputs(s, seed):
++    return {"core": rnd(seed * 1000 + rank, (s, L.CORE), 1.0, BF),
++            "residual": rnd(seed * 1000 + 99, (s, H), 1.0)}  # fmt: skip
++
++
++def reference(w, x):
++    s = x["residual"].shape[0]
++    out = {}
++    branch = gather_sum((x["core"].float() @ w["w_o"].float().t()).to(BF))
++    b = branch * rms(branch) * w["post_attn_w"]
++    res1 = w["attn_bc"] * b + w["attn_rc"] * x["residual"]
++    xb = (res1 * rms(res1) * w["ffn_w"]).to(BF)
++    out |= {"res1": res1, "xbuf": xb}
++    out["xq"], out["xqs"] = quantize_mxfp8(xb)
++    logits = xb.float() @ w["w_gate"].float().t()
++    out["rlog"] = logits
++    scores = torch.sigmoid(logits)
++    ids = torch.topk(scores + w["router_bias"], TOPK, dim=-1).indices
++    wts = scores.gather(1, ids)
++    wts = wts / wts.sum(-1, keepdim=True) * L.ROUTED_SCALE
++    out["ids"] = ids
++    up = (xb.float() @ w["w_su"].float().t()).to(BF).float()
++    hs = torch.relu(up).square().to(BF)
++    out["hs"] = hs
++    shared = gather_sum((hs.float() @ w["w_sd"].float().t()).to(BF))
++    xq = dequant_mxfp8(out["xq"], out["xqs"])
++    out["routed_part"] = _ordered_routed(w, xq, ids, wts, s)
++    routed = gather_sum(out["routed_part"])
++    sh = (shared * rms(shared) * w["shared_scale"]).to(BF).float()
++    br = (routed + sh).to(BF).float()
++    b = br * rms(br) * w["post_ffn_w"]
++    res_out = w["ffn_bc"] * b + w["ffn_rc"] * res1
++    out["res_out"] = res_out
++    out["out"] = (res_out * rms(res_out) * w["next_w"]).to(BF)
++    return out
++
++
++def _ordered_routed(w, xq, ids, wts, s):
++    w1, w1s, w2, w2s = w["ref"]
++    slots = {}
++    for le in range(LOCAL):
++        e = rank * LOCAL + le
++        t, k = torch.nonzero(ids == e, as_tuple=True)
++        if t.numel() == 0:
++            continue
++        g = xq[t] @ dequant_mxfp4(w1[le], w1s[le]).t()
++        q = dequant_mxfp8(*quantize_mxfp8(torch.relu(g).square()))
++        y = (q @ dequant_mxfp4(w2[le], w2s[le]).t()).to(BF).float()
++        sl = (y * rms(y) * w["enorm"][le]).to(BF).float()
++        for j in range(t.numel()):
++            slots[(int(t[j]), int(k[j]))] = sl[j]
++    part = torch.zeros(s, H, device=DEV)
++    for t in range(s):
++        for k in range(TOPK):
++            if (t, k) in slots:
++                part[t] = part[t] + slots[(t, k)] * wts[t, k]
++    return part.to(BF)
++
++
++def cos(a, b):
++    a, b = a.float().flatten(), b.float().flatten()
++    if a.norm() == 0 and b.norm() == 0:
++        return 1.0
++    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
++
++
++def all_ok(flag):
++    t = torch.tensor([0 if flag else 1])
++    dist.all_reduce(t)
++    return int(t) == 0
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--upto", default="all")
++    ap.add_argument("--widths", type=int, nargs="+", default=[1, 5, 16])
++    ap.add_argument("--steps", type=int, default=2)
++    ap.add_argument("--bench", type=int, default=0)
++    ap.add_argument("--nostop", action="store_true", help="report failed waits")
++    ap.add_argument("--timeline", action="store_true", help="stage stamps (rank 0)")
++    ap.add_argument("--hot", type=int, default=0, help="experts favored by the router")
++    args = ap.parse_args()
++
++    group = dist.new_group(backend="gloo")
++    peer = PeerBuffer(K.peer_buffer_bytes(), group, rank, TP, DEV)
++    epoch = torch.zeros(guard.GUARD_WORDS + K.BLOCKS, dtype=torch.int32, device=DEV)
++    ticks = guard.deadline_ticks(float(os.environ.get("DEADLINE_S", "20")))
++    lo = ticks & 0xFFFFFFFF
++    epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
++    epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
++
++    w = make_weights(args.hot)
++    tensors = {n: w[n] for n in K.ABI if n in w}
++    ok_all = True
++    for s in args.widths:
++        key = K.LayerBuild(
++            tokens=s, upto=args.upto, stop=not args.nostop, timeline=args.timeline
++        )
++        lay = K.scratch_layout(s)
++        scratch = torch.zeros(K.scratch_bytes(lay), dtype=torch.uint8, device=DEV)
++        compile_only(K.build_layer(key))
++        for step in range(args.steps):
++            x = make_inputs(s, 7 * s + step)
++            tensors |= x
++            tensors["out"] = torch.zeros(s, H, dtype=BF, device=DEV)
++            tensors["res_out"] = torch.zeros(s, H, dtype=F32, device=DEV)
++            epoch[:1].add_(1)
++            torch.cuda.synchronize()
++            dist.barrier(group)
++            t0 = time.time()
++            K.run_layer(
++                key, tensors, scratch=scratch, peers=peer.addresses, rank=rank,
++                epoch=epoch, layer=0,
++            )  # fmt: skip
++            torch.cuda.synchronize()
++            if args.nostop:
++                words = epoch[: guard.GUARD_WORDS].tolist()
++                print(f"rank {rank} s={s} step={step} guard words {words}", flush=True)
++                ep = int(epoch[0])
++                play, half = K.peer_layout(), K._half_bytes()
++                for region in K.PEER_REGIONS:
++                    off = play[region][0] + (ep % 2) * half
++                    n = TP * s * H // 2
++                    tags = peer.bytes[off : off + 8 * n].view(torch.int32).view(TP, s, H // 2, 2)[..., 1]
++                    bad = (tags != ep * 256 + 1).sum(dim=(1, 2)).tolist()
++                    if any(bad):
++                        print(f"rank {rank} {region}: stale pairs by src {bad}", flush=True)
++            if step == 0:
++                log(f"s={s} first launch (incl. compile) {time.time() - t0:.1f}s")
++            ref = reference(w, x)
++
++            def view(name, dtype, shape, pairs=False):
++                off, n = lay[name]
++                v = scratch[off : off + n]
++                if pairs:
++                    v = v.view(torch.int32).view(-1, 2)[:, 0].contiguous()
++                return v.view(dtype)[: torch.Size(shape).numel()].view(shape)
++
++            got = {
++                "res1": view("res1", F32, (s, H)),
++                "xbuf": view("xbuf", BF, (s, H)),
++                "xqs": view("xqs", torch.uint8, (s, H // 32)),
++            }
++            msgs = [
++                f"res1 {cos(got['res1'], ref['res1']):.6f}",
++                f"x {cos(got['xbuf'], ref['xbuf']):.6f}",
++                f"xqs== {float((got['xqs'] == ref['xqs']).float().mean()):.4f}",
++            ]
++            ok = cos(got["xbuf"], ref["xbuf"]) > 0.9999
++            if args.upto != "x":
++                rlog = view("rlog", F32, (s, E), pairs=True)
++                hs = view("hs", BF, (s, SI))
++                msgs += [f"rlog {cos(rlog, ref['rlog']):.6f}", f"hs {cos(hs, ref['hs']):.6f}"]
++                ok &= cos(rlog, ref["rlog"]) > 0.9999 and cos(hs, ref["hs"]) > 0.999
++            if args.upto in ("experts", "all"):
++                ep = int(epoch[0])
++                off = K.peer_layout()["ar3"][0] + (ep % 2) * K._half_bytes()
++                n = TP * s * H // 2
++                ar3 = peer.bytes[off : off + 8 * n].view(torch.int32).view(TP, s, H // 2, 2)
++                mine = ar3[rank, :, :, 0].contiguous().view(BF).view(s, H)
++                if s > 4:  # two-shot: slot [rank] holds my partial of my columns only
++                    cols = slice(rank * (H // TP), (rank + 1) * (H // TP))
++                    mine, ref["routed_part"] = mine[:, cols], ref["routed_part"][:, cols]
++                c_r = cos(mine, ref["routed_part"])
++                msgs.append(f"routed {c_r:.6f}")
++                ok &= c_r > 0.999
++            if args.upto == "all":
++                c_out = cos(tensors["out"], ref["out"])
++                c_res = cos(tensors["res_out"], ref["res_out"])
++                msgs += [f"res_out {c_res:.6f}", f"out {c_out:.6f}"]
++                ok &= c_res > 0.9999 and c_out > 0.999
++            ok_all &= ok
++            log(f"s={s} step={step} " + " ".join(msgs) + (" ok" if ok else " FAIL"))
++        if args.bench:
++            # a CUDA graph of `bench` launches (as served), replayed
++            torch.cuda.synchronize()
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph):
++                for i in range(args.bench):
++                    epoch[:1].add_(1)
++                    K.run_layer(
++                        key, tensors, scratch=scratch, peers=peer.addresses,
++                        rank=rank, epoch=epoch, layer=i % 64,
++                    )  # fmt: skip
++            for _ in range(2):
++                torch.cuda.synchronize()
++                dist.barrier(group)
++                ev = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
++                ev[0].record()
++                graph.replay()
++                ev[1].record()
++                torch.cuda.synchronize()
++            us = ev[0].elapsed_time(ev[1]) * 1000 / args.bench
++            log(f"s={s} {us:.1f} us a launch (graph)")
++            if args.timeline:
++                off, n = lay["tl"]
++                tl = scratch[off : off + n].view(torch.int64).view(K.BLOCKS, -1).cpu()
++                t0 = tl[:, 0].min()
++                meds = []
++                for p in (4, 9, 12, 13, 15, 18, 16):
++                    v = tl[:, p]
++                    v = v[v > 0]
++                    meds.append(f"{p}:{float((v - t0).float().median()) / 100:.1f}")
++                print(f"  rank {rank} medians " + " ".join(meds), flush=True)
++                for p in range(24):
++                    v = tl[:, p]
++                    v = v[v > 0]
++                    if v.numel():
++                        d = (v - t0).float() / 100.0
++                        log(f"  point {p:2d}: CTAs {v.numel():3d} min {d.min():8.1f} "
++                            f"median {d.median():8.1f} max {d.max():8.1f} us")
++    ok_all = all_ok(ok_all)
++    log("PASS" if ok_all else "FAIL")
++    peer.close()
++    dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/models/ergo/amd_mono/check_peer.py b/tests/models/ergo/amd_mono/check_peer.py
+new file mode 100644
+index 0000000000..e3116b26ab
+--- /dev/null
++++ b/tests/models/ergo/amd_mono/check_peer.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Peer buffer sanity on 8 GPUs: every rank writes its id into word `rank` of
++every peer's buffer through the IPC mappings; each rank then reads its own."""
++
++import datetime
++import os
++
++import torch
++import torch.distributed as dist
++
++from vllm.models.ergo.amd.mono.common.peer import PeerBuffer, _DeviceBytes
++
++rank = int(os.environ["RANK"])
++torch.cuda.set_device(rank)
++DEV = torch.device("cuda", rank)
++dist.init_process_group("gloo", timeout=datetime.timedelta(minutes=5))
++group = dist.new_group(backend="gloo")
++nbytes = int(os.environ.get("NBYTES", 25 << 20))
++peer = PeerBuffer(nbytes, group, rank, 8, DEV)
++offs = [0, nbytes // 2, nbytes - 4096]
++for p, base in enumerate(peer.addresses.tolist()):
++    for off in offs:
++        v = torch.as_tensor(_DeviceBytes(base + off, 64), device=DEV).view(torch.int32)
++        v[rank] = 1000 * rank + p + 1
++torch.cuda.synchronize()
++dist.barrier(group)
++for off in offs:
++    got = peer.bytes[off : off + 32].view(torch.int32).tolist()
++    want = [1000 * r + rank + 1 for r in range(8)]
++    print(f"rank {rank} off {off}: {'ok' if got == want else f'BAD {got}'}", flush=True)
++peer.close()
+diff --git a/vllm/models/ergo/amd/mono/__init__.py b/vllm/models/ergo/amd/mono/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/vllm/models/ergo/amd/mono/base.py b/vllm/models/ergo/amd/mono/base.py
+new file mode 100644
+index 0000000000..de56f31fef
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/base.py
+@@ -0,0 +1,136 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from vllm-project/vllm#67421 at 28f094565b (Apache-2.0):
++# vllm/models/qwen3_5/amd/specialized_decode/mono/common.py, which is
++# adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at a526f0d, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/device/ops.py
++# atom/mono/device/ranks.py
++# atom/mono/plan/execution.py
++# atom/mono/plan/layout.py
++"""The execution model the mono kernels are written for, their mailbox
++regions' layout, and the device helpers that depend on it.
++
++One CTA per CU of an MI355X, all of them co-resident -- a spin wait on another
++CTA can only make progress if that CTA is running, so the runner refuses a GPU
++with another CU count -- and THREADS threads each.
++"""
++
++import flydsl.expr as fx
++from flydsl.expr import gpu, range_constexpr
++
++from vllm.models.ergo.amd.mono.ops import (
++    bf2_f32,
++    ld_dev,
++    ld_ptr64,
++    traced,
++    wave_incl_scan,
++)
++
++BLOCKS = 256
++THREADS = 512
++WAVES = THREADS // 64
++
++PAIR_BYTES = 8  # a (value, tag) pair
++
++
++def pair_layout(items, align: int = PAIR_BYTES, start: int = 0) -> dict:
++    """`items` (name, pairs) laid out in order: name -> (byte offset, bytes),
++    each region from an `align`-byte boundary at or past `start`."""
++    out, off = {}, start
++    for name, pairs in items:
++        off = (off + align - 1) // align * align
++        out[name] = (off, pairs * PAIR_BYTES)
++        off += pairs * PAIR_BYTES
++    return out
++
++
++# --------------------------------------------------------------------------
++# the TP group
++# --------------------------------------------------------------------------
++
++
++def peer_bases(peers, tp):
++    """Every rank's peer buffer base from the `peers` table (an i64 a rank),
++    loaded once: a put's address must not wait on a load of its own."""
++    return [ld_ptr64(peers, p) for p in range(tp)]
++
++
++def sum_partials(poll, own, pair_of, tp):
++    """The `tp` ranks' bf16 pair partials at `pair_of(src)` of the mailbox
++    region `own`, summed in fp32 in rank order 0 .. tp - 1: one poll batch ->
++    (lo sum, hi sum). Every rank sums in the same order, so they agree."""
++    ws = poll([(own, pair_of(src), 1) for src in range(tp)])
++    acc0, acc1 = bf2_f32(ws[0][0])
++    for src in range_constexpr(1, tp):
++        lo, hi = bf2_f32(ws[src][0])
++        acc0 = acc0 + lo
++        acc1 = acc1 + hi
++    return acc0, acc1
++
++
++# --------------------------------------------------------------------------
++# CTA-wide helpers
++# --------------------------------------------------------------------------
++
++
++@traced
++def block_excl_scan(v, lane, wave, buf):
++    """(exclusive prefix of v over the CTA in thread order, CTA total); `buf`
++    needs WAVES words."""
++    incl = wave_incl_scan(v, lane)
++    gpu.barrier()
++    if lane == 63:
++        fx.ptr_store(incl, buf + wave)
++    gpu.barrier()
++    off = fx.Int32(0)
++    tot = fx.Int32(0)
++    for w in range_constexpr(WAVES):
++        cnt = fx.ptr_load(buf + w)
++        off = off + (w < wave).select(cnt, 0)
++        tot = tot + cnt
++    return incl - v + off, tot
++
++
++LOAD_BATCH = 4  # rounds of a strided loop whose loads go out together
++
++
++@traced
++def batched_rounds(tid, n, load, use, batch=LOAD_BATCH):
++    """A CTA's strided loop over elements v = tid + THREADS i < n (n a Python
++    int): `load(v)` of `batch` rounds issued before any `use(v, loaded)`.
++    A round whose `use` stores to global memory keeps the next round's loads
++    behind it (they may alias), so the rounds' loads would go out in series. A
++    round past n loads element n - 1 (in range) and uses nothing."""
++    rounds = -(-n // THREADS)
++    for b0 in range_constexpr(0, rounds, batch):
++        idx = range(b0, min(b0 + batch, rounds))
++        got = [load(fx.min(tid + THREADS * i, n - 1)) for i in idx]
++        for i, g in zip(idx, got):
++            v = tid + THREADS * i
++            if v < n:
++                use(v, g)
++
++
++def rows_to_lds(tid, src, rows, row_words, dst, dst_row):
++    """`rows` rows of `row_words` words (a multiple of 4) read at device scope
++    from address `src` -> LDS `dst`, a row every `dst_row` words: 16 B a
++    lane, the loads batched (`batched_rounds`)."""
++    assert row_words % 4 == 0, row_words
++    batched_rounds(
++        tid, rows * row_words // 4,
++        lambda v: fx.Vector(ld_dev(src, v * 4, 4)),
++        lambda v, w: fx.ptr_store(
++            w, dst + (v * 4 // row_words * dst_row + v * 4 % row_words)
++        ),
++    )  # fmt: skip
++
++
++def row_sum(red, r, t, waves=None):
++    """Row r, token t of the waves' 16x16 MFMA accumulators (wave w's at `red`
++    + (w * 64 + lane) * 4), summed in wave order from 0 (`waves`: which, in
++    order; all of them by default)."""
++    tot = fx.Float32(0.0)
++    for w in waves if waves is not None else range(WAVES):
++        tot = tot + fx.ptr_load(red + ((w * 64 + 16 * (r // 4) + t) * 4 + r % 4))
++    return tot
+diff --git a/vllm/models/ergo/amd/mono/common/__init__.py b/vllm/models/ergo/amd/mono/common/__init__.py
+new file mode 100644
+index 0000000000..dfaf7b15cb
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/__init__.py
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Shared device runtime of the HIP monokernels (RFC #43949).
++
++A resident grid with one workgroup per CU (``plan``), wave ops and buffer access
++(``ops``), MX helpers (``mx``), device-incremented epoch tags (``epoch``), the tagged
++mailbox between workgroups and GPUs (``sync``), the deadlines and error words every
++wait runs under (``guard``), symmetric peer memory (``peer``) and timeline marks
++(``stamps``).
++
++Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6 (MIT License,
++Copyright (C) 2026, Advanced Micro Devices, Inc.) by way of vLLM's DeepSeek-V4.1
++mono decode; each file names its origin.
++"""
+diff --git a/vllm/models/ergo/amd/mono/common/arch.py b/vllm/models/ergo/amd/mono/common/arch.py
+new file mode 100644
+index 0000000000..a44bfbc3e1
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/arch.py
+@@ -0,0 +1,80 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The target the kernels build for, read once at import: its name, wave size and
++the resident grid (one CTA a compute unit).
++
++``VLLM_ERGO_MONO_ARCH`` / ``VLLM_ERGO_MONO_BLOCKS`` override what the device reports
++(a compile-only build on a host without the GPU); otherwise the arch comes from
++FlyDSL's compile target or the current device, and the grid from the device's
++compute unit count. gfx950 keeps its fixed grid of 256.
++"""
++
++import functools
++import os
++
++GFX950_BLOCKS = 256
++
++
++@functools.cache
++def _device():
++    try:
++        import torch
++
++        if torch.cuda.is_available() and torch.version.hip:
++            return torch.cuda.get_device_properties(torch.cuda.current_device())
++    except Exception:  # no torch, no device: the overrides decide
++        pass
++    return None
++
++
++def _arch() -> str:
++    for var in ("VLLM_ERGO_MONO_ARCH", "FLYDSL_COMPILE_ARCH", "FLYDSL_GPU_ARCH"):
++        v = os.environ.get(var)
++        if v:
++            return v.split(":")[0]
++    d = _device()
++    return d.gcnArchName.split(":")[0] if d is not None else "gfx950"
++
++
++ARCH = _arch()
++GFX1250 = ARCH.startswith("gfx125")
++WAVE = 32 if GFX1250 else 64
++
++
++def _no_retry() -> bool:
++    """The GPU driver runs with retry (XNACK) off: a page fault is fatal, never replayed."""
++    try:
++        with open("/sys/module/amdgpu/parameters/noretry") as f:
++            return f.read().strip() == "1"
++    except OSError:
++        return False
++
++
++# VLLM_ERGO_MONO_NO_XCNT=1 (opt-in): build gfx1250 code without XNACK replay safety, i.e.
++# no ``s_wait_xcnt`` before each register reuse, when the driver runs with retry off and
++# HSA_XNACK is not set. FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN when it builds
++# the gfx1250 subtarget; the setting is process-wide (every FlyDSL kernel of the process).
++NO_XCNT = (
++    GFX1250
++    and os.environ.get("VLLM_ERGO_MONO_NO_XCNT", "0") == "1"
++    and os.environ.get("HSA_XNACK", "0") != "1"
++    and _no_retry()
++)
++if NO_XCNT:
++    os.environ.setdefault("LLVM_GFX1250_ANY_XNACK_CODEGEN", "0")
++
++
++def _blocks() -> int:
++    v = os.environ.get("VLLM_ERGO_MONO_BLOCKS")
++    if v:
++        return int(v)
++    if not GFX1250:
++        return GFX950_BLOCKS
++    d = _device()
++    if d is None:
++        raise RuntimeError(
++            f"{ARCH}: no device to size the resident grid; set VLLM_ERGO_MONO_BLOCKS"
++        )
++    return d.multi_processor_count
++
++
++BLOCKS = _blocks()
+diff --git a/vllm/models/ergo/amd/mono/common/epoch.py b/vllm/models/ergo/amd/mono/common/epoch.py
+new file mode 100644
+index 0000000000..f056e93596
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/epoch.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The launch epoch: every CTA marks it, and CTA 0 moves it on once all have.
++
++The epoch buffer starts with the guard block (``guard.py``): the epoch, the
++wait deadline and the error words, then a mark per CTA."""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
++from flydsl.expr import const_expr, gpu
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono.common.guard import GUARD_WORDS
++from vllm.models.ergo.amd.mono.common.ops import (
++    CM_DEV,
++    global_ptr,
++    rsrc,
++)
++from vllm.models.ergo.amd.mono.common.plan import BLOCKS
++from vllm.models.ergo.amd.mono.common.sync import _spin
++
++
++def kernel_symbol(stem, **params):
++    """Kernel symbol that profilers demangle to ``aiter::<stem>_<params>``."""
++    name = f"{stem}_{kernel_signature(**params)}"
++    return f"_ZN5aiter{len(name)}{name}E"
++
++
++def gstore(addr, value, words=4):
++    """Store ``words`` i32 (an Int32 or a Vector) at a 64-bit global address."""
++    fx.generic_store(global_ptr(addr, words), value)
++
++
++def spin_until(load, pending):
++    """Poll ``load()``, sleeping between, until ``pending`` clears; return the value."""
++    return _spin(load, pending)
++
++
++EPOCH_MARKS = GUARD_WORDS  # word offset of the per-CTA marks, past the guard block
++
++
++@flyc.jit
++def epoch_begin(c, epoch, ep):
++    """Mark that this CTA read epoch ``ep``."""
++    if c["tid"] == 0:
++        bo.buffer_store(
++            ep + 1, rsrc(epoch), EPOCH_MARKS + c["bid"], cache_modifier=CM_DEV
++        )
++
++
++@flyc.jit
++def epoch_end(c, epoch, ep, reset=None):
++    """CTA 0: once every CTA marked the epoch, run ``reset()`` and move the epoch on."""
++    if c["bid"] == 0:
++        tid = c["tid"]
++        if tid < BLOCKS:
++            r = rsrc(epoch)
++
++            def load_mark():
++                return fx.Int32(
++                    bo.buffer_load(
++                        r,
++                        EPOCH_MARKS + tid,
++                        vec_width=1,
++                        dtype=T.i32,
++                        cache_modifier=CM_DEV,
++                    )
++                )
++
++            _ = spin_until(load_mark, lambda v: v != ep + 1)
++        gpu.barrier()
++        if tid == 0:
++            if const_expr(reset is not None):
++                reset()
++            gstore(epoch, ep + 1, words=1)
+diff --git a/vllm/models/ergo/amd/mono/common/guard.py b/vllm/models/ergo/amd/mono/common/guard.py
+new file mode 100644
+index 0000000000..3ff8c429c9
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/guard.py
+@@ -0,0 +1,260 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Deadlines, sticky error words and the stop of a failed launch (RFC #43949).
++
++Each wait on another workgroup or rank has a deadline below the server's watchdog:
++half of ``--watchdog-timeout``, at most 60 s, and vLLM refuses one under 5 s, so a
++normal delay on one rank is not a failure. On a timeout the wait sets a sticky error
++word, flags every peer, fences and stops the launch (a store to the null page), and
++with it the process; a wait that sees a failure (its GPU's words or a peer's flag)
++stops too. A launch never runs on after a failed wait, since its data-dependent
++addresses would come from words that never arrived, so a finished step's tokens are
++correct with nothing checked on the host. A pending wait checks the flags every
++``CHECK_POLLS`` polls and its deadline on the 100 MHz realtime clock (``ops.clock``) from the
++first check; the guard reads the deadline and the peers' addresses only on those
++checks and on a failure.
++
++The guard block lives in the launch's epoch buffer (int32 words):
++
++====  ======================================================================
++word  meaning
++====  ======================================================================
++0     the epoch (``epoch.py``)
++1-2   the deadline in clock ticks (int64), written by the host at build
++3     ``deadline``: 1 + the site of the first wait on this GPU that timed out
++4     ``peer``: set when a wait saw a failure elsewhere
++5     ``fault``: set by the test fault injection (``VLLM_ERGO_MONO_FAULT_INJECT``)
++====  ======================================================================
++
++A rank's error flags are ``FLAG_WORDS`` words at ``flags_offset`` of each rank's
++peer buffer: rank r writes word r of every rank's flags, its own too.
++"""
++
++import contextlib
++import os
++from typing import Optional
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import const_expr, range_constexpr
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono.common.ops import (
++    CM_DEV,
++    CM_SYS,
++)
++from vllm.models.ergo.amd.mono.common.ops import clock as clock
++from vllm.models.ergo.amd.mono.common.ops import (
++    global_ptr,
++    load_ptr64,
++    rsrc,
++    wait_vmem,
++)
++
++GUARD_DEADLINE = 1  # int64 at words 1-2
++ERR_DEADLINE = 3
++ERR_PEER = 4
++ERR_FAULT = 5
++ERROR_WORDS = (ERR_DEADLINE, ERR_PEER, ERR_FAULT)
++GUARD_WORDS = 8  # the epoch buffer's words before the per-CTA marks
++
++FLAG_WORDS = 8  # one a rank; TP 8 at most
++FLAG_BYTES = 256  # the peer buffer's flags region, padded to a cache line pair
++
++CLOCK_HZ = 100_000_000  # ops.clock: the constant 100 MHz reference clock
++# a wait's check compares time in 2**TICK_SHIFT ticks (2.56 us), as 32-bit scalars
++TICK_SHIFT = 8
++# a longer deadline wraps in that check, and a wait fails at its first check
++MAX_DEADLINE_TICKS = (1 << 31 << TICK_SHIFT) - 1
++
++
++def deadline_ticks(seconds: float) -> int:
++    ticks = int(seconds * CLOCK_HZ)
++    if ticks > MAX_DEADLINE_TICKS:
++        raise ValueError(
++            f"a {seconds} s wait deadline does not fit the wait's 32-bit check; "
++            f"use at most {MAX_DEADLINE_TICKS // CLOCK_HZ} s"
++        )
++    return ticks
++
++
++def fault_injection(rank: int) -> Optional[tuple[int, int]]:
++    """This rank's test fault injection from ``VLLM_ERGO_MONO_FAULT_INJECT``
++    (``rank:site[:after]``): (site, after), or None.
++
++    Once ``after`` launches have run, the wait at ``site`` stalls until it times out."""
++    spec = os.environ.get("VLLM_ERGO_MONO_FAULT_INJECT", "")
++    if not spec:
++        return None
++    r, site, after = (spec.split(":") + ["0", "0"])[:3]
++    return (int(site or 0), int(after or 0)) if int(r) == rank else None
++
++
++def stop_launch():
++    """Stop the launch with a volatile store to the null page.
++
++    The fault at address 0x0 tells a deliberate stop apart from a real one, and the
++    runtime tears the queue down. Unlike ``llvm.trap`` it asks nothing of the kernel's
++    ABI, so a launch that never fails pays nothing for it."""
++    fx.generic_store(global_ptr(0), fx.Int32(1), volatile=True)
++
++
++class Guard:
++    """One launch's deadline and error words, and optionally the peers' flags.
++
++    ``epoch``: the launch's epoch buffer address. ``own``: this rank's peer
++    buffer base and ``peers`` the table of every rank's (traced), with ``rank``,
++    ``npes`` and ``flags_offset``; without them a failure stays on this GPU (a
++    launch that never waits on peers). ``stop=False`` keeps a failed launch
++    running (the one-GPU test reads the words afterwards).
++    """
++
++    def __init__(
++        self,
++        epoch,
++        own=None,
++        peers=None,
++        rank=None,
++        npes=1,
++        flags_offset=0,
++        fault_site=None,
++        fault_after=0,
++        stop=True,
++    ):
++        assert (own is None) == (peers is None), (
++            "own and peers come together: a rank reads the flags its peers write"
++        )
++        self.epoch = epoch
++        self.own = own
++        self.peers = peers
++        self.has_peers = peers is not None
++        self.rank = rank
++        self.npes = npes
++        self.flags_offset = flags_offset
++        self.fault_site = fault_site
++        self.fault_after = fault_after
++        self.stop = stop
++        self._sites = 0
++
++    def armed(self):
++        """The fault injection's stall is on: ``fault_after`` launches have run."""
++        ep = fx.Int32(
++            bo.buffer_load(
++                rsrc(self.epoch), 0, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
++            )
++        )
++        return ep >= fx.Int32(self.fault_after)
++
++    def deadline(self):
++        """The deadline in clock ticks, loaded where a check needs it."""
++        r = rsrc(self.epoch)
++        lo = fx.Int32(
++            bo.buffer_load(
++                r, GUARD_DEADLINE, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
++            )
++        )
++        hi = fx.Int32(
++            bo.buffer_load(
++                r, GUARD_DEADLINE + 1, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
++            )
++        )
++        return (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
++
++    def scalar_deadline(self):
++        """The deadline >> ``TICK_SHIFT`` in an SGPR, so a wait's check needs no VGPRs.
++
++        The host writes it before the launch, so the scalar cache may serve it; a GLC
++        load slows the launch's other scalar loads."""
++        w = fx.Vector(bo.buffer_load(rsrc(self.epoch), 0, vec_width=4, is_scalar=True))
++        dl = (fx.Int64(w[GUARD_DEADLINE + 1]) << 32) | (
++            fx.Int64(w[GUARD_DEADLINE]) & fx.Int64(0xFFFFFFFF)
++        )
++        return fx.Int32(dl >> TICK_SHIFT)
++
++    def next_site(self) -> int:
++        self._sites += 1
++        return self._sites
++
++    def _word(self, i):
++        return fx.Int32(
++            bo.buffer_load(
++                rsrc(self.epoch), i, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
++            )
++        )
++
++    def flags(self):
++        """This rank's flags as its peers wrote them (system scope); 0 when clean."""
++        if not self.has_peers:
++            return fx.Int32(0)
++        acc = fx.Int32(0)
++        # a buffer load carries at most 4 dwords: TP 8 reads its flags in two
++        for c0 in range_constexpr(0, self.npes, 4):
++            n = min(4, self.npes - c0)
++            w = bo.buffer_load(
++                rsrc(self.own + fx.Int64(self.flags_offset)),
++                c0,
++                vec_width=n,
++                dtype=T.i32,
++                cache_modifier=CM_SYS,
++            )
++            if const_expr(n == 1):
++                acc = acc | fx.Int32(w)
++            else:
++                v = fx.Vector(w)
++                for p in range_constexpr(n):
++                    acc = acc | v[p]
++        return acc
++
++    def stopped(self):
++        """Whether this GPU already failed or saw a peer fail: later waits return at once."""
++        own = self._word(ERR_DEADLINE) | self._word(ERR_PEER) | self._word(ERR_FAULT)
++        return (own | self.flags()) != 0
++
++    def fail(self, site):
++        """This GPU's wait at ``site`` passed its deadline: set the error word, flag
++        every peer, fence, and stop the launch."""
++        bo.buffer_store(
++            fx.Int32(site + 1), rsrc(self.epoch), ERR_DEADLINE, cache_modifier=CM_DEV
++        )
++        if self.has_peers:
++            for p in range_constexpr(self.npes):
++                bo.buffer_store(
++                    fx.Int32(1),
++                    rsrc(load_ptr64(self.peers, p) + fx.Int64(self.flags_offset)),
++                    self.rank,
++                    cache_modifier=CM_SYS,
++                )
++        wait_vmem()
++        if const_expr(self.stop):
++            stop_launch()
++
++    def note_peer(self):
++        """A wait saw a failure elsewhere: stop the launch (the failed rank flagged
++        everyone), or without the stop keep a sticky ``peer`` word."""
++        if const_expr(self.stop):
++            stop_launch()
++        else:
++            old = self._word(ERR_PEER)
++            bo.buffer_store(
++                (old == 0).select(fx.Int32(1), old),
++                rsrc(self.epoch),
++                ERR_PEER,
++                cache_modifier=CM_DEV,
++            )
++
++
++_CURRENT: list[Guard] = []
++
++
++@contextlib.contextmanager
++def scope(guard: Optional[Guard]):
++    """Make ``guard`` the one the waits traced inside this block take, so a kernel
++    builds its guard once at the top."""
++    _CURRENT.append(guard)
++    try:
++        yield guard
++    finally:
++        _CURRENT.pop()
++
++
++def current() -> Optional[Guard]:
++    return _CURRENT[-1] if _CURRENT else None
+diff --git a/vllm/models/ergo/amd/mono/common/ops.py b/vllm/models/ergo/amd/mono/common/ops.py
+new file mode 100644
+index 0000000000..51407b2e21
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/ops.py
+@@ -0,0 +1,556 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/device/ops.py
++# atom/mono/device/ranks.py
++# atom/mono/device/stamps.py
++# Shared GLM helpers adapted from ROCm/aiter#6173 at 56d6390def and
++# vllm-project/vllm at ca328e297b (Apache-2.0), originally
++# aiter/ops/flydsl/kernels/glm5_mono/ops.py:
++# Copyright (c) 2025 FlyDSL Project Contributors
++# (``global_load`` and ``ld_i32`` from ATOM at 454d0e3023, by way of
++# sgl-project/sglang#43984)
++"""Device primitives of the mono kernels: wave ops, hardware math, packing and buffer access."""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
++from flydsl._mlir.dialects import llvm
++from flydsl.expr import const_expr, gpu
++from flydsl.expr import math as fmath
++from flydsl.expr import range_constexpr, rocdl
++from flydsl.expr.typing import T, as_ir_value
++
++from vllm.models.ergo.amd.mono.common.arch import GFX1250, WAVE
++from vllm.models.ergo.amd.mono.common.plan import THREADS, WAVES
++
++if GFX1250:
++    # gfx12 CPol: SCOPE in bits 4:3 (2 = device, 3 = system), TH in bits 2:0 (1 = NT)
++    CM_DEV = 2 << 3
++    CM_SYS = 3 << 3
++    CM_NT = 1
++else:
++    # gfx95x cache policy bits: SC1 = device scope, SC0 | SC1 = system scope (peers over XGMI)
++    CM_DEV = 16
++    CM_SYS = 17
++    # NT = 2: nontemporal, for weights a layer reads once
++    CM_NT = 2
++
++
++def wait_vmem():
++    """Wait for this wave's vector memory loads and stores (gfx950 ``vmcnt(0)``;
++    gfx1250 counts loads and stores apart)."""
++    if GFX1250:
++        rocdl.s_wait_loadcnt(0)
++        rocdl.s_wait_storecnt(0)
++    else:
++        rocdl.s_waitcnt(vmcnt=0)
++
++
++def wait_stores():
++    """Wait for this wave's vector memory stores (gfx950: all of ``vmcnt``)."""
++    if GFX1250:
++        rocdl.s_wait_storecnt(0)
++    else:
++        rocdl.s_waitcnt(vmcnt=0)
++
++
++def rsrc(addr, nbytes=None):
++    return bo.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
++
++
++def permlane_swap(off, x, y):
++    """v_permlane{32,16}_swap on registers (x, y); returns (x', y')."""
++    assert off == 16 or WAVE == 64, off
++    swap = rocdl.permlane32_swap if off == 32 else rocdl.permlane16_swap
++    pr = swap(
++        llvm.StructType.get_literal([T.i32, T.i32]),
++        as_ir_value(fx.Int32(x)),
++        as_ir_value(fx.Int32(y)),
++        False,
++        False,
++    )
++    return tuple(fx.Int32(llvm.extractvalue(T.i32, pr, [j])) for j in range(2))
++
++
++def lane_gather(v, src_lane):
++    """Lane ``src_lane``'s value of v, a source lane a lane (ds_bpermute)."""
++    return fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(src_lane) * 4, fx.Int32(v)))
++
++
++def fresh(v):
++    """Pass ``v`` through an opaque move, so LLVM does not hoist lane math into long-lived registers."""
++    return fx.Int32(
++        llvm.inline_asm(
++            T.i32,
++            [fx.Int32(v).ir_value()],
++            "v_mov_b32 $0, $1",
++            "=v,v",
++            has_side_effects=True,
++        )
++    )
++
++
++def sfresh64(v):
++    """Pass a wave-uniform i64 through an opaque scalar move: LLVM cannot merge it with another use or hoist it."""
++    return fx.Int64(
++        llvm.inline_asm(
++            T.i64,
++            [fx.Int64(v).ir_value()],
++            "s_mov_b64 $0, $1",
++            "=s,s",
++            has_side_effects=True,
++        )
++    )
++
++
++def uniform64(v):
++    v = fx.Int64(v)
++    return (fx.Int64(uniform(fx.Int32(v >> 32))) << 32) | fx.Int64(
++        fx.Uint32(uniform(fx.Int32(v)))
++    )
++
++
++def sload64(addr):
++    """The wave-uniform i64 at device address ``addr``, which no thread writes during the launch (scalar load).
++
++    ``addr`` goes through readfirstlane: inside a divergent branch FlyDSL's bundled LLVM otherwise takes it
++    as divergent and emits a vector load and a waterfall loop around the use.
++    """
++    from flydsl._mlir import ir
++
++    p = llvm.inttoptr(ir.Type.parse("!llvm.ptr<4>"), uniform64(addr).ir_value())
++    return fx.Int64(llvm.load(T.i64, p, alignment=8, invariant=True))
++
++
++class KernArgs:
++    """Kernel arguments re-read from the kernarg segment where a stage needs them.
++
++    ``params``: (name, bytes) in signature order (natural alignment, as the kernarg ABI lays them out).
++    ``ka(*names)`` loads those arguments (scalar loads) at the call site and returns them by name. Every call
++    goes through its own opaque copy of the segment pointer, so the loads are neither merged across calls nor
++    hoisted to the kernel entry: an argument stays in SGPRs only while the stage that loaded it runs.
++    """
++
++    def __init__(self, params):
++        self.offs, off = {}, 0
++        for name, nb in params:
++            off = -(-off // nb) * nb
++            self.offs[name] = (off, nb)
++            off += nb
++
++    def __call__(self, *names):
++        from types import SimpleNamespace
++
++        from flydsl._mlir import ir
++
++        ptr4 = ir.Type.parse("!llvm.ptr<4>")
++        seg = llvm.call_intrinsic(ptr4, "llvm.amdgcn.kernarg.segment.ptr", [], [], [])
++        base = sfresh64(fx.Int64(llvm.ptrtoint(T.i64, seg)))
++        got = {}
++        for name in names:
++            off, nb = self.offs[name]
++            p = llvm.inttoptr(ptr4, (base + fx.Int64(off)).ir_value())
++            v = llvm.load(T.i64 if nb == 8 else T.i32, p, alignment=nb, invariant=True)
++            got[name] = fx.Int64(v) if nb == 8 else fx.Int32(v)
++        return SimpleNamespace(**got)
++
++
++def uniform(v):
++    return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v)))
++
++
++def hw_rsq(x):
++    """v_rsq_f32 (~1 ulp, no libm range fixups)."""
++    return fx.Float32(rocdl.rsq(T.f32, fx.Float32(x).ir_value()))
++
++
++def hw_rcp(x):
++    return fx.Float32(rocdl.rcp(T.f32, fx.Float32(x)))
++
++
++def hw_exp2(x):
++    return fx.Float32(rocdl.exp2(T.f32, fx.Float32(x).ir_value()))
++
++
++def div_rn(x, d, r):
++    """Return ``x / d`` rounded to nearest, bit-identical to IEEE division, given ``r = 1.0 / d``."""
++    q = x * r
++    return fmath.fma(fmath.fma(-q, d, x), r, q)
++
++
++def xshfl(v, off):
++    """Return the value of lane ``lane ^ off`` (power-of-two offsets only)."""
++    assert off in (1, 2, 4, 8, 16, 32) and off < WAVE, off
++    if off >= 16:
++        return v.shuffle_xor(off, WAVE)
++    is_f = isinstance(v, fx.Float32)
++    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
++    if off == 8:
++        y = fx.Int32(update_dpp_i32(x, x, 0x118, 0xF, 0xC, False))
++        y = fx.Int32(update_dpp_i32(y, x, 0x108, 0xF, 0x3, False))
++    elif off == 4:
++        y = fx.Int32(update_dpp_i32(x, x, 0x114, 0xF, 0xA, False))
++        y = fx.Int32(update_dpp_i32(y, x, 0x104, 0xF, 0x5, False))
++    elif off == 2:
++        y = fx.Int32(update_dpp_i32(x, x, 0x4E, 0xF, 0xF, False))
++    else:
++        y = fx.Int32(update_dpp_i32(x, x, 0xB1, 0xF, 0xF, False))
++    return y.bitcast(fx.Float32) if is_f else y
++
++
++def xred(v, off, op):
++    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
++    if off < 16:
++        return op(v, xshfl(v, off))
++    is_f = isinstance(v, fx.Float32)
++    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
++    a, b = permlane_swap(off, x, x)
++    if is_f:
++        return op(a.bitcast(fx.Float32), b.bitcast(fx.Float32))
++    return op(type(v)(a), type(v)(b))
++
++
++def _add(a, b):
++    return a + b
++
++
++def butterfly(v, offsets, op=_add):
++    """Butterfly reduction over the xor offsets in the given order (the order sets the result bits)."""
++    for off in offsets:
++        v = xred(v, off, op)
++    return v
++
++
++def wave_max(v):
++    return fx.coop.warp_reduce(v, fx.ReductionOp.MAX, width=WAVE)
++
++
++def wave_umax(v):
++    """Unsigned wave maximum, returned as i32 bits for packed routing keys."""
++    return fx.Int32(fx.coop.warp_reduce(fx.Uint32(v), fx.ReductionOp.MAX, width=WAVE))
++
++
++def global_ptr(addr, words=1):
++    """An i32 global pointer with the alignment promised by a word access."""
++    return fx.inttoptr(
++        fx.Pointer[fx.Int32, fx.AddressSpace.Global, 4 * words].ir_type,
++        fx.Int64(addr),
++    )
++
++
++# the butterfly offsets of a whole-wave reduction, widest first
++WAVE_OFFSETS = (32, 16, 8, 4, 2, 1) if WAVE == 64 else (16, 8, 4, 2, 1)
++
++
++def wave_sum(v):
++    return butterfly(v, WAVE_OFFSETS)
++
++
++def _xpartner(v, off, lane):
++    """Lane ``lane ^ off``'s v: DPP within a row, v_permlane*_swap across rows
++    (``xshfl`` takes ``shuffle_xor`` there)."""
++    if off < 16:
++        return xshfl(v, off)
++    a, b = permlane_swap(off, v, v)
++    return ((lane & off) != 0).select(a, b)
++
++
++def wave_incl_scan(v, lane):
++    """Inclusive prefix sum of an Int32 over the wave, in lane order."""
++    blk = v
++    for off in WAVE_OFFSETS[::-1]:
++        o = _xpartner(blk, off, lane)
++        v = v + ((lane & off) != 0).select(o, 0)
++        blk = blk + o
++    return v
++
++
++@flyc.jit
++def block_excl_scan(v, lane, wave, buf):
++    """(exclusive prefix of v over the CTA in thread order, CTA total); ``buf``
++    needs WAVES words."""
++    incl = wave_incl_scan(v, lane)
++    gpu.barrier()
++    if lane == WAVE - 1:
++        fx.ptr_store(incl, buf + wave)
++    gpu.barrier()
++    off = fx.Int32(0)
++    tot = fx.Int32(0)
++    for w in range_constexpr(WAVES):
++        cnt = fx.ptr_load(buf + w)
++        off = off + (w < wave).select(cnt, 0)
++        tot = tot + cnt
++    return incl - v + off, tot
++
++
++def global_load(addr, words=1, nt=False):
++    """``words`` i32 (1, 2 or 4) at the 64-bit global address ``addr``: a pool past
++    4 GiB is reached only this way (a buffer load's offset is 32 bits). ``nt``:
++    nontemporal."""
++    return fx.generic_load(global_ptr(addr, words), count=words, nontemporal=nt)
++
++
++def ld_i32(ptr, i, cm=0):
++    """Word ``i`` of a buffer, an Int32 load (cache policy ``cm``)."""
++    return fx.Int32(
++        bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, cache_modifier=cm)
++    )
++
++
++LOAD_BATCH = 4  # rounds of a strided loop whose loads go out together
++
++
++def first_rounds(tid, n, load, batch=LOAD_BATCH):
++    """``batched_rounds``' first batch of loads, issued ahead of a wait they do not
++    depend on (pass them as its ``first``)."""
++    rounds = -(-n // THREADS)
++    return [load(fx.min(tid + THREADS * i, n - 1)) for i in range(min(batch, rounds))]
++
++
++@flyc.jit
++def batched_rounds(tid, n, load, use, batch=LOAD_BATCH, first=None):
++    """Strided CTA loop over v < n: ``batch`` rounds of ``load(v)`` issued before each
++    ``use``. ``first``: the first batch's loads, already issued (``first_rounds``)."""
++    rounds = -(-n // THREADS)
++    assert first is None or len(first) == min(batch, rounds), (len(first), n)
++    for b0 in range_constexpr(0, rounds, batch):
++        idx = range(b0, min(b0 + batch, rounds))
++        if const_expr(b0 == 0 and first is not None):
++            got = first
++        else:
++            got = [load(fx.min(tid + THREADS * i, n - 1)) for i in idx]
++        for i, g in zip(idx, got):
++            v = tid + THREADS * i
++            if v < n:
++                use(v, g)
++
++
++def mfma_bf16(a, b, c):
++    return fx.Vector(rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c]))
++
++
++def wmma_bf16(a, b, c):
++    """gfx1250 ``v_wmma_f32_16x16x32_bf16``: a, b = 16 bf16 a lane (lane % 16 = M or N,
++    lanes 16-31 the other half of K), c = 8 fp32 a lane (element r of lane l is
++    M = r + 8 (l / 16), N = l % 16). The K a (lane half, element) holds is the caller's
++    choice as long as a and b agree: the sum runs over all 32."""
++    return fx.Vector(
++        rocdl.wmma_f32_16x16x32_bf16_(
++            T.vec(8, T.f32), as_ir_value(a), as_ir_value(b), as_ir_value(c)
++        )
++    )
++
++
++def row_sum(red, r, t, waves=None):
++    """Return row r, token t of the waves' MFMA accumulators, summed in wave order."""
++    tot = fx.Float32(0.0)
++    for w in waves if waves is not None else range(WAVES):
++        tot = tot + fx.ptr_load(red + ((w * 64 + 16 * (r // 4) + t) * 4 + r % 4))
++    return tot
++
++
++def wmma_row_sum(red, r, t, waves=None):
++    """Row r, token t of the waves' WMMA accumulators in LDS, summed in wave order:
++    wave w's tile at ``red + w * WAVE * 8``, lane l's 8 floats contiguous
++    (``fx.ptr_store(acc, red + (w * WAVE + l) * 8)``)."""
++    tot = fx.Float32(0.0)
++    for w in waves if waves is not None else range(WAVES):
++        tot = tot + fx.ptr_load(red + ((w * WAVE + 16 * (r // 8) + t) * 8 + r % 8))
++    return tot
++
++
++def ballot(pred):
++    """The wave's lanes where ``pred`` holds, a bit a lane (wave32: the low 32 bits)."""
++    if GFX1250:
++        return fx.Int64(fx.Uint32(rocdl.ballot(T.i32, pred)))
++    return fx.Int64(rocdl.ballot(T.i64, pred))
++
++
++def popcount(x):
++    return fx.Int32(fx.ctpop(x))
++
++
++def lanes_below(bal, lane):
++    """How many of the lanes in ballot ``bal`` are below ``lane``."""
++    return popcount(bal & ((fx.Int64(1) << fx.Int64(lane)) - 1))
++
++
++def load_ptr64(table, i):
++    """Load entry ``i`` of an i64 table, wave-uniform."""
++    pw = fx.Vector(bo.buffer_load(rsrc(table), i * 2, vec_width=2, dtype=T.i32))
++    return (fx.Int64(uniform(pw[1])) << 32) | fx.Int64(fx.Uint32(uniform(pw[0])))
++
++
++def bf16_round(a):
++    return fx.Float32(fx.Float32(a).to(fx.BFloat16))
++
++
++def bf16_pair(a, b):
++    """Two f32 -> one f32-typed word holding (bf16(a), bf16(b))."""
++    return (
++        fx.Vector.from_elements([a, b], fx.Float32)
++        .to(fx.BFloat16)
++        .bitcast(fx.Float32)[0]
++    )
++
++
++def bf_lo(w):
++    """The f32 of a packed bf16 pair word's low half."""
++    return (w << 16).bitcast(fx.Float32)
++
++
++def bf_hi(w):
++    """The f32 of a packed bf16 pair word's high half."""
++    return (w & fx.Int32(-65536)).bitcast(fx.Float32)
++
++
++def bf2_f32(w):
++    """Packed bf16 pair word -> (f32 low, f32 high)."""
++    return bf_lo(w), bf_hi(w)
++
++
++def fp8_pack4(a, b, c, d):
++    """Four f32 (already in range) -> one dword of four E4M3 bytes, RNE."""
++    lo = fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, a, b, fx.Int32(0), False))
++    return fx.Int32(rocdl.cvt_pk_fp8_f32(T.i32, c, d, lo, True))
++
++
++# ---------------------------------------------------------------- TP ranks
++def peer_bases(peers, tp):
++    """Load every rank's peer buffer base from the ``peers`` table once.
++
++    gfx1250: scalar loads. LLVM rematerializes the bases at each push rather than keep
++    them live; a scalar reload waits on ``kmcnt`` only, where a vector reload's
++    ``s_wait_loadcnt 0`` would also drain every weight load in flight."""
++    if GFX1250:
++        return [sload64(fx.Int64(peers) + fx.Int64(8 * p)) for p in range(tp)]
++    return [load_ptr64(peers, p) for p in range(tp)]
++
++
++def sum_partials(poll, own, pair_of, tp):
++    """Poll the ``tp`` ranks' bf16 pair partials and sum them in fp32 in rank order."""
++    ws = poll([(own, pair_of(src), 1) for src in range(tp)])
++    acc0, acc1 = bf2_f32(ws[0][0])
++    for src in range_constexpr(1, tp):
++        lo, hi = bf2_f32(ws[src][0])
++        acc0 = acc0 + lo
++        acc1 = acc1 + hi
++    return acc0, acc1
++
++
++def uniform_f32(value):
++    return uniform(fx.Float32(value).bitcast(fx.Int32)).bitcast(fx.Float32)
++
++
++def read_lane_i32(value, lane):
++    """Lane ``lane``'s i32 ``value`` (v_readlane)."""
++
++    return fx.Int32(rocdl.readlane(T.i32, fx.Int32(value), fx.Int32(lane)))
++
++
++def write_lane_i32(value, lane, vector):
++    """Write one i32 into ``lane`` of a wave-distributed value."""
++
++    return fx.Int32(
++        llvm.call_intrinsic(
++            T.i32,
++            "llvm.amdgcn.writelane.i32",
++            [as_ir_value(fx.Int32(item)) for item in (value, lane, vector)],
++            [],
++            [],
++        )
++    )
++
++
++def bpermute_i32(byte_offset, value):
++    """Read an i32 VGPR value from the lane selected by a byte offset."""
++
++    return fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(byte_offset), fx.Int32(value)))
++
++
++def clock():
++    """Read the device-wide 64-bit realtime counter (100 MHz)."""
++    if GFX1250:  # no s_memrealtime: the steady counter is the same 100 MHz clock
++        return fx.Int64(
++            llvm.call_intrinsic(T.i64, "llvm.readsteadycounter", [], [], [])
++        )
++    return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
++
++
++def fp8_roundtrip(lhs, rhs):
++    """Round an f32 pair through E4M3FN and return the f32 pair."""
++
++    word = rocdl.cvt_pk_fp8_f32(T.i32, lhs, rhs, fx.Int32(0), False)
++    pair_type = fx.Vector.make_type(2, fx.Float32)
++    pair = fx.Vector(rocdl.cvt_pk_f32_fp8(res=pair_type, src=word, word_sel=False))
++    return pair[0], pair[1]
++
++
++def f8_word(k):
++    """Map an FP8 activation index to the packed LDS word order."""
++
++    return (k // 64) * 16 + ((k % 32) // 8) * 4 + ((k % 64) // 32) * 2 + (k % 8) // 4
++
++
++def fp8_to_bf16x8(word0, word1):
++    """Convert two dwords of eight FP8 values to a BF16 vector."""
++    if GFX1250:
++        # no cvt_scalef32_pk_bf16_fp8 there: v_cvt_f32_fp8 a byte (exact), then bf16 (exact for E4M3)
++        return fp8_words_to_bf16([word0, word1])
++
++    one = as_ir_value(fx.Float32(1.0))
++    parts = []
++    for word in (word0, word1):
++        for half in range_constexpr(2):
++            pair = fx.Vector(
++                rocdl.cvt_scalef32_pk_bf16_fp8(
++                    T.vec(2, T.bf16), as_ir_value(word), one, bool(half)
++                )
++            )
++            parts += [pair[0], pair[1]]
++    return fx.Vector.from_elements(parts, fx.BFloat16)
++
++
++def fp8_words_to_bf16(words):
++    """The FP8 E4M3 bytes of ``words`` (i32, little-endian byte order) as one bf16 vector
++    (gfx1250: ``v_cvt_f32_fp8`` a byte, exact, then bf16, exact for three mantissa bits)."""
++    vals = []
++    for w in words:
++        for b in range_constexpr(4):
++            vals.append(
++                fx.Float32(
++                    llvm.call_intrinsic(
++                        T.f32,
++                        "llvm.amdgcn.cvt.f32.fp8",
++                        [as_ir_value(fx.Int32(w)), as_ir_value(fx.Int32(b))],
++                        [],
++                        [],
++                    )
++                )
++            )
++    return fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16)
++
++
++def mxfp4_to_bf16x8(word, scale):
++    """Convert one packed dword of eight scaled E2M1 values to BF16."""
++
++    parts = []
++    for select in range_constexpr(4):
++        pair = fx.Vector(
++            rocdl.cvt_scalef32_pk_bf16_fp4(
++                T.vec(2, T.bf16),
++                word,
++                scale,
++                select,
++            )
++        )
++        parts += [pair[0], pair[1]]
++    return fx.Vector.from_elements(parts, fx.BFloat16)
++
++
++def hw_exp(value):
++    """e^x as the hardware exp2 of x * log2(e)."""
++    return hw_exp2(fx.Float32(value) * 1.4426950408889634)
+diff --git a/vllm/models/ergo/amd/mono/common/peer.py b/vllm/models/ergo/amd/mono/common/peer.py
+new file mode 100644
+index 0000000000..a45b56cad8
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/peer.py
+@@ -0,0 +1,166 @@
++"""Symmetric peer memory for in-kernel TP collectives, through this process's HIP runtime.
++
++``create_shared_buffer`` supports only CUDA. Construction is collective, and all
++ranks refuse together.
++
++Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6 (MIT License,
++Copyright (C) 2026, Advanced Micro Devices, Inc.): atom/mono/runtime/peer_memory.py.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import functools
++
++import torch
++import torch.distributed as dist
++
++_IPC_HANDLE_BYTES = 64
++_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
++_DEVICE_MALLOC_UNCACHED = 0x3
++# a peer maps an IPC handle in 2 MiB granules, so a partial last granule faults there
++_GRANULE = 2 << 20
++# closed buffers and their peer mappings, kept until the process exits: on MI355X, pages
++# a kernel had used uncached, once freed and reused by ordinary allocations, gave later
++# kernels stale cache lines (64-byte runs of zeros or older values)
++_RETIRED: list = []
++
++
++class PeerMemoryError(RuntimeError):
++    """The peer handshake failed on this or another rank."""
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_byte * _IPC_HANDLE_BYTES)]
++
++
++@functools.cache
++def hip_runtime():
++    """The HIP runtime this process loaded (torch's), not a second copy."""
++    path = None
++    with open("/proc/self/maps") as maps:
++        for line in maps:
++            if "libamdhip64" in line:
++                path = line.split()[-1]
++                break
++    lib = ctypes.CDLL(path or "libamdhip64.so", mode=ctypes.RTLD_GLOBAL)
++    sig = {
++        "hipExtMallocWithFlags": [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_size_t,
++            ctypes.c_uint,
++        ],
++        "hipMemset": [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t],
++        "hipFree": [ctypes.c_void_p],
++        "hipIpcGetMemHandle": [ctypes.POINTER(_IpcHandle), ctypes.c_void_p],
++        "hipIpcOpenMemHandle": [
++            ctypes.POINTER(ctypes.c_void_p),
++            _IpcHandle,
++            ctypes.c_uint,
++        ],
++        "hipIpcCloseMemHandle": [ctypes.c_void_p],
++        "hipGetErrorString": [ctypes.c_int],
++    }
++    for name, args in sig.items():
++        fn = getattr(lib, name)
++        fn.argtypes = args
++        fn.restype = ctypes.c_char_p if name == "hipGetErrorString" else ctypes.c_int
++    return lib
++
++
++def _check(err: int, what: str) -> None:
++    if err:
++        msg = hip_runtime().hipGetErrorString(err)
++        raise RuntimeError(f"{what}: {msg.decode() if msg else err}")
++
++
++def _alloc_uncached(nbytes: int) -> int:
++    size = -(-nbytes // _GRANULE) * _GRANULE
++    ptr = ctypes.c_void_p()
++    _check(
++        hip_runtime().hipExtMallocWithFlags(
++            ctypes.byref(ptr), size, _DEVICE_MALLOC_UNCACHED
++        ),
++        "hipExtMallocWithFlags",
++    )
++    _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
++    return int(ptr.value)
++
++
++def _handle(ptr: int) -> bytes:
++    h = _IpcHandle()
++    _check(
++        hip_runtime().hipIpcGetMemHandle(ctypes.byref(h), ctypes.c_void_p(ptr)),
++        "hipIpcGetMemHandle",
++    )
++    return bytes(ctypes.string_at(ctypes.byref(h), _IPC_HANDLE_BYTES))
++
++
++def _open(handle: bytes) -> int:
++    h = _IpcHandle()
++    ctypes.memmove(ctypes.byref(h), handle, _IPC_HANDLE_BYTES)
++    out = ctypes.c_void_p()
++    _check(
++        hip_runtime().hipIpcOpenMemHandle(
++            ctypes.byref(out), h, _IPC_MEM_LAZY_ENABLE_PEER_ACCESS
++        ),
++        "hipIpcOpenMemHandle",
++    )
++    return int(out.value)
++
++
++class _DeviceBytes:
++    def __init__(self, ptr: int, nbytes: int):
++        self.__cuda_array_interface__ = {
++            "shape": (nbytes,),
++            "typestr": "|u1",
++            "data": (ptr, False),
++            "version": 3,
++        }
++
++
++class PeerBuffer:
++    """One uncached buffer a rank and every peer's address (``addresses``, int64
++    on the device). ``group`` is a CPU (gloo) group of the ``npes`` ranks."""
++
++    def __init__(self, nbytes: int, group, rank: int, npes: int, device: torch.device):
++        self.rank = rank
++        self.local = _alloc_uncached(nbytes)
++        # a view, not an owner of the memory under it
++        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
++        self._opened: list[int] = []
++        addresses = [self.local]
++        if npes > 1:
++            handles: list = [None] * npes
++            dist.all_gather_object(handles, (nbytes, _handle(self.local)), group=group)
++            addresses, failure = [], None
++            try:
++                for peer, (size, handle) in enumerate(handles):
++                    if size != nbytes:
++                        raise RuntimeError(
++                            f"rank {peer} offers {size} bytes, this rank {nbytes}: "
++                            "the ranks build their buffers in different orders"
++                        )
++                    if peer == rank:
++                        addresses.append(self.local)
++                    else:
++                        base = _open(handle)
++                        self._opened.append(base)
++                        addresses.append(base)
++            except RuntimeError as err:  # every rank must still reach the agreement
++                failure = err
++            ok = torch.tensor([int(failure is None)], dtype=torch.int32)
++            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
++            if not ok.item():
++                self.close()
++                raise PeerMemoryError(
++                    f"peer memory handshake failed on {'this' if failure else 'another'} rank"
++                ) from failure
++        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
++
++    def close(self) -> None:
++        """Drop the buffer, keeping its memory and peer mappings in ``_RETIRED``
++        (idempotent)."""
++        if self.local:
++            _RETIRED.append((self.local, self._opened))
++            self.bytes, self.local, self._opened = None, 0, []
+diff --git a/vllm/models/ergo/amd/mono/common/plan.py b/vllm/models/ergo/amd/mono/common/plan.py
+new file mode 100644
+index 0000000000..9e0a06d635
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/plan.py
+@@ -0,0 +1,202 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/plan/execution.py
++# atom/mono/plan/layout.py
++# atom/mono/plan/arith.py
++# atom/mono/plan/shard.py
++# atom/mono/plan/build_key.py
++"""Plain-Python planning of the mono kernels: execution model, layouts, TP shards and build keys."""
++
++import ast
++import dataclasses
++import enum
++import functools
++import hashlib
++import sys
++from pathlib import Path
++
++import msgspec
++
++# ---------------------------------------------------------------- execution model
++from vllm.models.ergo.amd.mono.common.arch import BLOCKS, WAVE  # noqa: E402
++
++THREADS = 512
++WAVES = THREADS // WAVE
++
++
++def first_task(bid, base):
++    """Return CTA ``bid``'s first task of a stage placed from CTA ``base``."""
++    return (bid - base % BLOCKS + BLOCKS) % BLOCKS
++
++
++# ---------------------------------------------------------------- mailbox layouts
++PAIR_BYTES = 8  # a (value, tag) pair
++
++
++def pair_layout(items, align: int = PAIR_BYTES, start: int = 0) -> dict:
++    """Lay out ``items`` (name, pairs) in order: name -> (byte offset, bytes), ``align``-aligned."""
++    out, off = {}, start
++    for name, pairs in items:
++        off = (off + align - 1) // align * align
++        out[name] = (off, pairs * PAIR_BYTES)
++        off += pairs * PAIR_BYTES
++    return out
++
++
++# ---------------------------------------------------------------- arithmetic
++def sel(pred, a, b):
++    """Return a if pred else b, as ``select`` on traced values."""
++    if isinstance(pred, bool):
++        return a if pred else b
++    out = pred.select(a, b)
++    traced = [x for x in (a, b) if not isinstance(x, int)]
++    return type(traced[0])(out) if traced else out
++
++
++def imin(a, b):
++    return sel(a < b, a, b)
++
++
++def i32(x):
++    """``x``, asserted inside the device's Int32 range when it is a Python int."""
++    if isinstance(x, int):
++        assert -(2**31) <= x < 2**31, x
++    return x
++
++
++def cdiv(a, b):
++    """ceil(a / b) for a >= 0, b > 0."""
++    return i32((a + b - 1) // b)
++
++
++# ---------------------------------------------------------------- TP shards
++class ShardError(ValueError):
++    """A width the TP size does not divide, or a TP size the model refuses."""
++
++
++class Shard(msgspec.Struct, frozen=True):
++    tp: int
++
++    def __post_init__(self):
++        if self.tp < 1:
++            raise ShardError(f"TP {self.tp}")
++
++    def split(self, full: int, what: str) -> int:
++        """``full`` / tp, refusing a remainder: a rank's share of ``what``."""
++        if full % self.tp:
++            raise ShardError(f"{what} {full} is not divisible by TP {self.tp}")
++        return full // self.tp
++
++
++def padded(n: int, align: int) -> int:
++    return cdiv(n, align) * align
++
++
++# ---------------------------------------------------------------- build keys
++_SCALARS = (int, float, bool, str, enum.Enum, type(None))
++# FlyDSL keys a kernel only on its own directory's helpers, so its imports are hashed in
++_TRACED = ("vllm.models.ergo.amd.mono", "aiter.ops.flydsl.kernels")
++_DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
++
++
++def _module_file(name: str):
++    """The source file of module ``name`` in a traced package, found on disk without
++    importing anything; None for an attribute, or for a package not imported."""
++    root = next((p for p in _TRACED if name == p or name.startswith(f"{p}.")), None)
++    init = getattr(sys.modules.get(root or ""), "__file__", None)
++    if init is None:  # not traced, or no aiter (nothing compiles)
++        return None
++    base = Path(init).parent.joinpath(*name.split(".")[root.count(".") + 1 :])
++    files = (base / "__init__.py", base.with_suffix(".py"))
++    return next((f for f in files if f.is_file()), None)
++
++
++def _imported(name: str, tree: ast.Module, package: bool):
++    """Every module name ``tree`` can import, at any depth; for ``from m import x``
++    both ``m`` and ``m.x``, as ``x`` may be a submodule."""
++    parent = name if package else name.rpartition(".")[0]
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Import):
++            yield from (a.name for a in node.names)
++        elif isinstance(node, ast.ImportFrom):
++            base = node.module or ""
++            if node.level:
++                anchor = parent.rsplit(".", node.level - 1)[0]
++                base = f"{anchor}.{base}" if base else anchor
++            yield base
++            yield from (f"{base}.{a.name}" for a in node.names)
++
++
++def _code(tree: ast.Module) -> str:
++    """``tree`` without its docstrings; comments and layout are already gone."""
++    for node in ast.walk(tree):
++        if isinstance(node, _DOCUMENTED) and ast.get_docstring(node) is not None:
++            node.body = node.body[1:] or [ast.Pass()]
++    return ast.dump(tree)
++
++
++@functools.cache
++def _module_code(name: str):
++    """Module ``name``'s code and the module names it can import, or None when
++    ``name`` is not a module in a traced package."""
++    f = _module_file(name)
++    if f is None:
++        return None
++    tree = ast.parse(f.read_bytes())
++    imported = tuple(_imported(name, tree, f.name == "__init__.py"))
++    return _code(tree), imported
++
++
++@functools.cache
++def kernel_sources(module: str) -> str:
++    """The digest of the code a kernel built in ``module`` traces.
++
++    ``module`` and every plugin and aiter FlyDSL module it imports, transitively,
++    without comments or docstrings (FlyDSL hashes each jit and kernel function's own
++    source itself). Take it at import, as ``SOURCES = kernel_sources(__name__)``: a
++    digest read at build time would pair an edit made since import with the code
++    already loaded."""
++    codes, todo = {}, [module]
++    while todo:
++        name = todo.pop()
++        found = None if name in codes else _module_code(name)
++        if found is not None:
++            codes[name], imported = found
++            todo.extend(imported)
++    if module not in codes:
++        raise FileNotFoundError(f"no source for kernel module {module!r}")
++    h = hashlib.sha256()
++    for name in sorted(codes):
++        h.update(f"{name}\0{codes[name]}\0".encode())
++    return h.hexdigest()[:16]
++
++
++def _fields(value) -> list:
++    if isinstance(value, msgspec.Struct):
++        return [(f.name, getattr(value, f.name)) for f in msgspec.structs.fields(value)]
++    return [(f.name, getattr(value, f.name)) for f in dataclasses.fields(value)]
++
++
++def _key_pairs(prefix: str, items):
++    for name, value in items:
++        if isinstance(value, msgspec.Struct) or dataclasses.is_dataclass(value):
++            yield from _key_pairs(f"{prefix}{name}.", _fields(value))
++        elif isinstance(value, _SCALARS):
++            yield f"{prefix}{name}", value
++        else:
++            raise TypeError(
++                f"{prefix}{name} = {value!r}: a build parameter must be a scalar, or a"
++                " Struct or dataclass of them, to reach the JIT cache key"
++            )
++
++
++def key_tuple(key, sources: str) -> tuple:
++    """Every build parameter in ``key`` as a (name, value) pair, then ("sources", ``sources``).
++
++    ``key`` is a build Struct, or a builder's ``locals()`` before its first
++    assignment; a nested Struct's or dataclass's fields are flattened, as FlyDSL
++    leaves Structs, dataclasses and dicts a kernel closes over out of its key."""
++    items = key.items() if isinstance(key, dict) else _fields(key)
++    return (*_key_pairs("", items), ("sources", sources))
+diff --git a/vllm/models/ergo/amd/mono/common/precompile.py b/vllm/models/ergo/amd/mono/common/precompile.py
+new file mode 100644
+index 0000000000..0dd5e33b86
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/precompile.py
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compile a FlyDSL launch ahead of its first call, without running it."""
++
++import inspect
++import os
++
++import torch
++
++
++def compile_only(launch) -> None:
++    """Compile a launch for this process without running it (FlyDSL's compile-only
++    mode, for the one call); the first real call then only loads the code."""
++    names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
++    # FlyDSL's documented compile-without-launch switch: the compile_only=True keyword
++    # of flyc.compile needs FlyDSL >= 0.5.1, newer than the one in vLLM's ROCm image.
++    old = os.environ.get("COMPILE_ONLY")
++    os.environ["COMPILE_ONLY"] = "1"
++    try:
++        launch(*([0] * len(names)), stream=torch.cuda.current_stream())
++    finally:
++        if old is None:
++            os.environ.pop("COMPILE_ONLY", None)
++        else:
++            os.environ["COMPILE_ONLY"] = old
++
++
++def run_compiled(launcher, *args) -> None:
++    """Launch through the compiled callable of a FlyDSL launcher (compiled on
++    the first call): a jit launcher's own call re-checks its signature each
++    time, too slow on the host for a launch a layer."""
++    import flydsl.compiler as flyc
++    from flydsl.utils import env
++
++    if env.compile.compile_only:
++        flyc.compile(launcher, *args)
++        return
++    compiled = getattr(launcher, "_cf", None)
++    if compiled is not None:
++        compiled(*args)
++        return
++    # flyc.compile runs the launch once; its result serves the later calls
++    launcher._cf = flyc.compile(launcher, *args)
+diff --git a/vllm/models/ergo/amd/mono/common/stamps.py b/vllm/models/ergo/amd/mono/common/stamps.py
+new file mode 100644
+index 0000000000..0bd590051d
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/stamps.py
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A timeline build's stage marks (debug only).
++
++Thread 0 of each CTA stores the 100 MHz clock at mark k into its CTA's row of a
++[CTA][TL_POINTS] int64 scratch region; a build without the region records nothing.
++Adapted from ROCm/ATOM (atom/mono/device/stamps.py), which keeps the row in LDS
++until the launch ends: here each mark is a global store, a small skew on the waits
++after it."""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl.expr import const_expr
++
++from vllm.models.ergo.amd.mono.common.ops import clock
++
++TL_POINTS = 48  # marks a CTA row: K2's attention 0 .., its FFN 16 .., K1's 32 ..
++
++
++def timeline_row(scratch, offset: int, bid):
++    """The address of CTA ``bid``'s row of the timeline at byte ``offset`` of ``scratch``."""
++    return scratch + fx.Int64(offset) + fx.Int64(bid) * fx.Int64(TL_POINTS * 8)
++
++
++@flyc.jit
++def stamp(c, point: int):
++    """Mark ``point`` on this CTA's row (``c["tl"]``), if the build has one."""
++    if const_expr(c.get("tl") is not None):  # noqa: SIM102
++        if c["tid"] == 0:
++            at = c["tl"] + fx.Int64(point * 8)
++            ptr = fx.inttoptr(
++                fx.Pointer[fx.Int64, fx.AddressSpace.Global, 8].ir_type, at
++            )
++            fx.generic_store(ptr, clock())
+diff --git a/vllm/models/ergo/amd/mono/common/sync.py b/vllm/models/ergo/amd/mono/common/sync.py
+new file mode 100644
+index 0000000000..ffeb995e6d
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/common/sync.py
+@@ -0,0 +1,440 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/device/sync.py
++"""The tagged mailbox between CTAs (device scope) and GPUs (system scope)."""
++
++from enum import Enum
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++import msgspec
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono.common import guard
++from vllm.models.ergo.amd.mono.common.ops import (
++    CM_DEV,
++    CM_SYS,
++    bf2_f32,
++    bf16_pair,
++    rsrc,
++    uniform,
++    wait_vmem,
++)
++
++POLL_MAX = 12  # mailbox specs polled per batch (bounds live registers)
++MASK_OOB = 0x7FFFFFF0  # a masked poll's buffer size (bytes): its skipped loads' offset
++CHECK_POLLS = 64  # a pending wait checks its deadline and the failure flags this often
++
++
++def _first_load(load_all, first):
++    """``first`` when the first load is in flight already, else ``load_all()`` (plain
++    Python: the choice is made at trace time)."""
++    return load_all() if first is None else first
++
++
++@flyc.jit
++def _spin(load_all, pending, guarded=True, first=None):
++    """Re-issue ``load_all`` until ``pending`` clears (``first``: the first load's
++    words, issued already).
++
++    Under a guard (``guard.scope``) the wait also stops once its deadline passes
++    or once this GPU or a peer failed: a timeout sets the error word and the
++    peers' flags, a failure seen elsewhere sets the ``peer`` word, and then the
++    launch stops (``guard.stop_launch``): it never runs on with words that did not
++    come. ``guarded=False``: a wait the guard need not bound"""
++    g = guard.current()
++    if const_expr(g is None or not guarded):
++        v = _first_load(load_all, first)
++        while pending(v):
++            rocdl.s_sleep(1)
++            v = load_all()
++        return v
++    site = g.next_site()
++    # bound before the traced loops: a local whose method a loop calls becomes loop state
++    deadline_of, stopped, fail, note_peer = g.deadline, g.stopped, g.fail, g.note_peer
++    v = _first_load(load_all, first)
++    if const_expr(g.stop and g.fault_site != site):
++        # a failed check stops the launch inside the loop, so the loop carries no stop
++        # value: one copies the polled words every poll and spills at large batches
++        scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
++        t0 = fx.Int64(0)
++        polls = fx.Int32(0)
++        while pending(v):
++            rocdl.s_sleep(1)
++            v = load_all()
++            polls = uniform(polls + 1)
++            if (polls & (CHECK_POLLS - 1)) == 0:
++                now = guard.clock()
++                t0 = (polls == CHECK_POLLS).select(now, t0)
++                if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
++                    fail(site)
++                # a failed wait on this GPU has stopped the launch already
++                if const_expr(has_peers):
++                    if stopped():
++                        note_peer()
++        return v
++    stop = fx.Int32(0)  # 1: this wait timed out; 2: a failure elsewhere
++    if const_expr(g.fault_site == site):
++        # VLLM_ERGO_MONO_FAULT_INJECT: once armed, this rank stalls here until the deadline
++        armed = g.armed()
++        t0 = guard.clock()
++        deadline = deadline_of()
++        while armed & (stop == 0):
++            rocdl.s_sleep(1)
++            v = load_all()
++            late = (guard.clock() - t0) > deadline
++            stop = late.select(fx.Int32(1), stopped().select(fx.Int32(2), fx.Int32(0)))
++    # a wait the data reaches within CHECK_POLLS polls checks nothing; the deadline
++    # runs from the first check
++    t0 = fx.Int64(0)
++    polls = fx.Int32(0)
++    while pending(v) & (stop == 0):
++        rocdl.s_sleep(1)
++        v = load_all()
++        polls = polls + 1
++        if (polls & (CHECK_POLLS - 1)) == 0:
++            now = guard.clock()
++            t0 = (polls == CHECK_POLLS).select(now, t0)
++            late = (now - t0) > deadline_of()
++            stop = late.select(fx.Int32(1), stopped().select(fx.Int32(2), fx.Int32(0)))
++    if stop == 1:
++        fail(site)
++    if stop == 2:
++        note_peer()
++    return v
++
++
++@flyc.jit
++def _spin_masked(load, pending, gap, first=None):
++    """``_spin`` whose re-polls load only what is still pending: ``load(v)`` re-loads
++    the specs of ``v`` not yet current (``load(None)``: every spec; ``first``: its
++    words, issued already). The wait a guard bounds as ``_spin``'s stopping branch
++    does; a fault-injection site or an unguarded wait re-polls every spec as
++    ``_spin`` does."""
++    g = guard.current()
++    if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
++        return _spin(lambda: load(None), pending, first=first)
++    site = g.next_site()
++    scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
++    stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
++    v = _first_load(lambda: load(None), first)
++    t0 = fx.Int64(0)
++    polls = fx.Int32(0)
++    while pending(v):
++        rocdl.s_sleep(gap)
++        v = load(v)
++        polls = uniform(polls + 1)
++        if (polls & (CHECK_POLLS - 1)) == 0:
++            now = guard.clock()
++            t0 = (polls == CHECK_POLLS).select(now, t0)
++            if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
++                fail(site)
++            if const_expr(has_peers):
++                if stopped():
++                    note_peer()
++    return v
++
++
++class Space(Enum):
++    SCRATCH = "scratch"  # this GPU's memory: device-scope hand-off between CTAs
++    PEER = "peer"  # a peer-symmetric region: system-scope hand-off between GPUs
++
++
++class Addr(msgspec.Struct, frozen=True):
++    """A mailbox region's name, space and traced address; the space sets the scope."""
++
++    region: str
++    space: Space
++    value: object
++
++
++def sreg(base, offset, region):
++    """Scratch region ``region`` at byte ``offset`` of ``base``."""
++    return Addr(region, Space.SCRATCH, base + fx.Int64(offset))
++
++
++def preg(base, offset, region):
++    """Return the address of peer-symmetric region ``region`` at byte ``offset`` of buffer ``base``."""
++    return Addr(region, Space.PEER, base + fx.Int64(offset))
++
++
++def shift(a, delta):
++    """``a`` moved by ``delta`` bytes (a traced or Python integer), same region."""
++    return Addr(a.region, a.space, a.value + delta)
++
++
++# the store / load cache policy of a hand-off in each space
++_SCOPE_CM = {Space.SCRATCH: CM_DEV, Space.PEER: CM_SYS}
++
++
++class Mailbox:
++    """Tagged-pair hand-off between CTAs or GPUs: each value is stored next to the launch tag."""
++
++    def __init__(self, tag):
++        self.tag = tag
++
++    def put(self, a, i, v):
++        bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
++        bo.buffer_store(
++            fx.Vector.from_elements([bits, self.tag], fx.Int32),
++            rsrc(a.value),
++            i * 2,
++            cache_modifier=_SCOPE_CM[a.space],
++        )
++
++    def put_bf(self, a, i, vs):
++        """Store elements i .. i + len(vs) as packed bf16 pairs in one store."""
++        words = []
++        for j in range_constexpr(len(vs) // 2):
++            words += [bf16_pair(vs[2 * j], vs[2 * j + 1]).bitcast(fx.Int32), self.tag]
++        bo.buffer_store(
++            fx.Vector.from_elements(words, fx.Int32),
++            rsrc(a.value),
++            i,
++            cache_modifier=_SCOPE_CM[a.space],
++        )
++
++    def put_words(self, a, i, words):
++        """Store raw 32-bit words at pairs i..; integer payloads must use this path."""
++        vals = []
++        for w in words:
++            vals += [fx.Int32(w), self.tag]
++        bo.buffer_store(
++            fx.Vector.from_elements(vals, fx.Int32),
++            rsrc(a.value),
++            i * 2,
++            cache_modifier=_SCOPE_CM[a.space],
++        )
++
++    def poll(self, specs, batch=POLL_MAX):
++        """Poll the pairs in ``specs`` (one space) until every tag is current; return the value words."""
++        if const_expr(len(specs) == 0):
++            return []
++        if const_expr(len(specs) > batch):
++            return self.poll(specs[:batch], batch) + self.poll(specs[batch:], batch)
++        load_all, pending, unpack = self._batch(specs)
++        return unpack(_spin(load_all, pending))
++
++    def poll_masked(self, specs, gap=1, limit=POLL_MAX):
++        """``poll(specs)`` (one batch) whose re-polls skip the specs already current:
++        their loads read past the buffer (no traffic), so a wait on many producers
++        re-reads only the late ones' words instead of every word every round (a wide
++        wait's re-polls at full width flood the fabric). ``limit``: the specs a batch
++        may hold (its live registers)."""
++        assert 0 < len(specs) <= limit, len(specs)
++        spaces = {a.space for a, _, _ in specs}
++        assert len(spaces) == 1, f"one poll batch spans {spaces}"
++        cm = _SCOPE_CM[spaces.pop()]
++        bases = [a.value for a, _, _ in specs]
++        tag = self.tag
++        _, pending, unpack = self._batch(specs)
++
++        def load(prev):
++            # every spec's load issued before any select: the selects into the loop's
++            # registers otherwise each waited for their load (a round trip a spec)
++            ws, dones, e = [], [], 0
++            for b, (_, i, n) in zip(bases, specs):
++                off = fx.Int32(i) * 2
++                if const_expr(prev is not None):
++                    done = prev[e + 1] == tag
++                    for q in range_constexpr(1, n):
++                        done = done & (prev[e + 2 * q + 1] == tag)
++                    off = done.select(fx.Int32(MASK_OOB // 4), off)
++                    dones.append(done)
++                ws.append(
++                    fx.Vector(
++                        bo.buffer_load(
++                            rsrc(b, MASK_OOB),
++                            off,
++                            vec_width=2 * n,
++                            dtype=T.i32,
++                            cache_modifier=cm,
++                        )
++                    )
++                )
++                e += 2 * n
++            if const_expr(prev is not None):
++                rocdl.sched_barrier(0)
++            words, e = [], 0
++            for k, (_, _, n) in enumerate(specs):
++                for q in range_constexpr(2 * n):
++                    if const_expr(prev is None):
++                        words.append(ws[k][q])
++                    else:
++                        words.append(dones[k].select(prev[e + q], ws[k][q]))
++                e += 2 * n
++            return fx.Vector.from_elements(words, fx.Int32)
++
++        return unpack(_spin_masked(load, pending, gap))
++
++    def poll_issue(self, specs):
++        """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
++        loads that would otherwise hold their results back (loads return in issue
++        order); ``poll_wait`` checks them."""
++        assert 0 < len(specs) <= POLL_MAX, len(specs)
++        return self._batch(specs)[0]()
++
++    def poll_wait(self, specs, first):
++        """``poll(specs)`` from the words ``poll_issue(specs)`` returned."""
++        load_all, pending, unpack = self._batch(specs)
++        return unpack(_spin(load_all, pending, first=first))
++
++    def _batch(self, specs):
++        spaces = {a.space for a, _, _ in specs}
++        assert len(spaces) == 1, f"one poll batch spans {spaces}"
++        cm = _SCOPE_CM[spaces.pop()]
++        bases = [a.value for a, _, _ in specs]
++        tag = self.tag
++
++        def load_all():
++            words = []
++            for b, (_, i, n) in zip(bases, specs):
++                w = fx.Vector(
++                    bo.buffer_load(
++                        rsrc(b),
++                        fx.Int32(i) * 2,
++                        vec_width=2 * n,
++                        dtype=T.i32,
++                        cache_modifier=cm,
++                    )
++                )
++                words += [w[e] for e in range(2 * n)]
++            return fx.Vector.from_elements(words, fx.Int32)
++
++        nw = sum(2 * n for _, _, n in specs)
++
++        def pending(v):
++            bad = v[1] != tag
++            for e in range_constexpr(3, nw, 2):
++                bad = bad | (v[e] != tag)
++            return bad
++
++        def unpack(v):
++            outs, e = [], 0
++            for _, _, n in specs:
++                outs.append([v[e + 2 * q] for q in range(n)])
++                e += 2 * n
++            return outs
++
++        return load_all, pending, unpack
++
++
++@flyc.jit
++def publish(put, a, i, v, who):
++    """Drain this CTA's plain stores, then store mailbox pair (``a``, i) := v from thread ``who``."""
++    wait_vmem()
++    gpu.barrier()
++    if who:
++        put(a, i, v)
++
++
++# ---------------------------------------------------------------- sentinel words
++# A sentinel region holds plain words, not tagged pairs: an unwritten word is
++# SENT (all ones, a bf16 -NaN pair) and a pushed word never is (``sent_word``).
++# Its reader polls a word off SENT and re-arms it, so a region needs no tag,
++# half a tagged pair's bytes, and nothing to zero a step. A word must not be
++# pushed again before its reader re-armed it: the caller alternates two copies.
++SENT = -1
++SENT_NAN = -4128832  # 0xFFC0FFC0: what a pushed SENT word becomes
++
++
++def sent_word(w):
++    """A bf16-pair word to push to a sentinel region (never SENT)."""
++    w = w.bitcast(fx.Int32) if isinstance(w, fx.Float32) else fx.Int32(w)
++    return (w == fx.Int32(SENT)).select(fx.Int32(SENT_NAN), w)
++
++
++def put_sent(a, i, word):
++    """Word ``i`` of sentinel region ``a`` := ``word`` (from ``sent_word``)."""
++    bo.buffer_store(fx.Int32(word), rsrc(a.value), i, cache_modifier=_SCOPE_CM[a.space])
++
++
++def poll_sent(a, idxs, lives=None, rearm=True):
++    """Words ``idxs`` of this rank's sentinel region ``a`` once none is SENT,
++    re-armed unless ``rearm`` is off (the caller's ``rearm_sent`` then). A dead
++    index (``lives``) is neither waited for nor re-armed. A read consumes the
++    word: one thread a word."""
++    cm = _SCOPE_CM[a.space]
++    base = a.value
++
++    def load_all():
++        return fx.Vector.from_elements(
++            [
++                fx.Int32(
++                    bo.buffer_load(
++                        rsrc(base),
++                        fx.Int32(i),
++                        vec_width=1,
++                        dtype=T.i32,
++                        cache_modifier=cm,
++                    )
++                )
++                for i in idxs
++            ],
++            fx.Int32,
++        )
++
++    def pending(v):
++        bad = None
++        for e in range_constexpr(len(idxs)):
++            b = v[e] == fx.Int32(SENT)
++            if const_expr(lives is not None):
++                b = b & lives[e]
++            bad = b if bad is None else bad | b
++        return bad
++
++    v = _spin(load_all, pending)
++    if const_expr(rearm):
++        rearm_sent(a, idxs, lives)
++    return [v[e] for e in range(len(idxs))]
++
++
++def rearm_sent(a, idxs, lives=None):
++    """Words ``idxs`` of this rank's sentinel region ``a`` := SENT (a dead index
++    skipped), after this thread read them."""
++    cm = _SCOPE_CM[a.space]
++    for e in range_constexpr(len(idxs)):
++        if const_expr(lives is None):
++            bo.buffer_store(
++                fx.Int32(SENT), rsrc(a.value), fx.Int32(idxs[e]), cache_modifier=cm
++            )
++        else:
++            _rearm(a.value, idxs[e], lives[e], cm)
++
++
++@flyc.jit
++def _rearm(base, i, live, cm):
++    if live:
++        bo.buffer_store(fx.Int32(SENT), rsrc(base), fx.Int32(i), cache_modifier=cm)
++
++
++def sent_ix(src, col, t, s, width):
++    """The word of (source rank, bf16 pair at ``col``, token t) in a [rank][token]
++    [width] sentinel all-reduce region, blocked [src][16 columns][token][8 pairs]
++    so ``sent_item``'s consecutive items read consecutive words."""
++    return ((src * (width // 16) + col // 16) * s + t) * 8 + (col % 16) // 2
++
++
++def sent_item(idx, s):
++    """Reduce item ``idx``'s (token, column pair) within a 128-column task."""
++    g = idx // (8 * s)
++    r = idx % (8 * s)
++    return r // 8, g * 8 + r % 8
++
++
++def sent_sum(own, col, t, s, width, tp, rearm=True):
++    """The ``tp`` ranks' words of (col pair, t) in sentinel region ``own``,
++    summed in fp32 in rank order (as ``ops.sum_partials``)."""
++    ws = poll_sent(
++        own, [sent_ix(src, col, t, s, width) for src in range(tp)], rearm=rearm
++    )
++    acc0, acc1 = bf2_f32(ws[0])
++    for src in range_constexpr(1, tp):
++        lo, hi = bf2_f32(ws[src])
++        acc0 = acc0 + lo
++        acc1 = acc1 + hi
++    return acc0, acc1
+diff --git a/vllm/models/ergo/amd/mono/layer.py b/vllm/models/ergo/amd/mono/layer.py
+new file mode 100644
+index 0000000000..8df964d6d6
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/layer.py
+@@ -0,0 +1,506 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""`ergo_layer`: an Ergo MoE decoder layer from its attention core to the next
++projection's input, one persistent launch a layer and rank (`BLOCKS` x
++`THREADS`, every CTA resident), S <= `MAX_TOKENS` rows:
++
++    oproj   (all CTAs, 512 x 16 rows): wo, bf16 partial -> every rank's AR1
++    attn    (CTAs 0 .. 63): AR1, post_attention_norm, the residual mix, ffn_norm
++            -> x (`stages.boundary`)
++    router  (CTAs 64 .. 127): the 256 fp32 logits, K split 4
++    shared  (CTAs 128 ..): the TP-sharded shared expert, bf16 partial -> AR2
++    route   (every CTA): sigmoid + bias top-8 and this rank's union of experts
++    experts (every CTA): MXFP8 x MXFP4 gate | relu2 | down, the per-expert
++            output norm, the route-weighted sum -> AR3 (`stages.experts`)
++    ffn     (CTAs 0 .. 63): AR2, AR3, the shared output norm, post_ffn_norm,
++            the residual mix -> `res_out`, the next norm -> `out`
++
++Peer regions are double-buffered by the step epoch's parity; every wait runs
++under the guard.
++"""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++import msgspec
++import torch
++from flydsl.expr import const_expr, range_constexpr
++from flydsl.expr.typing import Int32, Int64
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import (
++    BLOCKS,
++    THREADS,
++    WAVES,
++    pair_layout,
++    peer_bases,
++)
++from vllm.models.ergo.amd.mono.common import guard
++from vllm.models.ergo.amd.mono.common.plan import kernel_sources, key_tuple
++from vllm.models.ergo.amd.mono.common.precompile import run_compiled
++from vllm.models.ergo.amd.mono.common.stamps import TL_POINTS, stamp, timeline_row
++from vllm.models.ergo.amd.mono.common.sync import (
++    Mailbox,
++    preg,
++    publish,
++    shift,
++    sreg,
++)
++from vllm.models.ergo.amd.mono.ops import ld_i32, ld_ptr64, uniform
++from vllm.models.ergo.amd.mono.stages import boundary as B
++from vllm.models.ergo.amd.mono.stages import experts as E
++from vllm.models.ergo.amd.mono.stages import gemv
++from vllm.models.ergo.amd.mono.stages import route as R
++from vllm.models.ergo.amd.mono.stages import shared as SH
++
++SOURCES = kernel_sources(__name__)
++H, S_MAX, TP = L.HIDDEN, L.MAX_TOKENS, L.TP
++NRED = L.NRED
++TAG_SLOTS = 256
++FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
++R0 = NRED  # the router's CTAs: 64 .. 127
++U0 = R0 + 64  # the shared up's CTAs: 128 .. 255
++STAGES = ("x", "route", "ug", "down", "experts", "all")
++
++_STREAM = fx.Stream(None)
++
++
++class LayerBuild(msgspec.Struct, frozen=True):
++    tokens: int
++    eps: float = 1e-12
++    # tests: the last stage the launch runs (`STAGES`)
++    upto: str = "all"
++    # the wait this rank stalls at (0: none), once fault_after steps have run
++    fault_site: int = 0
++    fault_after: int = 0
++    # False: a failed wait keeps the launch running and leaves its error words
++    stop: bool = True
++    # tests: per-CTA stage stamps (`common.stamps`) in the scratch's TL region
++    timeline: bool = False
++
++
++ABI = (
++    "core",
++    "residual",
++    "w_o",
++    "post_attn_w",
++    "attn_bc",
++    "attn_rc",
++    "ffn_w",
++    "w_gate",
++    "router_bias",
++    "w_su",
++    "w_sd",
++    "w13",
++    "w13s",
++    "w2",
++    "w2s",
++    "enorm",
++    "shared_scale",
++    "post_ffn_w",
++    "ffn_bc",
++    "ffn_rc",
++    "next_w",
++    "out",
++    "res_out",
++    "scratch",
++    "peers",
++    "rank",
++    "epoch",
++    "layer",
++)
++
++
++def step_tag(epoch, slot):
++    """This launch's mailbox tag: the step epoch (bumped once a step) and the
++    launch's slot, so no pair of another step or launch passes."""
++    e = uniform(ld_i32(epoch, 0))
++    return (e % (1 << 22)) * TAG_SLOTS + slot + 1
++
++
++def scratch_layout(s: int) -> dict:
++    """The mailbox regions (tagged pairs), then the plain buffers, 16 B
++    aligned: RES1 (fp32 [S, H]), XBUF (bf16 [S, H]), XQ (e4m3 [S, H]), XQS
++    (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
++    INTERS (an e8m0 a word, [S TOPK, I / 32])."""
++    picks = s * L.TOPK
++    lay = pair_layout(
++        {
++            "stat1": NRED * s * B.STAT_SLOTS,
++            "stat2": NRED * s * B.STAT_SLOTS,
++            "xqf": NRED,
++            "rpart": R.R_TASKS * s * L.ROWS,
++            "rlog": s * L.EXPERTS,
++            "spart": SH.UP_GROUPS * s * L.ROWS,
++            "hsf": SH.UP_GROUPS,
++            "ugf": L.LOCAL * E.UG_GROUPS,
++            "ssqe": picks * BLOCKS,
++            "rstd": picks,
++        }.items()
++    )
++    for name, nbytes in (
++        ("res1", s * H * 4),
++        ("xbuf", s * H * 2),
++        ("xq", s * H),
++        ("xqs", s * H // 32),
++        ("hs", s * L.SI * 2),
++        ("inter", picks * L.INTER),
++        ("inters", picks * E.INTERS_WORDS * 4),
++        ("tl", BLOCKS * TL_POINTS * 8),
++    ):
++        lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
++    return lay
++
++
++MAILBOXES = (
++    "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
++    "ugf", "ssqe", "rstd",
++)  # fmt: skip
++BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
++
++
++def scratch_bytes(layout: dict) -> int:
++    return max(o + n for o, n in layout.values())
++
++
++PEER_REGIONS = ("ar1", "ar2", "ar3")
++
++
++def peer_layout():
++    """One parity's peer regions at the widest width: every rank's wo, shared
++    and routed partials, `[src rank][token][hidden]` bf16 pairs."""
++    return pair_layout(
++        {name: TP * S_MAX * H // 2 for name in PEER_REGIONS}.items(),
++        start=guard.FLAG_BYTES,
++    )
++
++
++def _half_bytes():
++    lay = peer_layout()
++    return scratch_bytes(lay) - guard.FLAG_BYTES
++
++
++def peer_buffer_bytes() -> int:
++    """A rank's peer buffer: the guard flags, then both parities' regions."""
++    return guard.FLAG_BYTES + 2 * _half_bytes()
++
++
++def _peers(peers, own, epoch):
++    """This step's parity half of the peer regions: every rank's and this
++    rank's own (`<region>_own`)."""
++    play = peer_layout()
++    half = _half_bytes()
++    par = uniform(ld_i32(epoch, 0)) % 2
++    bases = peer_bases(peers, TP)
++    out = {}
++    for region in PEER_REGIONS:
++        off = play[region][0]
++        out[region] = [shift(preg(b, off, region), fx.Int64(par) * half) for b in bases]
++        out[region + "_own"] = shift(preg(own, off, region), fx.Int64(par) * half)
++    return out
++
++
++_BUILT: dict = {}
++
++
++def build_layer(key: LayerBuild):
++    if key in _BUILT:
++        return _BUILT[key]
++    s = key.tokens
++    L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
++    L.need(key.upto in STAGES, f"upto {key.upto!r} not in {STAGES}")
++    scr = scratch_layout(s)
++    upto = STAGES.index(key.upto)
++
++    @fx.struct
++    class OLds:
++        xl: fx.Array[fx.Int32, s * (L.CORE + gemv.LDS_PAD) // 2, 16]
++
++    @fx.struct
++    class XqLds:
++        xq: fx.Array[fx.Int32, E.xq_lds_words(s), 16]
++
++    @fx.struct
++    class YLds:
++        y: fx.Array[fx.Float32, E.y_lds_floats(), 16]
++
++    @fx.union
++    class StageLds:
++        o: OLds
++        xq: XqLds
++        y: YLds
++
++    @fx.struct
++    class Smem:
++        red: fx.Array[fx.Float32, WAVES * 64 * 4, 16]
++        rs: fx.Array[fx.Float32, 16, 16]
++        route: fx.Array[fx.Int32, S_MAX * 2 * L.TOPK, 16]
++        flag: fx.Array[fx.Int32, L.LOCAL, 16]
++        expert: fx.Array[fx.Int32, L.LOCAL, 16]
++        kof: fx.Array[fx.Int32, L.LOCAL * S_MAX, 16]
++        scan: fx.Array[fx.Int32, WAVES, 16]
++        ssq: fx.Array[fx.Float32, L.LOCAL * S_MAX, 16]
++        rstd: fx.Array[fx.Float32, S_MAX * L.TOPK, 16]
++        stats: fx.Array[fx.Float32, S_MAX * B.STAT_SLOTS, 16]
++
++    keyed = key_tuple(key, SOURCES)
++    name = f"ergo_mono_layer_s{s}" + ("" if key.upto == "all" else f"_{key.upto}")
++
++    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
++    def klayer(
++        core: Int64,
++        residual: Int64,
++        w_o: Int64,
++        post_attn_w: Int64,
++        attn_bc: Int64,
++        attn_rc: Int64,
++        ffn_w: Int64,
++        w_gate: Int64,
++        router_bias: Int64,
++        w_su: Int64,
++        w_sd: Int64,
++        w13: Int64,
++        w13s: Int64,
++        w2: Int64,
++        w2s: Int64,
++        enorm: Int64,
++        shared_scale: Int64,
++        post_ffn_w: Int64,
++        ffn_bc: Int64,
++        ffn_rc: Int64,
++        next_w: Int64,
++        out: Int64,
++        res_out: Int64,
++        scratch: Int64,
++        peers: Int64,
++        rank: Int32,
++        epoch: Int64,
++        layer: Int32,
++    ):
++        _ = keyed
++        tid = fx.thread_idx.x
++        bid = fx.block_idx.x
++        alloc = fx.SharedAllocator()
++        lds = alloc.allocate(Smem).peek()
++        st_lds = alloc.allocate(StageLds)
++        mb = Mailbox(step_tag(epoch, layer))
++        own = ld_ptr64(peers, rank)
++        with guard.scope(
++            guard.Guard(
++                epoch,
++                own=own,
++                peers=peers,
++                rank=rank,
++                npes=TP,
++                flags_offset=FLAGS_OFF,
++                fault_site=key.fault_site or None,
++                fault_after=key.fault_after,
++                stop=key.stop,
++            )
++        ):
++            c = {
++                "S": s,
++                "tid": tid,
++                "bid": bid,
++                "lane": tid % 64,
++                "wave": tid // 64,
++                "rank": rank,
++                "eps": key.eps,
++                "put": mb.put,
++                "put_bf": mb.put_bf,
++                "put_words": mb.put_words,
++                "poll": mb.poll,
++                "poll_masked": mb.poll_masked,
++                "publish": lambda a, i, v, who: publish(mb.put, a, i, v, who),
++                "red": lds.red.ptr,
++                "rs": lds.rs.ptr,
++                "xl": st_lds.o.peek().xl.ptr,
++                "xq_lds": st_lds.xq.peek().xq.ptr,
++                "y_lds": st_lds.y.peek().y.ptr,
++                "ssq_lds": lds.ssq.ptr,
++                "rstd_lds": lds.rstd.ptr,
++                "stats": lds.stats.ptr,
++                "rt": {
++                    "route": lds.route.ptr,
++                    "flag": lds.flag.ptr,
++                    "expert": lds.expert.ptr,
++                    "kof": lds.kof.ptr,
++                    "scan": lds.scan.ptr,
++                },
++                "peer": _peers(peers, own, epoch),
++                "args": {
++                    "core": core,
++                    "residual": residual,
++                    "w_o": w_o,
++                    "post_attn_w": post_attn_w,
++                    "attn_bc": attn_bc,
++                    "attn_rc": attn_rc,
++                    "ffn_w": ffn_w,
++                    "w_gate": w_gate,
++                    "router_bias": router_bias,
++                    "w_su": w_su,
++                    "w_sd": w_sd,
++                    "w13": w13,
++                    "w13s": w13s,
++                    "w2": w2,
++                    "w2s": w2s,
++                    "enorm": enorm,
++                    "shared_scale": shared_scale,
++                    "post_ffn_w": post_ffn_w,
++                    "ffn_bc": ffn_bc,
++                    "ffn_rc": ffn_rc,
++                    "next_w": next_w,
++                    "out": out,
++                    "res_out": res_out,
++                },
++            }
++            for region in MAILBOXES:
++                c[region] = sreg(scratch, scr[region][0], region)
++            for buf in BUFFERS:
++                c[buf] = scratch + fx.Int64(scr[buf][0])
++            if const_expr(key.timeline):
++                c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
++            stamp(c, 0)
++            is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
++            is_u = (bid >= U0) & (bid < U0 + SH.UP_TASKS)
++            # ---- wo and its all-reduce push (the router's and the shared
++            # up's weights in flight first), then the attention boundary
++            if is_r:
++                issued = B.o_issue(c)
++                rops = R.router_loads(c, bid - R0)
++                B.run_oproj(c, issued)
++                stamp(c, 17)
++                B.wait_x(c)
++                stamp(c, 5)
++                R.stage_router(c, bid - R0, rops)
++                stamp(c, 6)
++            if is_u:
++                issued = B.o_issue(c)
++                uops = SH.up_loads(c, bid - U0)
++                B.run_oproj(c, issued)
++                stamp(c, 17)
++                B.wait_x(c)
++                stamp(c, 5)
++                SH.stage_up(c, bid - U0, uops)
++                stamp(c, 6)
++            if ~(is_r | is_u):
++                B.run_oproj(c, B.o_issue(c))
++                stamp(c, 17)
++            stamp(c, 1)
++            if bid < NRED:
++                B.stage_attn_boundary(c, bid)
++                stamp(c, 4)
++            if const_expr(upto >= STAGES.index("route")):
++                # ---- the shared down (its weights in flight under the route),
++                # the route and the routed experts
++                dops = [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
++                B.wait_x(c)
++                stamp(c, 7)
++                R.local_route(c)
++                nu = R.load_union(c)
++                stamp(c, 8)
++                SH.wait_hs(c)
++                for j in range_constexpr(2):
++                    SH.stage_down(c, bid + BLOCKS * j, dops[j])
++                stamp(c, 9)
++                if const_expr(upto >= STAGES.index("ug")):
++                    E.run_ug(c, nu)
++                    stamp(c, 11)
++                    E.wait_ug(c, nu)
++                    stamp(c, 12)
++                if const_expr(upto >= STAGES.index("down")):
++                    E.run_down(c, nu)
++                    stamp(c, 13)
++                if const_expr(upto >= STAGES.index("experts")):
++                    E.stage_enorm(c)
++                    stamp(c, 14)
++                    E.stage_combine(c)
++                    stamp(c, 15)
++            if const_expr(upto >= STAGES.index("all")):
++                if bid < NRED:
++                    B.stage_ffn_boundary(c, bid)
++                    stamp(c, 16)
++
++    @flyc.jit
++    def launch(
++        core: Int64,
++        residual: Int64,
++        w_o: Int64,
++        post_attn_w: Int64,
++        attn_bc: Int64,
++        attn_rc: Int64,
++        ffn_w: Int64,
++        w_gate: Int64,
++        router_bias: Int64,
++        w_su: Int64,
++        w_sd: Int64,
++        w13: Int64,
++        w13s: Int64,
++        w2: Int64,
++        w2s: Int64,
++        enorm: Int64,
++        shared_scale: Int64,
++        post_ffn_w: Int64,
++        ffn_bc: Int64,
++        ffn_rc: Int64,
++        next_w: Int64,
++        out: Int64,
++        res_out: Int64,
++        scratch: Int64,
++        peers: Int64,
++        rank: Int32,
++        epoch: Int64,
++        layer: Int32,
++        stream: fx.Stream = _STREAM,
++    ):
++        _ = keyed
++        klayer(
++            core,
++            residual,
++            w_o,
++            post_attn_w,
++            attn_bc,
++            attn_rc,
++            ffn_w,
++            w_gate,
++            router_bias,
++            w_su,
++            w_sd,
++            w13,
++            w13s,
++            w2,
++            w2s,
++            enorm,
++            shared_scale,
++            post_ffn_w,
++            ffn_bc,
++            ffn_rc,
++            next_w,
++            out,
++            res_out,
++            scratch,
++            peers,
++            rank,
++            epoch,
++            layer,
++        ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
++
++    _BUILT[key] = launch
++    return launch
++
++
++def run_layer(key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer):
++    """One launch: `tensors` maps every tensor name of `ABI` to its tensor
++    (vLLM's weights in place)."""
++    vals = {n: t.data_ptr() for n, t in tensors.items()}
++    vals |= {
++        "scratch": scratch.data_ptr(),
++        "peers": peers.data_ptr(),
++        "rank": rank,
++        "epoch": epoch.data_ptr(),
++        "layer": layer,
++    }
++    missing = set(ABI) - set(vals)
++    L.need(not missing, f"missing launch arguments {sorted(missing)}")
++    run_compiled(
++        build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream()
++    )
+diff --git a/vllm/models/ergo/amd/mono/layout.py b/vllm/models/ergo/amd/mono/layout.py
+new file mode 100644
+index 0000000000..7077be37d7
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/layout.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The shapes the Ergo layer launch is built for: one TP8 + EP8 rank of
++Amazon-FMR/Ergo, and the addresses of the MXFP4 routed experts as vLLM's AITER
++MXFP4 MoE holds them. Plain integer arithmetic: the same functions index a
++tensor on the host (the tests) and build an address from traced values in a
++kernel."""
++
++TP = 8
++
++# the checkpoint's config (``SHAPE_NAMES``)
++HIDDEN = 8192
++HEADS, KV_HEADS, HEAD_DIM = 64, 8, 128
++EXPERTS, TOPK, INTER = 256, 8, 4096
++SHARED_INTER = 8192
++ROUTED_SCALE = 2.8284271247461903
++
++SHAPE_NAMES = (
++    "hidden_size",
++    "num_attention_heads",
++    "num_key_value_heads",
++    "head_dim",
++    "num_experts",
++    "num_experts_per_tok",
++    "moe_intermediate_size",
++    "shared_intermediate_size",
++)
++SHAPES = (HIDDEN, HEADS, KV_HEADS, HEAD_DIM, EXPERTS, TOPK, INTER, SHARED_INTER)
++
++# derived, one rank's
++CORE = HEADS // TP * HEAD_DIM  # 1024: wo's K a rank holds
++LOCAL = EXPERTS // TP  # 32 routed experts a rank holds (EP, whole experts)
++SI = SHARED_INTER // TP  # 1024: the shared expert's intermediate a rank holds
++
++ROWS = 16  # a weight row group
++FP4_STEP = 128  # K a scaled MFMA step covers
++COLS = 128  # hidden columns a boundary task owns
++NRED = HIDDEN // COLS  # 64 boundary tasks
++QBLOCK = 32  # an MX block
++
++# rows a launch: one 16-row MFMA token tile
++MAX_TOKENS = 16
++
++
++def need(ok: bool, what: str) -> None:
++    if not ok:
++        raise ValueError(what)
++
++
++# ---------------------------------------------------------------- MXFP4 experts
++# AITER's ``shuffle_weight_a16w4(w, 16, gate_up=False)``: an expert's
++# ``[N, K / 2]`` fp4x2 as ``[N / 16][K / 128][4 lane groups][16 rows][16 B]``:
++# a 16-row group's 128-K step is 1 KB, lane (g, r) = 16 g + r holds row r's
++# fp4 K 32 g .. 32 g + 31 (16 B).
++
++
++def fp4_group_bytes(k):
++    """Bytes of one 16-row group of an fp4 weight with K = ``k``."""
++    return ROWS * k // 2
++
++
++def fp4_tile_dword(rg, k, st, lane):
++    """Dword of lane ``lane``'s 16 B of 16-row group ``rg`` at K step ``st``
++    (one expert's weight, K = ``k``)."""
++    return (rg * fp4_group_bytes(k) + st * 1024 + lane * 16) // 4
++
++
++def w1_expert_bytes():
++    return INTER * HIDDEN // 2
++
++
++def w2_expert_bytes():
++    return HIDDEN * INTER // 2
++
++
++# AITER's ``shuffle_scale_a16w4(s, E, gate_up=False)``: the e8m0 scales
++# ``[E N, K / 32]`` as ``[E][N / 32][K / 256][4 lane groups][16 rows][2 K steps]
++# [2 row groups]``: a dword holds one row's (lane g, r) scales of the K steps
++# 2 j, 2 j + 1 for the row groups 2 p, 2 p + 1; byte (st % 2) 2 + rg % 2.
++
++
++def scale_dword(e, n_rows, k, rg, st, lane):
++    """Dword of expert ``e``'s scale word for lane ``lane`` at 16-row group
++    ``rg``, K step ``st`` (an expert has ``n_rows`` rows, K = ``k``)."""
++    k1 = k // 256
++    return ((e * (n_rows // 32) + rg // 2) * k1 + st // 2) * 64 + lane
++
++
++def scale_byte(rg, st):
++    """The byte of ``scale_dword``'s word that holds (``rg``, ``st``)."""
++    return (st % 2) * 2 + rg % 2
++
++
++# ---------------------------------------------------------------- MXFP8 rows
++# The activation rows of the scaled MFMA's FP8 operand: e4m3 codes row-major
++# ``[rows, K]`` and one e8m0 byte a 32-K block ``[rows, K / 32]``. Lane (g, r)
++# of a 128-K step reads K 16 g .. 16 g + 15 and 64 + 16 g .. 64 + 16 g + 15 of
++# its row (the operand layout that pairs with the FP4 operand's K 32 g ..).
+diff --git a/vllm/models/ergo/amd/mono/ops.py b/vllm/models/ergo/amd/mono/ops.py
+new file mode 100644
+index 0000000000..d82de62fdd
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/ops.py
+@@ -0,0 +1,458 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from vllm-project/vllm#67421 at 28f094565b (Apache-2.0):
++# vllm/models/qwen3_5/amd/specialized_decode/ops.py, which is
++# adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at a526f0d, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/device/ops.py
++"""Device primitives of the kernels: global accesses through buffer
++descriptors with explicit cache policies, LDS vectors, wave reductions and
++shuffles, activations, bf16 packing and the clock. Every function is traced
++inside a `@flyc.kernel` body.
++
++Kernels take raw `Int64` byte addresses. A buffer descriptor's offset is 32
++bits, so a pool past 4 GiB (the GDN state) is addressed from a 64-bit base per
++slot. Offsets here count elements of the access's dtype.
++
++Cache policy (gfx950 `CPol`): data one CTA writes and another CTA reads in
++the same launch goes through `CM_DEV` (sc1) on both sides, past the per-XCD
++caches; peer data through `CM_SYS` (sc0 | sc1). Weights a launch reads once
++stream with `CM_NT`.
++"""
++
++from __future__ import annotations
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
++from flydsl._mlir.dialects import llvm
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.expr import math as fmath
++from flydsl.expr import rocdl
++from flydsl.expr.typing import T, as_ir_value
++
++CM_DEV = 16
++CM_SYS = 17
++CM_NT = 2
++
++LOG2E = 1.4426950408889634
++
++
++def traced(fn):
++    """FlyDSL's AST rewriting on a helper, so its `while` / `if` over
++    traced values lower to scf ops (kernels rewrite only their own body)."""
++    return ASTRewriter.transform(fn)
++
++
++# --------------------------------------------------------------------------
++# global memory
++# --------------------------------------------------------------------------
++
++
++def rsrc(addr, nbytes=None):
++    """A buffer descriptor at byte address `addr`, which must be wave-uniform:
++    a lane-varying base makes the compiler loop over the wave's distinct
++    descriptors one at a time. Lane variation goes in the access's offset."""
++    return bo.create_buffer_resource_from_addr(fx.Int64(addr), num_records_bytes=nbytes)
++
++
++def ld(addr, i, dtype=fx.Int32, n=1, cm=0, nbytes=None, mask=None):
++    """`n` (1, 2, 4) elements of `dtype` at element `i` of address `addr`.
++    With `mask` (and the descriptor bounded by `nbytes`), a lane whose mask
++    is false reads zeros without a memory request."""
++    v = bo.buffer_load(
++        rsrc(addr, nbytes),
++        fx.Int32(i),
++        vec_width=n,
++        dtype=dtype,
++        cache_modifier=cm,
++        mask=mask,
++    )
++    return fx.Vector(v) if n > 1 else dtype(v)
++
++
++def st(addr, i, value, cm=0, nbytes=None):
++    """`value` (a Numeric or a Vector) at element `i` of address `addr`; with
++    `nbytes`, a store past the extent is dropped by the hardware."""
++    bo.buffer_store(
++        fx.Vector(value).ir_value() if isinstance(value, fx.Vector) else value,
++        rsrc(addr, nbytes),
++        fx.Int32(i),
++        cache_modifier=cm,
++    )
++
++
++def ld_i32(addr, i):
++    """Word `i`, a plain Int32 load."""
++    return ld(addr, i)
++
++
++def ld_dev(addr, i, words=1):
++    """`words` i32 (1, 2 or 4) from word `i` at device scope, as the buffer
++    load returns them."""
++    return bo.buffer_load(
++        rsrc(addr), i, vec_width=words, dtype=T.i32, cache_modifier=CM_DEV
++    )
++
++
++def ld_i32x4(addr, i, cm=0):
++    """Four i32 words at word `i`."""
++    return fx.Vector(
++        bo.buffer_load(
++            rsrc(addr), fx.Int32(i), vec_width=4, dtype=T.i32, cache_modifier=cm
++        )
++    )
++
++
++def _gptr(addr, dtype, n):
++    return fx.inttoptr(
++        fx.PointerType.get(
++            dtype.ir_type, fx.AddressSpace.Global, 4 * max(1, n * dtype.width // 32)
++        ),
++        fx.Int64(addr),
++    )
++
++
++def gld(addr, dtype=fx.Int32, n=1):
++    """`n` elements at a per-lane 64-bit byte address (no descriptor): a
++    gather whose base differs by lane and lies past a descriptor's 4 GiB."""
++    v = fx.generic_load(_gptr(addr, dtype, n), dtype=dtype, count=n)
++    return fx.Vector(v) if n > 1 else v
++
++
++def gst(addr, value):
++    """`value` (a Numeric or Vector) at a per-lane 64-bit byte address."""
++    v = fx.Vector(value) if isinstance(value, fx.Vector) else value
++    dtype = v.dtype if isinstance(v, fx.Vector) else type(v)
++    n = v.numel if isinstance(v, fx.Vector) else 1
++    fx.generic_store(_gptr(addr, dtype, n), v)
++
++
++def gptr(addr):
++    """An i32 global pointer at byte address `addr` (for atomics)."""
++    return fx.inttoptr(
++        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), fx.Int64(addr)
++    )
++
++
++def atomic_add(addr, v):
++    """Agent-scope atomic add on the i32 at byte address `addr`; the old value."""
++    return fx.Int32(fx.llvm.atomic_add(gptr(addr), fx.Int32(v), syncscope="agent"))
++
++
++def drain_stores():
++    """Wait for this thread's outstanding memory operations. A workgroup-scope
++    release fence alone lowers to no vmcnt wait on gfx950, so it cannot order
++    stores to another CTA before a flag or an arrival."""
++    fx.memory_fence(syncscope="workgroup", ordering=fx.AtomicOrdering.Release)
++    rocdl.s_waitcnt(vmcnt=0)
++
++
++def memrealtime():
++    """s_memrealtime: the 100 MHz device clock."""
++    return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
++
++
++def uniform(v):
++    """The first active lane's Int32, wave-uniform in an SGPR."""
++    return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v).ir_value()))
++
++
++def ld_ptr64(table, i):
++    """Entry `i` of an i64 table in memory, wave-uniform."""
++    w = ld(table, fx.Int32(i) * 2, fx.Int32, 2)
++    lo, hi = uniform(w[0]), uniform(w[1])
++    return (fx.Int64(hi) << fx.Int64(32)) | fx.Int64(fx.Uint32(lo))
++
++
++# --------------------------------------------------------------------------
++# LDS
++# --------------------------------------------------------------------------
++
++
++def lds_ld(ptr, n=1, dtype=fx.Int32):
++    """`n` elements at LDS pointer `ptr` (an `fx.Array` iterator plus an
++    element offset): one ds_read of `n` x width bits."""
++    if n == 1:
++        return fx.ptr_load(ptr)
++    return fx.Vector(fx.ptr_load(ptr, result_type=fx.Vector.make_type(n, dtype)))
++
++
++def lds_st(ptr, value):
++    fx.ptr_store(value, ptr)
++
++
++# --------------------------------------------------------------------------
++# wave reductions (DPP inside a row, permlane swaps across rows)
++# --------------------------------------------------------------------------
++
++
++def permlane_swap(off, x, y):
++    """v_permlane{32,16}_swap on registers (x, y): off 32 trades x's upper-half
++    lanes with y's lower-half lanes; off 16 trades x's odd 16-lane rows with y's
++    even rows (each within its half). -> (x', y')."""
++    swap = rocdl.permlane32_swap if off == 32 else rocdl.permlane16_swap
++    pr = swap(
++        llvm.StructType.get_literal([T.i32, T.i32]),
++        as_ir_value(fx.Int32(x)),
++        as_ir_value(fx.Int32(y)),
++        False,
++        False,
++    )
++    return tuple(fx.Int32(llvm.extractvalue(T.i32, pr, [j])) for j in range(2))
++
++
++def xshfl(v, off):
++    """Lane `lane ^ off`'s value: offsets 1..8 via DPP (VALU latency, not
++    LDS), 16 / 32 via shuffle. Powers of two only."""
++    assert off in (1, 2, 4, 8, 16, 32), off
++    if off >= 16:
++        return v.shuffle_xor(off, 64)
++    is_f = isinstance(v, fx.Float32)
++    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
++    if off == 8:
++        y = fx.Int32(update_dpp_i32(x, x, 0x118, 0xF, 0xC, False))
++        y = fx.Int32(update_dpp_i32(y, x, 0x108, 0xF, 0x3, False))
++    elif off == 4:
++        y = fx.Int32(update_dpp_i32(x, x, 0x114, 0xF, 0xA, False))
++        y = fx.Int32(update_dpp_i32(y, x, 0x104, 0xF, 0x5, False))
++    elif off == 2:
++        y = fx.Int32(update_dpp_i32(x, x, 0x4E, 0xF, 0xF, False))
++    else:
++        y = fx.Int32(update_dpp_i32(x, x, 0xB1, 0xF, 0xF, False))
++    return y.bitcast(fx.Float32) if is_f else y
++
++
++def xred(v, off, op):
++    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
++    if off < 16:
++        return op(v, xshfl(v, off))
++    is_f = isinstance(v, fx.Float32)
++    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
++    a, b = permlane_swap(off, x, x)
++    if is_f:
++        return op(a.bitcast(fx.Float32), b.bitcast(fx.Float32))
++    return op(type(v)(a), type(v)(b))
++
++
++def _add(a, b):
++    return a + b
++
++
++def butterfly(v, offsets, op=_add):
++    """Butterfly reduction over the xor `offsets` in order: every lane of the
++    covered group receives the result. The order is the numerical contract:
++    the aiter per-head norm reduces 32 lanes with offsets 16, 8, 4, 2, 1, and
++    matching it keeps rstd bit-exact."""
++    for off in offsets:
++        v = xred(v, off, op)
++    return v
++
++
++def wave_sum(v):
++    return butterfly(v, (32, 16, 8, 4, 2, 1))
++
++
++def wave_max(v):
++    return butterfly(v, (32, 16, 8, 4, 2, 1), fx.max)
++
++
++def _xpartner(v, off, lane):
++    """Lane `lane ^ off`'s v: DPP within a row, v_permlane*_swap across rows
++    (`xshfl` takes `shuffle_xor` there)."""
++    if off < 16:
++        return xshfl(v, off)
++    a, b = permlane_swap(off, v, v)
++    return ((lane & off) != 0).select(a, b)
++
++
++def wave_incl_scan(v, lane):
++    """Inclusive prefix sum of an Int32 over the wave, in lane order."""
++    blk = v
++    for off in (1, 2, 4, 8, 16, 32):
++        o = _xpartner(blk, off, lane)
++        v = v + ((lane & off) != 0).select(o, 0)
++        blk = blk + o
++    return v
++
++
++def readlane(v, src_lane):
++    """Lane `src_lane`'s value of v (wave-uniform)."""
++    bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
++    r = fx.Int32(rocdl.readlane(T.i32, bits, fx.Int32(src_lane)))
++    return r.bitcast(fx.Float32) if isinstance(v, fx.Float32) else r
++
++
++def ballot(pred):
++    """The wave's lanes where `pred` holds, a bit a lane."""
++    return fx.Int64(rocdl.ballot(T.i64, as_ir_value(pred)))
++
++
++# --------------------------------------------------------------------------
++# math
++# --------------------------------------------------------------------------
++
++
++def _hw_f32(name, x):
++    return fx.Float32(
++        llvm.call_intrinsic(T.f32, name, [fx.Float32(x).ir_value()], [], [])
++    )
++
++
++def hw_exp2(x):
++    return _hw_f32("llvm.amdgcn.exp2.f32", x)
++
++
++def hw_rcp(x):
++    return _hw_f32("llvm.amdgcn.rcp.f32", x)
++
++
++def hw_rsq(x):
++    """v_rsq_f32 (~1 ulp, no libm range fixups)."""
++    return _hw_f32("llvm.amdgcn.rsq.f32", x)
++
++
++def div_rn(x, d, r):
++    """`x / d` rounded to nearest, bit-identical to the IEEE division, given
++    `r = 1.0 / d` from one true division per divisor (Markstein: a quotient
++    within 1 ulp plus its exact fma residual times RN(1/d) rounds correctly)."""
++    q = x * r
++    return fx.Float32(fmath.fma(fx.Float32(fmath.fma(-q, d, x)), r, q))
++
++
++def sigmoid(x):
++    """1 / (1 + exp(-x)) on v_exp_f32 and v_rcp_f32: an underflowing exp gives 1,
++    an overflowing one 0."""
++    return hw_rcp(fx.Float32(1.0) + hw_exp2(x * fx.Float32(-LOG2E)))
++
++
++def silu(x):
++    return x * sigmoid(x)
++
++
++def softplus(x):
++    """log(1 + exp(x)), x past 20 as is (vLLM's GDN gate)."""
++    return (x > fx.Float32(20.0)).select(x, fmath.log1p(fmath.exp(x)))
++
++
++def exp(x):
++    return fmath.exp(fx.Float32(x))
++
++
++def rsqrt(x):
++    return fmath.rsqrt(x)
++
++
++def bf16_round(a):
++    return fx.Float32(fx.Float32(a).to(fx.BFloat16))
++
++
++def bf_lo(w):
++    """The f32 of a packed bf16 pair word's low half."""
++    return (fx.Int32(w) << 16).bitcast(fx.Float32)
++
++
++def bf_hi(w):
++    """The f32 of a packed bf16 pair word's high half."""
++    return (fx.Int32(w) & fx.Int32(-65536)).bitcast(fx.Float32)
++
++
++def bf2_f32(w):
++    """Packed bf16 pair word -> (f32 low, f32 high)."""
++    return bf_lo(w), bf_hi(w)
++
++
++def bf16_pair(a, b):
++    """Two f32 -> one f32-typed word holding (bf16(a), bf16(b))."""
++    return (
++        fx.Vector.from_elements([a, b], fx.Float32)
++        .to(fx.BFloat16)
++        .bitcast(fx.Float32)[0]
++    )
++
++
++def pack_bf16(a, b):
++    """Two f32 rounded to bf16, packed in one Int32 (a low)."""
++    return (
++        fx.Vector.from_elements([a, b], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0]
++    )
++
++
++def pack_bf16x8(values):
++    """Eight f32 rounded to bf16 as four packed Int32 words."""
++    return (
++        fx.Vector.from_elements(list(values), fx.Float32)
++        .to(fx.BFloat16)
++        .bitcast(fx.Int32)
++    )
++
++
++def unpack_bf16x8(words):
++    """Four packed Int32 words -> eight f32."""
++    out = []
++    for w in range(4):
++        out += [bf_lo(words[w]), bf_hi(words[w])]
++    return out
++
++
++def zeros(n, dtype=fx.Float32):
++    return fx.Vector.from_elements([dtype(0)] * n, dtype)
++
++
++def mfma_bf16(a, b, acc):
++    """`acc + A @ B.T` over 32 K: `a`, `b` a lane's 8 bf16 (16x16x32)."""
++    return fx.Vector(
++        rocdl.mfma_f32_16x16x32_bf16(
++            T.vec(4, T.f32),
++            [
++                fx.Vector(a).ir_value(),
++                fx.Vector(b).ir_value(),
++                fx.Vector(acc).ir_value(),
++                0,
++                0,
++                0,
++            ],
++        )
++    )
++
++
++def mfma_f4(a, b, acc, sa, sb, opsel_a=0):
++    """`acc + A @ B.T` over 128 K of e2m1: `a` / `b` a lane's four Int32 (32
++    codes), `sa` / `sb` its E8M0 scale codes (`opsel_a` picks A's byte of
++    the `sa` word; B's is the low byte)."""
++    return fx.Vector(
++        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
++            T.vec(4, T.f32),
++            [
++                fx.Vector(a).ir_value(),
++                fx.Vector(b).ir_value(),
++                fx.Vector(acc).ir_value(),
++                4,
++                4,
++                opsel_a,
++                fx.Int32(sa).ir_value(),
++                0,
++                fx.Int32(sb).ir_value(),
++            ],
++        )
++    )
++
++
++def lds_barrier():
++    """A workgroup barrier ordering LDS only: `fx.barrier`'s fences also
++    wait out every global load in flight (`vmcnt(0)`), draining a load
++    pipeline at each barrier. The memory clobber keeps the compiler from
++    moving LDS accesses across it."""
++    llvm.inline_asm(
++        res=None,
++        operands_=[],
++        asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
++        constraints="~{memory}",
++        has_side_effects=True,
++    )
++
++
++def sched_barrier():
++    """Keep issued loads where they are (the scheduler would sink them to their
++    use)."""
++    rocdl.sched_barrier(0)
+diff --git a/vllm/models/ergo/amd/mono/runtime.py b/vllm/models/ergo/amd/mono/runtime.py
+new file mode 100644
+index 0000000000..5d4818d890
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/runtime.py
+@@ -0,0 +1,226 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""`--monokernel` for Ergo on ROCm: a decode or verify step of at most
++`MAX_TOKENS` rows, captured in a FULL CUDA graph, runs each MoE layer's
++attention with vLLM's modules up to wo's input and the rest of the layer as
++one `ergo_layer` launch. Every other step runs the stock (compiled) model.
++
++Built after the weights load (`ErgoMonoModelState`), collectively over the TP
++group: every rank agrees on the verdict before anything collective runs, and
++the launches for every width compile before graph capture."""
++
++from __future__ import annotations
++
++import weakref
++
++import torch
++
++from vllm.config import CUDAGraphMode
++from vllm.distributed import get_tp_group
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
++from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++
++logger = init_logger(__name__)
++
++DEADLINE_S = 20.0
++
++
++def config_refusals(vllm_config) -> list[str]:
++    from vllm.platforms import current_platform
++
++    from . import layout as L
++
++    pc = vllm_config.parallel_config
++    hf = vllm_config.model_config.hf_config
++    reasons = []
++    if not current_platform.is_rocm():
++        reasons.append("needs ROCm")
++    if pc.tensor_parallel_size != L.TP or not pc.enable_expert_parallel:
++        reasons.append(f"needs TP {L.TP} with expert parallelism")
++    if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
++        reasons.append("no pipeline or data parallelism")
++    if pc.enable_eplb or pc.use_sequence_parallel_moe:
++        reasons.append("no EPLB or sequence-parallel MoE")
++    got = tuple(getattr(hf, n, None) for n in L.SHAPE_NAMES)
++    if got != L.SHAPES:
++        reasons.append(f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}")
++    if vllm_config.compilation_config.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
++        reasons.append("needs FULL CUDA graphs for decode")
++    return reasons
++
++
++def _layer_tensors(layer, next_norm) -> dict:
++    """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
++    moe = layer.feed_forward
++    routed = moe.experts.routed_experts
++    experts = routed.quant_method.moe_kernel.fused_experts
++    return {
++        "w_o": layer.attention.wo.weight,
++        "post_attn_w": layer.post_attention_norm.weight,
++        "attn_bc": layer.post_attention_residual.branch_coefficient,
++        "attn_rc": layer.post_attention_residual.residual_coefficient,
++        "ffn_w": layer.ffn_norm.weight,
++        "w_gate": moe.gate.weight,
++        "router_bias": moe.router_bias,
++        "w_su": moe.shared_up_proj.weight,
++        "w_sd": moe.shared_down_proj.weight,
++        "w13": routed.w13_weight,
++        "w13s": experts.quant_config.w1_scale,
++        "w2": routed.w2_weight,
++        "w2s": experts.quant_config.w2_scale,
++        "enorm": routed.expert_output_norm_scale,
++        "shared_scale": moe.shared_expert_output_norm.scale,
++        "post_ffn_w": layer.post_ffn_norm.weight,
++        "ffn_bc": layer.post_ffn_residual.branch_coefficient,
++        "ffn_rc": layer.post_ffn_residual.residual_coefficient,
++        "next_w": next_norm.weight,
++    }
++
++
++def _weight_refusals(model) -> list[str]:
++    from vllm.models.ergo.nvidia.moe import ErgoMoE
++
++    from . import layout as L
++
++    reasons = []
++    rank = get_tp_group().rank_in_group
++    for i, layer in enumerate(model.layers):
++        moe = layer.feed_forward
++        if not isinstance(moe, ErgoMoE):
++            continue
++        if moe._expert_offset != rank * L.LOCAL:
++            reasons.append(f"layer {i}: experts not contiguous by rank")
++        try:
++            t = _layer_tensors(layer, model.norm)
++        except AttributeError as err:
++            reasons.append(f"layer {i}: {err}")
++            break
++        if t["w13"].numel() != L.LOCAL * L.w1_expert_bytes():
++            reasons.append(f"layer {i}: routed experts are not MXFP4 (AITER)")
++        if t["w_o"].dtype != torch.bfloat16 or t["w_su"].dtype != torch.bfloat16:
++            reasons.append(f"layer {i}: wo and the shared expert must be bf16")
++        if reasons:
++            break
++    return reasons
++
++
++def tp_agree(ok: bool) -> bool:
++    t = torch.tensor([int(ok)], dtype=torch.int32)
++    torch.distributed.all_reduce(
++        t, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group
++    )
++    return bool(t.item())
++
++
++class ErgoMono:
++    """One rank's launches: the peer buffer, the guard block (word 0 the step
++    epoch), a scratch buffer a width and every MoE layer's tensors."""
++
++    def __init__(self, model, vllm_config) -> None:
++        from .common import guard
++        from .common.peer import PeerBuffer
++        from .layer import BLOCKS, LayerBuild, build_layer, peer_buffer_bytes
++        from .layer import scratch_bytes, scratch_layout
++        from . import layout as L
++        from vllm.models.ergo.nvidia.moe import ErgoMoE
++
++        reasons = _weight_refusals(model)
++        if not tp_agree(not reasons):
++            raise ValueError(
++                "Ergo --monokernel: " + ("; ".join(reasons) or "refused on another rank")
++            )
++        tp = get_tp_group()
++        self.rank = tp.rank_in_group
++        device = model.layers[0].post_attention_norm.weight.device
++        self.model = model
++        self.dtype = model.dtype
++        self.peer = PeerBuffer(peer_buffer_bytes(), tp.cpu_group, self.rank, L.TP, device)
++        self.epoch = torch.zeros(guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device)
++        ticks = guard.deadline_ticks(DEADLINE_S)
++        lo = ticks & 0xFFFFFFFF
++        self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
++        self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
++        self.widths = tuple(range(1, L.MAX_TOKENS + 1))
++        eps = model.layers[0].post_attention_norm.variance_epsilon
++        self.keys = {s: LayerBuild(tokens=s, eps=eps) for s in self.widths}
++        self.scratch = {
++            s: torch.zeros(scratch_bytes(scratch_layout(s)), dtype=torch.uint8, device=device)
++            for s in self.widths
++        }
++        n = len(model.layers)
++        self.tensors = {
++            i: _layer_tensors(
++                layer, model.layers[i + 1].attention_norm if i + 1 < n else model.norm
++            )
++            for i, layer in enumerate(model.layers)
++            if isinstance(layer.feed_forward, ErgoMoE)
++        }
++        for key in self.keys.values():
++            build_layer(key)
++        logger.info_once(
++            "Ergo monokernel: %d MoE layers, widths %d..%d",
++            len(self.tensors),
++            self.widths[0],
++            self.widths[-1],
++        )
++
++    def serves(self, num_tokens: int) -> bool:
++        """A FULL graph capture of a width with a build (replays never call
++        the model); the same answer on every rank."""
++        return (
++            num_tokens in self.keys
++            and is_forward_context_available()
++            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
++        )
++
++    def forward(self, input_ids, positions, inputs_embeds=None):
++        from .layer import run_layer
++
++        model = self.model
++        s = positions.shape[0]
++        logger.info_once("Ergo monokernel: capturing %d rows", s)
++        self.epoch[:1].add_(1)
++        if inputs_embeds is None:
++            # eager: the embedding's masked-input helper is torch.compiled and
++            # would compile and autotune inside the graph capture
++            with torch.compiler.set_stance("force_eager"):
++                inputs_embeds = model.embed_input_ids(input_ids)
++        residual = inputs_embeds.float()
++        hidden = model.layers[0].attention_norm(residual).to(self.dtype)
++        aux = []
++        n = len(model.layers)
++        for i, layer in enumerate(model.layers):
++            if i in model.aux_hidden_state_layers:
++                aux.append(residual.to(self.dtype))
++            if i not in self.tensors:
++                nxt = model.layers[i + 1].attention_norm if i + 1 < n else model.norm
++                residual, hidden = layer(positions, residual, hidden, nxt)
++                continue
++            core = layer.attention.core(positions, hidden)
++            out = torch.empty(s, residual.shape[1], dtype=self.dtype, device=residual.device)
++            res_out = torch.empty_like(residual)
++            run_layer(
++                self.keys[s],
++                {**self.tensors[i], "core": core, "residual": residual, "out": out,
++                 "res_out": res_out},
++                scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
++                epoch=self.epoch, layer=i,
++            )  # fmt: skip
++            residual, hidden = res_out, out
++        return (hidden, aux) if aux else hidden
++
++    def close(self) -> None:
++        self.peer.close()
++
++
++class ErgoMonoModelState(DefaultModelState):
++    def __init__(self, vllm_config, model, encoder_cache, device):
++        super().__init__(vllm_config, model, encoder_cache, device)
++        backbone = model.model
++        backbone.mono = ErgoMono(backbone, vllm_config)
++        self._finalizer = weakref.finalize(self, backbone.mono.close)
++        self._finalizer.atexit = False
++
++    def close(self) -> None:
++        self._finalizer()
+diff --git a/vllm/models/ergo/amd/mono/stages/__init__.py b/vllm/models/ergo/amd/mono/stages/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/vllm/models/ergo/amd/mono/stages/allreduce.py b/vllm/models/ergo/amd/mono/stages/allreduce.py
+new file mode 100644
+index 0000000000..3a9167754a
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/allreduce.py
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The launch's TP all-reduces of bf16 [S, H] partials over the peer regions
++`[src rank][token][hidden]` (tagged pairs). One-shot at a few rows: every rank
++pushes its partial to every rank, which sums them in rank order. Two-shot
++above (`two_shot`): a rank pushes each column only to the column's owner
++(rank col / (H / TP)), which sums the ranks' partials in rank order and pushes
++the bf16 sum to every other rank's slot [owner] (free there: the owner pushes
++its partial of its own columns only to itself); 2 / 8 of the one-shot's
++bytes a link, one hop more. Every rank reads the same bits either way."""
++
++import flydsl.expr as fx
++from flydsl.expr import range_constexpr
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import sum_partials
++from vllm.models.ergo.amd.mono.common.sync import Addr
++from vllm.models.ergo.amd.mono.ops import bf2_f32, traced
++
++H, TP = L.HIDDEN, L.TP
++OWN_COLS = H // TP
++
++
++def two_shot(s):
++    return s > 4
++
++
++def _peer_at(peers, p):
++    """`peers[p]` for a traced rank p."""
++    v = peers[0].value
++    for q in range(1, TP):
++        v = (p == q).select(peers[q].value, v)
++    return Addr(peers[0].region, peers[0].space, v)
++
++
++@traced
++def push(c, region, t, col, vs):
++    """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)."""
++    at = (c["rank"] * c["S"] + t) * H + col
++    if fx.const_expr(two_shot(c["S"])):
++        c["put_bf"](_peer_at(c["peer"][region], col // OWN_COLS), at, vs)
++    else:
++        for p in range_constexpr(TP):
++            c["put_bf"](c["peer"][region][p], at, vs)
++
++
++@traced
++def reduce(c, region, t, col):
++    """The fp32 sum (rank order) of every rank's pair of (token t, columns
++    col, col + 1)."""
++    s = c["S"]
++    own = c["peer"][region + "_own"]
++
++    def pair_of(src):
++        return ((src * s + t) * H + col) // 2
++
++    if fx.const_expr(not two_shot(s)):
++        return sum_partials(c["poll"], own, pair_of, TP)
++    owner = col // OWN_COLS
++    lo, hi = fx.Float32(0.0), fx.Float32(0.0)
++    if owner == c["rank"]:
++        lo, hi = sum_partials(c["poll"], own, pair_of, TP)
++        at = (owner * s + t) * H + col
++        for p in range_constexpr(TP):
++            if p != c["rank"]:
++                c["put_bf"](c["peer"][region][p], at, [lo, hi])
++    else:
++        lo, hi = bf2_f32(c["poll"]([(own, pair_of(owner), 1)])[0][0])
++    return lo, hi
+diff --git a/vllm/models/ergo/amd/mono/stages/boundary.py b/vllm/models/ergo/amd/mono/stages/boundary.py
+new file mode 100644
+index 0000000000..d6ef8ee2ed
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/boundary.py
+@@ -0,0 +1,357 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo's sublayer boundaries inside the layer launch, on the boundary tasks
++(CTAs 0 .. NRED - 1, 128 hidden columns each; a wave a token, two columns a
++lane), and wo's GEMV with its all-reduce push.
++
++`stage_attn_boundary`: the attention output's all-reduce (AR1, rank order,
++bf16), `rms_norm` with post_attention_norm, the gated residual mix (fp32,
++-> RES1) and ffn_norm -> the MoE input x (bf16 XBUF and its MXFP8 image XQ /
++XQS, then XQF). `stage_ffn_boundary`: the shared expert's and the routed
++experts' all-reduces (AR2, AR3), the shared expert's output norm, `rms_norm`
++with post_ffn_norm, the residual mix (-> `res_out`, fp32) and the next
++projection's norm (-> `out`, bf16). Every row-wide sum of squares is the
++tasks' partials (MSQ*) summed in task order, so every task reads the same
++rstd. The formulas are `ops/norm.py`'s."""
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import llvm
++from flydsl.expr import gpu, range_constexpr
++from flydsl.expr.typing import T
++from flydsl.expr import math as fmath
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.common.stamps import stamp
++from vllm.models.ergo.amd.mono.base import WAVES, row_sum
++from vllm.models.ergo.amd.mono.ops import (
++    CM_DEV,
++    bf16_pair,
++    bf16_round,
++    hw_rsq,
++    ld,
++    rsrc,
++    traced,
++    wave_sum,
++    xred,
++    xshfl,
++)
++from vllm.models.ergo.amd.mono.stages import allreduce as AR
++from vllm.models.ergo.amd.mono.stages import gemv
++
++H = L.HIDDEN
++COLS = L.COLS
++NRED = L.NRED
++
++
++def token_passes(s):
++    """Passes of a boundary task over s tokens, a wave a token."""
++    return -(-s // WAVES)
++
++
++def f32_of(w):
++    return fx.Int32(w).bitcast(fx.Float32)
++
++
++def _pair(a, b):
++    return bf16_pair(a, b).bitcast(fx.Int32)
++
++
++def _f2(addr, i):
++    """fp32 elements i, i + 1 at `addr`."""
++    v = ld(addr, i, fx.Float32, 2)
++    return v[0], v[1]
++
++
++# ---------------------------------------------------------------- MXFP8
++def e8m0(amax):
++    """The e8m0 code of ceil_pow2(amax / 448), at least 1 (amd-kernels'
++    `quantize_mxfp8`, the stock MoE's activation quant)."""
++    u = (amax * fx.Float32(1.0 / 448.0)).bitcast(fx.Int32)
++    e = (u >> 23) & 255
++    e = (((u & 0x7FFFFF) != 0) & (e < 255)).select(e + 1, e)
++    return (e < 1).select(fx.Int32(1), e)
++
++
++def fp8x2(a, b, code):
++    """(a, b) / 2^(code - 127) as two e4m3 in the low 16 bits (RNE,
++    saturating)."""
++    ty = ir.VectorType.get([2], ir.IntegerType.get_signless(16))
++    old = llvm.bitcast(ty, fx.Int32(0).ir_value())
++    res = llvm.call_intrinsic(
++        ty,
++        "llvm.amdgcn.cvt.scalef32.pk.fp8.f32",
++        [
++            old,
++            fx.Float32(a).ir_value(),
++            fx.Float32(b).ir_value(),
++            (code << 23).bitcast(fx.Float32).ir_value(),
++            fx.Boolean(False).ir_value(),
++        ],
++        [],
++        [],
++    )
++    return fx.Int32(llvm.bitcast(T.i32, res)) & 0xFFFF
++
++
++# ---------------------------------------------------------------- wo
++def o_loads(c, rg):
++    """wo rows 16 rg .. (K = CORE): this wave's weights."""
++    return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, L.CORE)
++
++
++@traced
++def stage_o(c, rg, ops):
++    """wo rows 16 rg .. on the core rows in LDS -> bf16 partials -> every
++    rank's AR1, this rank's slot (a thread: token, row pair)."""
++    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
++    xrow = L.CORE + gemv.LDS_PAD
++    acc = gemv.mfmas(lane, wave, c["xl"], xrow, L.CORE, s, ops)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    if tid < s * (L.ROWS // 2):
++        i = tid // (L.ROWS // 2)
++        rp = tid % (L.ROWS // 2)
++        v0 = bf16_round(row_sum(red, 2 * rp, i))
++        v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
++        AR.push(c, "ar1", i, rg * L.ROWS + 2 * rp, [v0, v1])
++    gpu.barrier()
++
++
++def o_issue(c):
++    """The core rows (16 B a thread) and this CTA's wo weights (rows 16 (bid +
++    256 j) ..), issued first: loads return in issue order, so a prefetch
++    issued after them does not hold them back."""
++    s, tid = c["S"], c["tid"]
++    words = s * L.CORE // 8
++    core = [
++        fx.Vector(
++            bo.buffer_load(
++                rsrc(c["args"]["core"]),
++                fx.min(tid + 512 * i, words - 1) * 4,
++                vec_width=4,
++                dtype=T.i32,
++            )
++        )
++        for i in range(-(-words // 512))
++    ]
++    return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
++
++
++@traced
++def run_oproj(c, issued):
++    """This CTA's wo tasks on the core rows (`o_issue`'s loads)."""
++    s, tid = c["S"], c["tid"]
++    core, oops = issued
++    words = s * L.CORE // 8
++    xrow = L.CORE + gemv.LDS_PAD
++    for i in range_constexpr(len(core)):
++        e = fx.min(tid + 512 * i, words - 1)
++        if tid + 512 * i < words:
++            fx.ptr_store(
++                core[i], c["xl"] + (e // (L.CORE // 8) * xrow + e % (L.CORE // 8) * 8) // 2
++            )
++    gpu.barrier()
++    for j in range_constexpr(len(oops)):
++        stage_o(c, c["bid"] + 256 * j, oops[j])
++
++
++# ---------------------------------------------------------------- row sums
++STAT_SLOTS = 12  # a (task, token)'s partial sums in a STAT region
++
++
++@traced
++def _put_stats(c, region, j, t, mine, vals):
++    """This task's partial sums `vals` of token t (each over the wave's 128
++    columns) -> STAT pairs (j, t)."""
++    sums = [wave_sum(v) for v in vals]
++    if mine & (c["lane"] == 0):
++        # two pairs a store: a buffer store carries at most 4 dwords
++        for q in range_constexpr(0, len(sums), 2):
++            c["put_words"](
++                region,
++                (j * c["S"] + t) * STAT_SLOTS + q,
++                [x.bitcast(fx.Int32) for x in sums[q : q + 2]],
++            )
++
++
++@traced
++def load_stats(c, region, nv):
++    """Every boundary task's `nv` partial sums of each token -> their totals
++    in LDS `stats` [token][STAT_SLOTS], a lane a task, summed over the wave in
++    one fixed order (the same on every task)."""
++    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
++    for p in range_constexpr(token_passes(s)):
++        t = wave + WAVES * p
++        if t < s:
++            got = c["poll_masked"](
++                [
++                    (region, (lane * s + t) * STAT_SLOTS + q, min(2, nv - q))
++                    for q in range(0, nv, 2)
++                ]
++            )
++            for v in range_constexpr(nv):
++                tot = wave_sum(f32_of(got[v // 2][v % 2]))
++                if lane == 0:
++                    fx.ptr_store(tot, c["stats"] + (t * STAT_SLOTS + v))
++    gpu.barrier()
++
++
++def _stat(c, t, v):
++    return fx.ptr_load(c["stats"] + (t * STAT_SLOTS + v))
++
++
++def _rsq(c, ssq):
++    return hw_rsq(ssq * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
++
++
++# ---------------------------------------------------------------- after attention
++@traced
++def stage_attn_boundary(c, j):
++    """Columns 128 j .. (module docstring): AR1 -> branch b; one hand-off of
++    the row sums that give both norms: with P = bc1 pw, Q = rc1 residual and
++    z = r1 P b + Q, sum z^2 = r1^2 sum (P b)^2 + 2 r1 sum P b Q + sum Q^2; z ->
++    RES1; x = bf16(z r2 ffn_w) -> XBUF, XQ, XQS; then XQF pair j."""
++    s, tid, lane = c["S"], c["tid"], c["lane"]
++    a = c["args"]
++    np_ = token_passes(s)
++    col = j * COLS + 2 * lane
++    pw0, pw1 = _f2(a["post_attn_w"], col)
++    bc0, bc1 = _f2(a["attn_bc"], col)
++    rc0, rc1 = _f2(a["attn_rc"], col)
++    p0, p1 = bc0 * pw0, bc1 * pw1
++    br = []
++    for p in range_constexpr(np_):
++        tt = tid // 64 + WAVES * p
++        t = fx.min(tt, s - 1)
++        x0, x1 = _f2(a["residual"], t * H + col)
++        lo, hi = AR.reduce(c, "ar1", t, col)
++        b0, b1 = bf16_round(lo), bf16_round(hi)
++        q0, q1 = rc0 * x0, rc1 * x1
++        br.append((b0, b1, x0, x1))
++        _put_stats(
++            c, c["stat1"], j, t, tt < s,
++            [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
++             p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1],
++        )  # fmt: skip
++    stamp(c, 2)
++    load_stats(c, c["stat1"], 4)
++    stamp(c, 3)
++    fw0, fw1 = _f2(a["ffn_w"], col)
++    for p in range_constexpr(np_):
++        tt = tid // 64 + WAVES * p
++        t = fx.min(tt, s - 1)
++        r1 = _rsq(c, _stat(c, t, 0))
++        r2 = _rsq(c, r1 * r1 * _stat(c, t, 1) + fx.Float32(2.0) * r1 * _stat(c, t, 2) + _stat(c, t, 3))
++        b0, b1, x0, x1 = br[p]
++        z0 = bc0 * (b0 * r1 * pw0) + rc0 * x0
++        z1 = bc1 * (b1 * r1 * pw1) + rc1 * x1
++        y0, y1 = bf16_round(z0 * r2 * fw0), bf16_round(z1 * r2 * fw1)
++        # the MXFP8 block of 32 columns: 16 lanes
++        amax = fx.max(fx.Float32(fmath.absf(y0)), fx.Float32(fmath.absf(y1)))
++        for off in range_constexpr(4):
++            amax = xred(amax, 1 << off, fx.max)
++        code = e8m0(amax)
++        h = fp8x2(y0, y1, code)
++        word = h | (xshfl(h, 1) << 16)
++        # the task's four block codes (lanes 0, 16, 32, 48) in one word, lane 0
++        c16 = xshfl(code, 16)
++        codes = code | (c16 << 8) | (xshfl(code, 32) << 16) | (xshfl(c16, 32) << 24)
++        if tt < s:
++            bo.buffer_store(
++                fx.Vector.from_elements([z0, z1], fx.Float32),
++                rsrc(c["res1"]),
++                t * H + col,
++            )
++            bo.buffer_store(
++                _pair(y0, y1), rsrc(c["xbuf"]), (t * H + col) // 2, cache_modifier=CM_DEV
++            )
++            if lane % 2 == 0:
++                bo.buffer_store(
++                    word, rsrc(c["xq"]), (t * H + col) // 4, cache_modifier=CM_DEV
++                )
++            if lane == 0:
++                bo.buffer_store(
++                    codes, rsrc(c["xqs"]), t * (H // 128) + j, cache_modifier=CM_DEV
++                )
++    c["publish"](c["xqf"], j, 1, tid == 0)
++
++
++@traced
++def wait_x(c):
++    """Every boundary task's XQF: x (XBUF, XQ, XQS) is complete."""
++    if c["tid"] < NRED:
++        c["poll"]([(c["xqf"], c["tid"], 1)])
++    gpu.barrier()
++
++
++# ---------------------------------------------------------------- after the FFN
++@traced
++def stage_ffn_boundary(c, j):
++    """Columns 128 j .. (module docstring): AR2 -> shared S, AR3 -> routed R;
++    one hand-off of the row sums that give all three norms. With Sn = S
++    shared_scale, the branch is R + r3 Sn, P = bc2 pw2, Q = rc2 RES1 and the
++    residual z = r4 P (R + r3 Sn) + Q, so sum S^2, the branch's and z's sums
++    of squares expand into sums known before r3 and r4 (the bf16 roundings of
++    the shared term and the branch left out of the norms' sums). z ->
++    `res_out`; the next input bf16(z r5 next_w) -> `out`."""
++    s, tid, lane = c["S"], c["tid"], c["lane"]
++    a = c["args"]
++    np_ = token_passes(s)
++    col = j * COLS + 2 * lane
++    ss0, ss1 = _f2(a["shared_scale"], col)
++    pw0, pw1 = _f2(a["post_ffn_w"], col)
++    bc0, bc1 = _f2(a["ffn_bc"], col)
++    rc0, rc1 = _f2(a["ffn_rc"], col)
++    p0, p1 = bc0 * pw0, bc1 * pw1
++    vals = []
++    for p in range_constexpr(np_):
++        tt = tid // 64 + WAVES * p
++        t = fx.min(tt, s - 1)
++        x0, x1 = _f2(c["res1"], t * H + col)
++        s0, s1 = AR.reduce(c, "ar2", t, col)
++        g0, g1 = AR.reduce(c, "ar3", t, col)
++        s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
++        n0, n1 = s0 * ss0, s1 * ss1
++        q0, q1 = rc0 * x0, rc1 * x1
++        vals.append((s0, s1, g0, g1, x0, x1))
++        pp0, pp1 = p0 * p0, p1 * p1
++        _put_stats(
++            c, c["stat2"], j, t, tt < s,
++            [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
++             n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
++             pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
++             p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
++             q0 * q0 + q1 * q1],
++        )  # fmt: skip
++    stamp(c, 18)
++    load_stats(c, c["stat2"], 10)
++    stamp(c, 19)
++    nw0, nw1 = _f2(a["next_w"], col)
++    for p in range_constexpr(np_):
++        tt = tid // 64 + WAVES * p
++        t = fx.min(tt, s - 1)
++        r3 = _rsq(c, _stat(c, t, 0))
++        r4 = _rsq(c, _stat(c, t, 1) + fx.Float32(2.0) * r3 * _stat(c, t, 2) + r3 * r3 * _stat(c, t, 3))
++        zz = (
++            r4 * r4 * (_stat(c, t, 4) + fx.Float32(2.0) * r3 * _stat(c, t, 5) + r3 * r3 * _stat(c, t, 6))
++            + fx.Float32(2.0) * r4 * (_stat(c, t, 7) + r3 * _stat(c, t, 8))
++            + _stat(c, t, 9)
++        )
++        r5 = _rsq(c, zz)
++        s0, s1, g0, g1, x0, x1 = vals[p]
++        b0 = bf16_round(g0 + bf16_round(s0 * r3 * ss0))
++        b1 = bf16_round(g1 + bf16_round(s1 * r3 * ss1))
++        z0 = bc0 * (b0 * r4 * pw0) + rc0 * x0
++        z1 = bc1 * (b1 * r4 * pw1) + rc1 * x1
++        if tt < s:
++            bo.buffer_store(
++                fx.Vector.from_elements([z0, z1], fx.Float32),
++                rsrc(a["res_out"]),
++                t * H + col,
++            )
++            bo.buffer_store(
++                _pair(z0 * r5 * nw0, z1 * r5 * nw1), rsrc(a["out"]), (t * H + col) // 2
++            )
+diff --git a/vllm/models/ergo/amd/mono/stages/experts.py b/vllm/models/ergo/amd/mono/stages/experts.py
+new file mode 100644
+index 0000000000..243a2bcef4
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/experts.py
+@@ -0,0 +1,392 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""This rank's routed experts (EP: whole experts, the union U of its picked
++ones) on the scaled MFMA, MXFP8 activations x MXFP4 weights, with Ergo's
++per-expert output RMSNorm, as amd-kernels' single-rank experts compute them:
++
++    ug      (|U| x 128 tasks, every CTA): 32 intermediate columns of a slot's
++            expert, K 8192 split over 4 wave pairs, against every token's
++            MXFP8 x in LDS; relu2 in fp32, MXFP8 (a 32-column block) -> the
++            pick's INTER row and e8m0 word (INTERS), then UGF
++    down    (512 x 16 hidden rows, two a CTA): every slot's w2 rows, K 4096
++            split over the 8 waves, against its picks' INTER -> bf16 y in LDS;
++            the CTA's partial sum of squares a pick -> SSQE
++    enorm   (a CTA a pick): the 256 partials in CTA order -> RSTD
++    combine (the CTA's rows): bf16(y rstd scale_e) x the route weight, summed
++            in top-k order (fp32) -> bf16 partial -> every rank's AR3
++
++A pick is a route (t, k) to this rank, numbered t TOPK + k."""
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
++from vllm.models.ergo.amd.mono.ops import (
++    CM_DEV,
++    CM_NT,
++    bf16_round,
++    hw_rsq,
++    rsrc,
++    traced,
++    uniform,
++    wave_sum,
++    xred,
++    xshfl,
++)
++from vllm.models.ergo.amd.mono.stages import allreduce as AR
++from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
++from vllm.models.ergo.amd.mono.stages.route import pick_weight
++
++H, I, TOPK, LOCAL = L.HIDDEN, L.INTER, L.TOPK, L.LOCAL
++ROWS, MAXT = L.ROWS, L.MAX_TOKENS
++UG_COLS = 32  # intermediate columns an ug task: one MX block
++UG_GROUPS = I // UG_COLS  # 128
++UG_STEPS = H // L.FP4_STEP // 4  # 16: a wave's K quarter of w1
++DN_STEPS = I // L.FP4_STEP // WAVES  # 4: a wave's K eighth of w2
++DOWN_TASKS = H // ROWS  # 512
++XQ_PITCH = H + 16  # bytes of a token's MXFP8 x row in LDS
++INTERS_WORDS = I // 32  # e8m0 words of a pick's INTER row
++
++
++def xq_lds_words(s):
++    """LDS words of every token's MXFP8 x: the code rows, then the e8m0 rows."""
++    return (s * XQ_PITCH + s * (H // 32)) // 4
++
++
++def y_lds_floats():
++    """LDS floats of the CTA's y: [slot][row group 2][16 rows][16 tokens]."""
++    return LOCAL * 2 * ROWS * MAXT
++
++
++def mfma_a4b8(a, b, acc, sa, sb):
++    """acc + A B^T over 128 K: A a lane's 16 B of e2m1 (4 i32), B its 32 B of
++    e4m3 (8 i32), `sa` / `sb` their e8m0 codes."""
++    return fx.Vector(
++        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
++            T.vec(4, T.f32),
++            [
++                fx.Vector(a).ir_value(),
++                fx.Vector(b).ir_value(),
++                fx.Vector(acc).ir_value(),
++                4,
++                0,
++                0,
++                fx.Int32(sa).ir_value(),
++                0,
++                fx.Int32(sb).ir_value(),
++            ],
++        )
++    )
++
++
++def _ld4(r, dword, cm=0, mask=None):
++    return fx.Vector(
++        bo.buffer_load(r, dword, vec_width=4, dtype=T.i32, cache_modifier=cm, mask=mask)
++    )
++
++
++def _ld1(r, dword, cm=0, mask=None):
++    return fx.Int32(
++        bo.buffer_load(r, dword, vec_width=1, dtype=T.i32, cache_modifier=cm, mask=mask)
++    )
++
++
++def _code(word, byte):
++    return (word >> (8 * byte)) & 0xFF
++
++
++# ---------------------------------------------------------------- x in LDS
++@traced
++def xq_to_lds(c):
++    """Every token's MXFP8 x (XQ codes, XQS words; device scope) -> LDS."""
++    s, tid, xl = c["S"], c["tid"], c["xq_lds"]
++    n4 = s * H // 16
++    r_x = rsrc(c["xq"], s * H)
++    for i in range_constexpr((n4 + THREADS - 1) // THREADS):
++        e = fx.min(tid + THREADS * i, n4 - 1)
++        t, q = e // (H // 16), e % (H // 16)
++        v = _ld4(r_x, t * (H // 4) + 4 * q, CM_DEV)
++        if tid + THREADS * i < n4:
++            fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
++    ns = s * H // 32 // 4
++    for i in range_constexpr((ns + THREADS - 1) // THREADS):
++        e = fx.min(tid + THREADS * i, ns - 1)
++        v = _ld1(rsrc(c["xqs"], s * H // 32), e, CM_DEV)
++        if tid + THREADS * i < ns:
++            fx.ptr_store(v, xl + (s * XQ_PITCH // 4 + e))
++    gpu.barrier()
++
++
++# ---------------------------------------------------------------- ug
++def _expert(rt, u):
++    """Slot u's local expert, clamped into the rank's experts: a prefetch past
++    the union (or into an empty one) still reads inside the weights."""
++    u = fx.min(fx.max(u, 0), LOCAL - 1)
++    return uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + u), 0), LOCAL - 1))
++
++
++def ug_loads(c, task):
++    """Task `task`'s w1 operands for this wave (row group 2 g + wave % 2, K
++    quarter wave / 2) and its scale words (a word two steps)."""
++    lane, wave, a, rt = c["lane"], c["wave"], c["args"], c["rt"]
++    u, g = task // UG_GROUPS, task % UG_GROUPS
++    e = _expert(rt, u)
++    nw = L.w1_expert_bytes()
++    # bounded: a stray offset reads zeros, never past the weights
++    r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
++    r_s = rsrc(a["w13s"], LOCAL * I * (H // 32))
++    rg = 2 * g + wave % 2
++    st0 = (wave // 2) * UG_STEPS
++    tiles = [
++        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), CM_NT)
++        for i in range(UG_STEPS)
++    ]
++    words = [
++        _ld1(r_s, L.scale_dword(e, I, H, rg, st0 + 2 * i, lane))
++        for i in range(UG_STEPS // 2)
++    ]
++    return tiles, words
++
++
++@traced
++def ug_task(c, task, ops):
++    """Task (slot u, column group g): the gate rows x every token's x ->
++    relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert, then UGF."""
++    s, tid, lane, wave, red, rt = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["rt"]
++    tiles, words = ops
++    u, g = task // UG_GROUPS, task % UG_GROUPS
++    gg, t = lane // 16, fx.min(lane % 16, s - 1)
++    st0 = (wave // 2) * UG_STEPS
++    xl = c["xq_lds"]
++    sbase = s * XQ_PITCH // 4
++    acc = fx.Vector.filled(4, 0.0, fx.Float32)
++    for i in range_constexpr(UG_STEPS):
++        st = st0 + i
++        at = (t * XQ_PITCH + st * 128 + 16 * gg) // 4
++        lo = fx.Vector(fx.ptr_load(xl + at, result_type=fx.Vector.make_type(4, fx.Int32)))
++        hi = fx.Vector(fx.ptr_load(xl + (at + 16), result_type=fx.Vector.make_type(4, fx.Int32)))
++        xb = fx.Vector.from_elements([lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32)
++        sb = _code(fx.ptr_load(xl + (sbase + t * (H // 128) + st)), gg)
++        sa = _code(words[i // 2], L.scale_byte(wave % 2, i % 2))
++        acc = mfma_a4b8(tiles[i], xb, acc, sa, sb)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    # thread: token tid / 32, column tid % 32 (row group h = column / 16)
++    ti = tid // 32
++    col = tid % 32
++    v = fx.Float32(0.0)
++    for kq in range_constexpr(4):
++        v = v + _red_at(red, 2 * kq + col // 16, col % 16, fx.min(ti, s - 1))
++    v = fx.max(v, fx.Float32(0.0))
++    v = v * v
++    amax = v
++    for off in range_constexpr(5):
++        amax = xred(amax, 1 << off, fx.max)
++    code = e8m0(amax)
++    pair = fp8x2(v, xshfl(v, 1), code)
++    word = pair | (xshfl(pair, 2) << 16)
++    k = fx.ptr_load(rt["kof"] + (fx.min(u, LOCAL - 1) * MAXT + fx.min(ti, s - 1)))
++    if (ti < s) & (k >= 0):
++        pick = ti * TOPK + k
++        if col % 4 == 0:
++            bo.buffer_store(word, rsrc(c["inter"], s * TOPK * I), (pick * I + g * UG_COLS + col) // 4, cache_modifier=CM_DEV)
++        if col == 0:
++            bo.buffer_store(code, rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4), pick * INTERS_WORDS + g, cache_modifier=CM_DEV)
++    c["publish"](c["ugf"], task, 1, tid == 0)
++
++
++def _red_at(red, w, r, t):
++    """Row r, token t of wave w's MFMA tile in `red`."""
++    return fx.ptr_load(red + ((w * 64 + 16 * (r // 4) + t) * 4 + r % 4))
++
++
++@traced
++def run_ug(c, nu):
++    """The union's ug tasks over every CTA, from CTA 255 down; the next task's
++    weights in flight under this one's MFMAs (the first ones under the x copy
++    into LDS)."""
++    total = nu * UG_GROUPS
++    last = total - 1
++    task = BLOCKS - 1 - c["bid"]
++    ops = ug_loads(c, fx.max(fx.min(task, last), 0))
++    xq_to_lds(c)
++    while task < total:
++        nxt = ug_loads(c, fx.max(fx.min(task + BLOCKS, last), 0))
++        ug_task(c, task, ops)
++        ops = nxt
++        task = task + BLOCKS
++
++
++# ---------------------------------------------------------------- down
++@traced
++def wait_ug(c, nu):
++    """Every ug task's UGF."""
++    total = nu * UG_GROUPS
++    for i in range_constexpr(LOCAL * UG_GROUPS // THREADS):
++        j = c["tid"] + THREADS * i
++        if j < total:
++            c["poll"]([(c["ugf"], j, 1)])
++    gpu.barrier()
++
++
++def down_loads(c, rgd, u):
++    """Slot u's operands for this wave's K eighth: w2 rows 16 rgd .. (tiles,
++    scale words) and its picks' INTER (a lane's token, the e4m3 operand and
++    its e8m0 word; zeros for a token without a pick of u)."""
++    s, lane, wave, a, rt = c["S"], c["lane"], c["wave"], c["args"], c["rt"]
++    e = _expert(rt, u)
++    nw = L.w2_expert_bytes()
++    r_w = rsrc(a["w2"] + fx.Int64(e) * nw, nw)
++    r_s = rsrc(a["w2s"], LOCAL * H * (I // 32))
++    st0 = wave * DN_STEPS
++    tiles = [_ld4(r_w, L.fp4_tile_dword(rgd, I, st0 + i, lane), CM_NT) for i in range(DN_STEPS)]
++    words = [_ld1(r_s, L.scale_dword(e, H, I, rgd, st0 + 2 * i, lane)) for i in range(DN_STEPS // 2)]
++    gg, t = lane // 16, fx.min(lane % 16, s - 1)
++    k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), LOCAL - 1) * MAXT + t))
++    live = (k >= 0) & (lane % 16 < s)
++    pick = t * TOPK + fx.max(k, 0)
++    # bounded: a masked load reads zeros only inside a bounded descriptor
++    r_i = rsrc(c["inter"], s * TOPK * I)
++    r_is = rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4)
++    xs = []
++    for i in range(DN_STEPS):
++        at = (pick * I + (st0 + i) * 128 + 16 * gg) // 4
++        lo = _ld4(r_i, at, CM_DEV, live)
++        hi = _ld4(r_i, at + 16, CM_DEV, live)
++        sb = _ld1(r_is, pick * INTERS_WORDS + 4 * (st0 + i) + gg, CM_DEV, live)
++        xs.append((lo, hi, sb))
++    return tiles, words, xs
++
++
++@traced
++def down_slot(c, rgd, part, u, ops):
++    """Hidden rows 16 rgd .. of slot u (`ops`: `down_loads`): w2 x its picks'
++    INTER -> bf16 y -> LDS y[u][part]; returns this thread's (token tid / 16 's)
++    sum of squares over the 16 rows (thread tid: token tid / 16, row tid %
++    16)."""
++    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
++    tiles, words, xs = ops
++    acc = fx.Vector.filled(4, 0.0, fx.Float32)
++    for i in range_constexpr(DN_STEPS):
++        lo, hi, sb = xs[i]
++        xb = fx.Vector.from_elements([lo[d] for d in range(4)] + [hi[d] for d in range(4)], fx.Int32)
++        sa = _code(words[i // 2], (i % 2) * 2 + rgd % 2)
++        acc = mfma_a4b8(tiles[i], xb, acc, sa, sb)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    sq = fx.Float32(0.0)
++    if tid < ROWS * MAXT:
++        tt, r = tid // ROWS, tid % ROWS
++        y = bf16_round(row_sum(red, r, fx.min(tt, s - 1)))
++        fx.ptr_store(y, c["y_lds"] + (((u * 2 + part) * ROWS + r) * MAXT + tt))
++        sq = y * y
++    gpu.barrier()
++    return sq
++
++
++@traced
++def run_down(c, nu):
++    """Both row groups of this CTA over every slot, (part, slot) in turn with
++    the next pair's weights in flight; each pick's partial sum of squares over
++    the CTA's 32 rows -> SSQE[pick][CTA]."""
++    s, tid, bid, rt = c["S"], c["tid"], c["bid"], c["rt"]
++    n = 2 * nu
++    i = fx.Int32(0)
++    ops = down_loads(c, bid, 0)
++    while i < n:
++        part = i // nu
++        u = i - part * nu
++        rgd = bid + BLOCKS * part
++        j = fx.min(i + 1, n - 1)
++        pn = j // nu
++        nxt = down_loads(c, bid + BLOCKS * pn, j - pn * nu)
++        sq = down_slot(c, rgd, part, u, ops)
++        # the 16 rows of a token are 16 adjacent lanes
++        for off in range_constexpr(4):
++            sq = xred(sq, 1 << off, lambda a, b: a + b)
++        if (tid < ROWS * MAXT) & (tid % ROWS == 0):
++            at = c["ssq_lds"] + (u * MAXT + tid // ROWS)
++            prev = fx.ptr_load(at)
++            fx.ptr_store((part == 0).select(sq, prev + sq), at)
++        ops = nxt
++        i = i + 1
++    gpu.barrier()
++    # every pick of a slot's tokens: its CTA partial -> SSQE
++    for q in range_constexpr(LOCAL * MAXT // THREADS):
++        jj = tid + THREADS * q
++        u, tt = jj // MAXT, jj % MAXT
++        if (u < nu) & (tt < s):
++            k = fx.ptr_load(rt["kof"] + (u * MAXT + tt))
++            if k >= 0:
++                v = fx.ptr_load(c["ssq_lds"] + (u * MAXT + tt))
++                c["put"](c["ssqe"], (tt * TOPK + k) * BLOCKS + bid, v)
++
++
++@traced
++def stage_enorm(c):
++    """CTA p < S TOPK: pick p's 256 partials in CTA order -> its rstd -> RSTD p
++    (picks to other ranks skipped)."""
++    s, tid, lane, wave, red, rt = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["rt"]
++    p = c["bid"]
++    t, k = p // TOPK, p % TOPK
++    le = fx.ptr_load(rt["route"] + (fx.min(t, s - 1) * 2 * TOPK + k)) - c["rank"] * LOCAL
++    if (p < s * TOPK) & (le >= 0) & (le < LOCAL):
++        v = fx.Float32(0.0)
++        if tid < BLOCKS:
++            v = c["poll"]([(c["ssqe"], p * BLOCKS + tid, 1)])[0][0].bitcast(fx.Float32)
++        v = wave_sum(v)
++        if lane == 0:
++            fx.ptr_store(v, red + wave)
++        gpu.barrier()
++        if tid == 0:
++            tot = fx.ptr_load(red + 0)
++            for w in range_constexpr(1, BLOCKS // 64):
++                tot = tot + fx.ptr_load(red + w)
++            c["put"](c["rstd"], p, hw_rsq(tot * fx.Float32(1.0 / H) + fx.Float32(c["eps"])))
++        gpu.barrier()
++
++
++@traced
++def stage_combine(c):
++    """The CTA's rows (two row groups): bf16(y rstd scale_e) x the route
++    weight, summed over each token's local picks in top-k order -> bf16
++    partials -> every rank's AR3 (zeros for a token with no local pick)."""
++    s, tid, bid, rt = c["S"], c["tid"], c["bid"], c["rt"]
++    a = c["args"]
++    # every local pick's rstd -> LDS
++    if tid < s * TOPK:
++        t, k = tid // TOPK, tid % TOPK
++        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * LOCAL
++        if (le >= 0) & (le < LOCAL):
++            r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
++            fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
++    gpu.barrier()
++    for part in range_constexpr(2):
++        rgd = bid + BLOCKS * part
++        if tid < (ROWS // 2) * s:
++            t, rp = tid // (ROWS // 2), tid % (ROWS // 2)
++            acc = [fx.Float32(0.0), fx.Float32(0.0)]
++            for k in range_constexpr(TOPK):
++                le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * LOCAL
++                loc = (le >= 0) & (le < LOCAL)
++                lec = fx.min(fx.max(le, 0), LOCAL - 1)
++                u = fx.ptr_load(rt["flag"] + lec)
++                r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
++                wt = pick_weight(c, t, k)
++                for d in range_constexpr(2):
++                    row = 2 * rp + d
++                    y = fx.ptr_load(c["y_lds"] + (((u * 2 + part) * ROWS + row) * MAXT + t))
++                    sc = fx.Float32(
++                        bo.buffer_load(
++                            rsrc(a["enorm"], LOCAL * H * 4), lec * H + rgd * ROWS + row, vec_width=1, dtype=T.f32
++                        )
++                    )
++                    term = bf16_round(y * r * sc) * wt
++                    acc[d] = loc.select(acc[d] + term, acc[d])
++            v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
++            AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
++    gpu.barrier()
++
+diff --git a/vllm/models/ergo/amd/mono/stages/gemv.py b/vllm/models/ergo/amd/mono/stages/gemv.py
+new file mode 100644
+index 0000000000..533eb87b26
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/gemv.py
+@@ -0,0 +1,163 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from vllm-project/vllm#67421 at 28f094565b (Apache-2.0):
++# vllm/models/qwen3_5/amd/specialized_decode/mono/stages/gemv.py
++"""bf16 GEMV pieces the kernels share: 16 weight rows a task against up
++to 16 token rows in LDS, one `mfma_f32_16x16x32_bf16` per 32 K.
++
++K is walked in 128-wide chunks, wave w taking chunks w, w + 8, ...; a lane reads
++64 contiguous bytes of its row a chunk (4 dwordx4 at q 32 + g 8 elements: lane
++group g = lane / 16), and the token rows are read at the same K. The K order
++inside a chunk is a permutation both operands share, so the dot is unchanged.
++"""
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import gpu, range_constexpr
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono.base import THREADS, WAVES
++from vllm.models.ergo.amd.mono.ops import (
++    CM_DEV,
++    CM_NT,
++    mfma_bf16,
++    rsrc,
++    traced,
++)
++
++ROWS = 16
++KCH = 128
++LDS_PAD = 8  # bf16 a padded token row
++
++
++def chunks(k):
++    """A wave's K chunks for K = `k`: (count a wave, total)."""
++    n = k // KCH
++    return (n + WAVES - 1) // WAVES, n
++
++
++def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0):
++    """This wave's operands of weight rows `row0` .. + 16 (row-major, `ldk`
++    bf16 a row at `w`, K columns `k0` .. `k0 + k`): a list a chunk
++    (clamped into K: `mfmas` zeroes the extra)."""
++    per, n = chunks(k)
++    ldk = k if ldk is None else ldk
++    r_w = rsrc(w)
++    row = row0 + lane % ROWS
++    g = lane // ROWS
++    out = []
++    for i in range(per):
++        ch = fx.min(wave + WAVES * i, n - 1)
++        base = (row * ldk + k0 + ch * KCH + g * 8) // 2
++        out.append(
++            [
++                fx.Vector(
++                    bo.buffer_load(
++                        r_w,
++                        base + 16 * q,
++                        vec_width=4,
++                        dtype=T.i32,
++                        cache_modifier=CM_NT if nt else 0,
++                    )
++                )
++                for q in range(4)
++            ]
++        )
++    return out
++
++
++def mfmas(lane, wave, xl, xrow, k, s, ops):
++    """`loads`' operands against token rows 0 .. s - 1 of the LDS rows `xl`
++    (`xrow` bf16 a row) -> this wave's 16x16 accumulator."""
++    per, n = chunks(k)
++    g = lane // ROWS
++    t = fx.min(lane % ROWS, s - 1)
++    acc = fx.Vector.filled(4, 0.0, fx.Float32)
++    for i in range_constexpr(per):
++        ch = wave + WAVES * i
++        live = ch < n
++        kk = fx.min(ch, n - 1) * KCH + g * 8
++        for q in range_constexpr(4):
++            xb = fx.Vector(
++                fx.ptr_load(
++                    xl + (t * xrow + kk + 32 * q) // 2,
++                    result_type=fx.Vector.make_type(4, fx.Int32),
++                )
++            )
++            if const_live(per, n):
++                xb = fx.Vector.from_elements(
++                    [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
++                )
++            acc = mfma_bf16(
++                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
++            )
++    return acc
++
++
++def const_live(per, n):
++    """Whether some wave's last chunk is past K (its MFMA must add zero)."""
++    return per * WAVES != n
++
++
++@traced
++def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0):
++    """Columns k0 .. k0 + k of token rows 0 .. s - 1 of the bf16 [s, ldk] at
++    `src` -> LDS (`xrow` a row), 16 B a lane."""
++    ldk = k if ldk is None else ldk
++    words = s * k // 8
++    for i in range_constexpr((words + THREADS - 1) // THREADS):
++        e = fx.min(tid + THREADS * i, words - 1)
++        t = e // (k // 8)
++        kk = e % (k // 8) * 8
++        v = fx.Vector(
++            bo.buffer_load(
++                rsrc(src),
++                (t * ldk + k0 + kk) // 2,
++                vec_width=4,
++                dtype=T.i32,
++                cache_modifier=cm,
++            )
++        )
++        if tid + THREADS * i < words:
++            fx.ptr_store(v, xl + (t * xrow + kk) // 2)
++    gpu.barrier()
++
++
++def mfmas_global(lane, wave, x, ldk, k0, k, s, ops):
++    """`mfmas` with the token rows read from global memory at device scope
++    (bf16 `[s, ldk]` at `x`, columns k0 .. k0 + k): rows another CTA of the
++    launch wrote. A wave reads only its own chunks, so the rows pass no LDS."""
++    per, n = chunks(k)
++    g = lane // ROWS
++    t = fx.min(lane % ROWS, s - 1)
++    r_x = rsrc(x)
++    acc = fx.Vector.filled(4, 0.0, fx.Float32)
++    xs = []
++    for i in range_constexpr(per):
++        kk = fx.min(wave + WAVES * i, n - 1) * KCH + g * 8
++        xs.append(
++            [
++                fx.Vector(
++                    bo.buffer_load(
++                        r_x,
++                        (t * ldk + k0 + kk + 32 * q) // 2,
++                        vec_width=4,
++                        dtype=T.i32,
++                        cache_modifier=CM_DEV,
++                    )
++                )
++                for q in range(4)
++            ]
++        )
++    for i in range_constexpr(per):
++        live = wave + WAVES * i < n
++        for q in range_constexpr(4):
++            xb = xs[i][q]
++            if const_live(per, n):
++                xb = fx.Vector.from_elements(
++                    [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
++                )
++            acc = mfma_bf16(
++                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
++            )
++    return acc
+diff --git a/vllm/models/ergo/amd/mono/stages/route.py b/vllm/models/ergo/amd/mono/stages/route.py
+new file mode 100644
+index 0000000000..2ac8f5f4c4
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/route.py
+@@ -0,0 +1,156 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The router and the route: the 256 fp32 logits (bf16 x . bf16 gate_kernel,
++fp32 accumulation, K split 4), then on every CTA the sigmoid top-8 with the
++score correction bias (the biased score picks, the unbiased scores weigh,
++renormalized and scaled by the routed scaling factor) and the union U of this
++rank's picked experts. Every rank computes the same logits from the same x,
++so every rank routes alike."""
++
++import flydsl.expr as fx
++from flydsl.expr import gpu, range_constexpr
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import THREADS, WAVES, block_excl_scan, row_sum
++from vllm.models.ergo.amd.mono.ops import (
++    butterfly,
++    ld,
++    sigmoid,
++    traced,
++    uniform,
++    wave_max,
++)
++from vllm.models.ergo.amd.mono.stages import gemv
++
++E, TOPK, LOCAL = L.EXPERTS, L.TOPK, L.LOCAL
++H, ROWS = L.HIDDEN, L.ROWS
++R_PARTS = 4
++R_K = H // R_PARTS
++R_TASKS = E // ROWS * R_PARTS  # 64
++NEG = -3.0e38
++
++
++def router_loads(c, task):
++    """Router task (row group i, K part q): this wave's gate rows."""
++    i, q = task // R_PARTS, task % R_PARTS
++    return gemv.loads(
++        c["lane"], c["wave"], c["args"]["w_gate"], i * ROWS, R_K, ldk=H, k0=q * R_K
++    )
++
++
++@traced
++def stage_router(c, task, ops):
++    """Router task (i, q) on x's K part q (XBUF, device scope): parts q > 0
++    put fp32 partials to RPART; part 0 adds them in part order -> RLOG."""
++    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
++    i, q = task // R_PARTS, task % R_PARTS
++    acc = gemv.mfmas_global(lane, wave, c["xbuf"], H, q * R_K, R_K, s, ops)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    if q > 0:  # noqa: SIM102
++        if tid < ROWS * s:
++            r, t = tid % ROWS, tid // ROWS
++            c["put"](c["rpart"], ((i * R_PARTS + q) * s + t) * ROWS + r, row_sum(red, r, t))
++    if q == 0:  # noqa: SIM102
++        if tid < ROWS * s:
++            r, t = tid % ROWS, tid // ROWS
++            got = c["poll"](
++                [(c["rpart"], ((i * R_PARTS + qq) * s + t) * ROWS + r, 1) for qq in range(1, R_PARTS)]
++            )
++            v = row_sum(red, r, t)
++            for qq in range_constexpr(R_PARTS - 1):
++                v = v + got[qq][0].bitcast(fx.Float32)
++            c["put"](c["rlog"], t * E + i * ROWS + r, v)
++    gpu.barrier()
++
++
++@traced
++def local_route(c):
++    """Every CTA routes the step's tokens itself, a wave a token: the top-8
++    of the biased scores (the higher score first, the lower expert on a tie)
++    -> LDS route (`rt["route"]`: token t's experts at 2 TOPK t, its weights
++    after them)."""
++    s, lane, wave, rt = c["S"], c["lane"], c["wave"], c["rt"]
++    per = E // 64
++    bias = [ld(c["args"]["router_bias"], lane + 64 * i, fx.Float32) for i in range(per)]
++    for p in range_constexpr(-(-s // WAVES)):
++        t = wave + WAVES * p
++        if t < s:
++            got = c["poll"]([(c["rlog"], t * E + lane + 64 * i, 1) for i in range(per)])
++            sc, ch = [], []
++            for i in range_constexpr(per):
++                g = sigmoid(got[i][0].bitcast(fx.Float32))
++                sc.append(g)
++                ch.append(g + bias[i])
++            mine_e = fx.Int32(0)
++            mine_w = fx.Float32(0.0)
++            total = fx.Float32(0.0)
++            for j in range_constexpr(TOPK):
++                m = ch[0]
++                for i in range_constexpr(1, per):
++                    m = fx.max(m, ch[i])
++                m = wave_max(m)
++                # the lowest expert holding the max
++                cand = fx.Int32(E)
++                for i in range_constexpr(per - 1, -1, -1):
++                    cand = (ch[i] == m).select(fx.Int32(lane + 64 * i), cand)
++                e = butterfly(cand, (32, 16, 8, 4, 2, 1), fx.min)
++                g = fx.Float32(0.0)
++                for i in range_constexpr(per):
++                    hit = fx.Int32(lane + 64 * i) == e
++                    g = hit.select(sc[i], g)
++                    ch[i] = hit.select(fx.Float32(NEG), ch[i])
++                g = butterfly(g, (32, 16, 8, 4, 2, 1), fx.max)
++                total = total + g
++                sel = lane == j
++                mine_e = sel.select(e, mine_e)
++                mine_w = sel.select(g, mine_w)
++            w = mine_w / total * fx.Float32(L.ROUTED_SCALE)
++            if lane < TOPK:
++                fx.ptr_store(mine_e, rt["route"] + (t * 2 * TOPK + lane))
++                fx.ptr_store(w.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane))
++    gpu.barrier()
++
++
++@traced
++def load_union(c):
++    """The LDS route -> U, the union of this rank's picked experts in expert
++    order: `expert[slot]` (local id), `kof[slot][t]` (token t's pick index of
++    that expert, -1 if none). Returns |U|."""
++    s, tid, lane, wave, rt = c["S"], c["tid"], c["lane"], c["wave"], c["rt"]
++    off = c["rank"] * LOCAL
++    for i in range_constexpr((LOCAL * L.MAX_TOKENS + THREADS - 1) // THREADS):
++        j = tid + THREADS * i
++        if j < LOCAL * L.MAX_TOKENS:
++            fx.ptr_store(fx.Int32(-1), rt["kof"] + j)
++    if tid < LOCAL:
++        fx.ptr_store(fx.Int32(0), rt["flag"] + tid)
++    gpu.barrier()
++    if tid < s * TOPK:
++        le = fx.ptr_load(rt["route"] + ((tid // TOPK) * 2 * TOPK + tid % TOPK)) - off
++        if (le >= 0) & (le < LOCAL):
++            fx.ptr_store(fx.Int32(1), rt["flag"] + le)
++    gpu.barrier()
++    f = fx.Int32(0)
++    if tid < LOCAL:
++        f = fx.ptr_load(rt["flag"] + tid)
++    slot, tot = block_excl_scan(f, lane, wave, rt["scan"])
++    gpu.barrier()
++    if (tid < LOCAL) & (f == 1):
++        fx.ptr_store(slot, rt["flag"] + tid)
++        fx.ptr_store(fx.Int32(tid), rt["expert"] + slot)
++    gpu.barrier()
++    if tid < s * TOPK:
++        t, k = tid // TOPK, tid % TOPK
++        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - off
++        if (le >= 0) & (le < LOCAL):
++            sl = fx.ptr_load(rt["flag"] + le)
++            fx.ptr_store(fx.Int32(k), rt["kof"] + (sl * L.MAX_TOKENS + t))
++    gpu.barrier()
++    return uniform(tot)
++
++
++def pick_weight(c, t, k):
++    """Route (t, k)'s weight from the LDS route."""
++    return fx.ptr_load(c["rt"]["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
++
+diff --git a/vllm/models/ergo/amd/mono/stages/shared.py b/vllm/models/ergo/amd/mono/stages/shared.py
+new file mode 100644
+index 0000000000..8c5d55c751
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/shared.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The TP-sharded shared expert: `up` (this rank's 1024 rows, K 8192 in two
++halves) -> bf16, relu2 in fp32 -> bf16 HS, then `down` (8192 rows, K 1024)
++-> bf16 partial -> every rank's AR2. Its output norm runs after the
++all-reduce (`boundary.stage_ffn_boundary`)."""
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import gpu, range_constexpr
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import row_sum
++from vllm.models.ergo.amd.mono.ops import CM_DEV, bf16_pair, bf16_round, rsrc, traced
++from vllm.models.ergo.amd.mono.stages import allreduce as AR
++from vllm.models.ergo.amd.mono.stages import gemv
++
++H, SI, ROWS = L.HIDDEN, L.SI, L.ROWS
++UP_PARTS = 2
++UP_K = H // UP_PARTS
++UP_TASKS = SI // ROWS * UP_PARTS  # 128
++UP_GROUPS = SI // ROWS  # 64
++DOWN_TASKS = H // ROWS  # 512
++
++
++def up_loads(c, task):
++    rg, h = task // UP_PARTS, task % UP_PARTS
++    return gemv.loads(
++        c["lane"], c["wave"], c["args"]["w_su"], rg * ROWS, UP_K, ldk=H, k0=h * UP_K
++    )
++
++
++@traced
++def stage_up(c, task, ops):
++    """Up task (row group rg, K half h) on x (XBUF): half 1 puts fp32
++    partials to SPART; half 0 adds them, rounds to bf16 (the GEMM's output),
++    relu2 in fp32 -> bf16 HS, then HSF rg."""
++    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
++    rg, h = task // UP_PARTS, task % UP_PARTS
++    acc = gemv.mfmas_global(lane, wave, c["xbuf"], H, h * UP_K, UP_K, s, ops)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    if h > 0:  # noqa: SIM102
++        if tid < ROWS * s:
++            r, t = tid % ROWS, tid // ROWS
++            c["put"](c["spart"], (rg * s + t) * ROWS + r, row_sum(red, r, t))
++    if h == 0:
++        if tid < (ROWS // 2) * s:
++            rp, t = tid % (ROWS // 2), tid // (ROWS // 2)
++            got = c["poll"](
++                [(c["spart"], (rg * s + t) * ROWS + 2 * rp + d, 1) for d in range(2)]
++            )
++            vs = []
++            for d in range_constexpr(2):
++                v = bf16_round(row_sum(red, 2 * rp + d, t) + got[d][0].bitcast(fx.Float32))
++                v = fx.max(v, fx.Float32(0.0))
++                vs.append(v * v)
++            bo.buffer_store(
++                bf16_pair(vs[0], vs[1]).bitcast(fx.Int32),
++                rsrc(c["hs"]),
++                (t * SI + rg * ROWS + 2 * rp) // 2,
++                cache_modifier=CM_DEV,
++            )
++        c["publish"](c["hsf"], rg, 1, tid == 0)
++    gpu.barrier()
++
++
++def down_loads(c, rgd):
++    return gemv.loads(c["lane"], c["wave"], c["args"]["w_sd"], rgd * ROWS, SI)
++
++
++@traced
++def wait_hs(c):
++    if c["tid"] < UP_GROUPS:
++        c["poll"]([(c["hsf"], c["tid"], 1)])
++    gpu.barrier()
++
++
++@traced
++def stage_down(c, rgd, ops):
++    """Down rows 16 rgd .. on HS -> bf16 partials -> every rank's AR2."""
++    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
++    acc = gemv.mfmas_global(lane, wave, c["hs"], SI, 0, SI, s, ops)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    if tid < s * (ROWS // 2):
++        i, rp = tid // (ROWS // 2), tid % (ROWS // 2)
++        v0 = bf16_round(row_sum(red, 2 * rp, i))
++        v1 = bf16_round(row_sum(red, 2 * rp + 1, i))
++        AR.push(c, "ar2", i, rgd * ROWS + 2 * rp, [v0, v1])
++    gpu.barrier()
+diff --git a/vllm/models/ergo/nvidia/attention.py b/vllm/models/ergo/nvidia/attention.py
+index 7107bf8556..1b27889212 100644
+--- a/vllm/models/ergo/nvidia/attention.py
++++ b/vllm/models/ergo/nvidia/attention.py
+@@ -86,6 +86,11 @@ class ErgoAttention(nn.Module):
+         )
+ 
+     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++        output, _ = self.wo(self.core(positions, x))
++        return output
++
++    def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++        """The attention output before `wo` (its input)."""
+         qkv, _ = self.wqkv(x)
+         rope = self.rotary_emb
+         ops.fused_qk_norm_rope(
+@@ -102,5 +107,4 @@ class ErgoAttention(nn.Module):
+             None if rope is None else positions,
+         )
+         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+-        output, _ = self.wo(self.attn(q, k, v))
+-        return output
++        return self.attn(q, k, v)
+diff --git a/vllm/models/ergo/nvidia/model.py b/vllm/models/ergo/nvidia/model.py
+index 116231b16e..2775fdb9f8 100644
+--- a/vllm/models/ergo/nvidia/model.py
++++ b/vllm/models/ergo/nvidia/model.py
+@@ -162,6 +162,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
+         self.norm = RMSNorm(
+             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
+         )
++        # `--monokernel` on ROCm: built after loading (`amd.mono.runtime`)
++        self.mono = None
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+@@ -217,6 +219,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+         super().__init__()
+         config: ErgoConfig = vllm_config.model_config.hf_config
+         self.config = config
++        self.use_mono = vllm_config.kernel_config.monokernel
++        if self.use_mono:
++            from ..amd.mono.runtime import config_refusals
++
++            if reasons := config_refusals(vllm_config):
++                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
+         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+         self.lm_head = ParallelLMHead(
+             config.vocab_size,
+@@ -255,8 +263,20 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
++        mono = self.model.mono
++        if mono is not None and mono.serves(positions.shape[0]):
++            return mono.forward(input_ids, positions, inputs_embeds)
+         return self.model(input_ids, positions, inputs_embeds)
+ 
++    def get_model_state_cls(self):
++        if self.use_mono:
++            from ..amd.mono.runtime import ErgoMonoModelState
++
++            return ErgoMonoModelState
++        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++
++        return DefaultModelState
++
+     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+-- 
+2.50.1 (Apple Git-155)
+

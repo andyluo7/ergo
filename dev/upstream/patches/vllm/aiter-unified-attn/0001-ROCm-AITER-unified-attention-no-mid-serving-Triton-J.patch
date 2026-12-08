@@ -1,0 +1,370 @@
+From ff076825e65a4aba7a8f2106f048e2d5b96207ee Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Tue, 8 Dec 2026 11:53:18 +1100
+Subject: [PATCH 1/2] [ROCm] AITER unified attention: no mid-serving Triton JIT
+
+- Warm AITER unified attention over a grid of batches (sequences, query and
+  key lengths) on a scratch cache laid out like each layer type's, so that
+  long-context traffic stops compiling split-KV variants while serving.
+- reshape_and_cache_kernel_flash: no alignment specialization on the slot
+  mapping (the DSpark drafter passes mid-buffer slices).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/model_executor/warmup/kernel_warmup.py   |   6 +
+ .../warmup/rocm_aiter_unified_attn_warmup.py  | 189 ++++++++++++++++++
+ .../backends/rocm_aiter_unified_attn.py       |  92 ++++++---
+ .../ops/triton_reshape_and_cache_flash.py     |   5 +-
+ 4 files changed, 262 insertions(+), 30 deletions(-)
+ create mode 100644 vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py
+
+diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
+index 4c23fa8cc6..0ddd386369 100644
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -354,6 +354,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
+         )
+ 
+         rocm_segmented_attn_autotune_warmup(worker)
++        if enable_jit_warmup:
++            from vllm.model_executor.warmup.rocm_aiter_unified_attn_warmup import (
++                rocm_aiter_unified_attn_warmup,
++            )
++
++            rocm_aiter_unified_attn_warmup(worker)
+         _rocm_aiter_gemm_warmup(worker)
+         if worker.vllm_config.model_config.hf_text_config.model_type == (
+             "muse_spark_text"
+diff --git a/vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py b/vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py
+new file mode 100644
+index 0000000000..67f31081e4
+--- /dev/null
++++ b/vllm/model_executor/warmup/rocm_aiter_unified_attn_warmup.py
+@@ -0,0 +1,189 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Compile AITER unified attention's launch variants before serving.
++
++AITER picks the split count, tile and warp count of its unified attention from
++the batch (sequences, query tokens, longest query and key lengths), and each
++pick is a separate Triton compile. The startup steps reach few of them: short
++sequences, and decode graphs captured at one key length. Long-context traffic
++reaches the rest while serving, each compile stalling every rank for about a
++second. This runs each attention layer type over a grid of batches instead,
++on a scratch cache laid out like the layer's (the kernels specialize on its
++strides, and on whether it spans more than 2 GiB), with every block-table entry
++on block 0 so that any key length fits.
++"""
++
++from __future__ import annotations
++
++import itertools
++import time
++from typing import TYPE_CHECKING
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.platforms import current_platform
++from vllm.utils.math_utils import cdiv
++
++if TYPE_CHECKING:
++    from vllm.v1.worker.gpu_worker import Worker
++
++logger = init_logger(__name__)
++
++# Scratch cache bytes: above 2 GiB, as a serving-size cache is.
++_SCRATCH_BYTES = (2 << 30) + (64 << 20)
++# The gfx950 kernel reads block-table entries past a sequence's last block.
++# Serving only gets there with a sequence at max_model_len in the last row;
++# the warmup batches do it on purpose, so its table has a spare row and spare
++# columns (without them, 8 sequences of 1M keys fault the server).
++_TABLE_PAD = 64
++# Upper bound on query tokens x key length of one warmup launch beyond short
++# keys; past it, prefill launches pick their variant by query length alone.
++_MAX_WORK = 1 << 32
++
++
++def _pow2_range(lo: int, hi: int) -> list[int]:
++    values = []
++    v = lo
++    while v < hi:
++        values.append(v)
++        v *= 2
++    return values + [hi]
++
++
++def _seq_counts(max_num_seqs: int) -> list[int]:
++    counts = set()
++    n = 1
++    while n <= max_num_seqs:
++        counts.update((n, min(max_num_seqs, n * 3 // 2)))
++        n *= 2
++    return sorted(counts | {max_num_seqs})
++
++
++def _batches(max_num_seqs, max_num_batched_tokens, max_model_len, decode_len):
++    """(query lengths, key length) of the warmup batches: one sequence with a
++    decode or prefill-chunk query, the rest decoding."""
++    query_lens = sorted(
++        {1, decode_len} | set(_pow2_range(16, max_num_batched_tokens))
++    )
++    key_lens = _pow2_range(16, max_model_len)
++    for num_seqs in _seq_counts(max_num_seqs):
++        for first in query_lens:
++            if first + (num_seqs - 1) * decode_len > max_num_batched_tokens:
++                continue
++            for key_len in key_lens:
++                if key_len < first or (key_len > 4096 and first * key_len > _MAX_WORK):
++                    continue
++                yield [first] + [decode_len] * (num_seqs - 1), key_len
++
++
++@torch.inference_mode()
++def _warm_layer(layer, batches, max_model_len, dtype, device) -> None:
++    impl = layer.impl
++    kv_cache = layer.kv_cache
++    block_bytes = kv_cache.stride(0) * kv_cache.element_size()
++    num_blocks = min(kv_cache.shape[0], cdiv(_SCRATCH_BYTES, block_bytes))
++    scratch = torch.empty_strided(
++        (num_blocks, *kv_cache.shape[1:]),
++        kv_cache.stride(),
++        dtype=kv_cache.dtype,
++        device=device,
++    ).zero_()
++    key_cache, value_cache = impl.attention_kv_views(scratch)
++    block_size = key_cache.shape[1]
++    q_dtype = impl.fp8_dtype if layer.query_quant is not None else dtype
++    max_seqs = max(len(q) for q, _ in batches)
++    max_tokens = max(sum(q) for q, _ in batches)
++    block_table = torch.zeros(
++        max_seqs + 1,
++        cdiv(max_model_len, block_size) + _TABLE_PAD,
++        dtype=torch.int32,
++        device=device,
++    )
++    query = torch.zeros(
++        max_tokens, impl.num_heads, impl.head_size, dtype=dtype, device=device
++    ).to(q_dtype)
++    output = torch.empty(
++        max_tokens, impl.num_heads, impl.head_size, dtype=dtype, device=device
++    )
++    for query_lens, key_len in batches:
++        num_seqs = len(query_lens)
++        num_tokens = sum(query_lens)
++        cu_seqlens_q = torch.tensor(
++            [0, *itertools.accumulate(query_lens)], dtype=torch.int32, device=device
++        )
++        seqused_k = torch.full((num_seqs,), key_len, dtype=torch.int32, device=device)
++        impl.causal_attention(
++            layer,
++            query[:num_tokens],
++            key_cache,
++            value_cache,
++            output[:num_tokens],
++            cu_seqlens_q,
++            max(query_lens),
++            seqused_k,
++            key_len,
++            block_table[:num_seqs],
++        )
++
++
++def rocm_aiter_unified_attn_warmup(worker: Worker) -> None:
++    """Compile AITER unified attention for the batches serving can reach."""
++    if not current_platform.is_rocm():
++        return
++    from vllm.v1.attention.backend import AttentionType
++    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
++        RocmAiterUnifiedAttentionImpl,
++    )
++
++    vllm_config = worker.vllm_config
++    layers = {}
++    for layer in vllm_config.compilation_config.static_forward_context.values():
++        impl = getattr(layer, "impl", None)
++        if (
++            not isinstance(impl, RocmAiterUnifiedAttentionImpl)
++            or impl.attn_type != AttentionType.DECODER
++            or impl.kv_sharing_target_layer_name is not None
++            or layer.kv_cache.numel() == 0
++        ):
++            continue
++        key = (
++            impl.sliding_window,
++            impl.num_heads,
++            impl.num_kv_heads,
++            impl.head_size,
++            impl.kv_cache_dtype,
++            layer.query_quant is not None,
++            impl.sinks is not None,
++            impl.alibi_slopes is not None,
++            bool(impl.logits_soft_cap),
++        )
++        layers.setdefault(key, layer)
++    if not layers:
++        return
++
++    scheduler_config = vllm_config.scheduler_config
++    spec_config = vllm_config.speculative_config
++    num_spec = spec_config.num_speculative_tokens if spec_config is not None else 0
++    model_config = vllm_config.model_config
++    batches = list(
++        _batches(
++            scheduler_config.max_num_seqs,
++            scheduler_config.max_num_batched_tokens,
++            model_config.max_model_len,
++            1 + num_spec,
++        )
++    )
++    start = time.perf_counter()
++    for layer in layers.values():
++        _warm_layer(
++            layer, batches, model_config.max_model_len, model_config.dtype, worker.device
++        )
++    torch.accelerator.synchronize()
++    logger.info(
++        "Warmed up AITER unified attention for %d layer types over %d batches "
++        "in %.1f s.",
++        len(layers),
++        len(batches),
++        time.perf_counter() - start,
++    )
+diff --git a/vllm/v1/attention/backends/rocm_aiter_unified_attn.py b/vllm/v1/attention/backends/rocm_aiter_unified_attn.py
+index 20a07045c2..d2bed3e423 100644
+--- a/vllm/v1/attention/backends/rocm_aiter_unified_attn.py
++++ b/vllm/v1/attention/backends/rocm_aiter_unified_attn.py
+@@ -233,6 +233,56 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
+         vc = value_cache.reshape(nb, nkv, bs // x, hd, x)
+         return kc, vc
+ 
++    def attention_kv_views(
++        self, kv_cache: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """The key and value caches as the attention kernels read them."""
++        key_cache, value_cache = self._split_kv_cache(kv_cache)
++        if is_quantized_kv_cache(self.kv_cache_dtype):
++            key_cache = key_cache.view(self.fp8_dtype)
++            value_cache = value_cache.view(self.fp8_dtype)
++        if self._use_shuffle_kv:
++            key_cache, value_cache = self._shuffle_kv_views(key_cache, value_cache)
++        return key_cache, value_cache
++
++    def causal_attention(
++        self,
++        layer: AttentionLayer,
++        query: torch.Tensor,
++        key_cache: torch.Tensor,
++        value_cache: torch.Tensor,
++        output: torch.Tensor,
++        cu_seqlens_q: torch.Tensor,
++        max_seqlen_q: int,
++        seqused_k: torch.Tensor,
++        max_seqlen_k: int,
++        block_table: torch.Tensor,
++        output_scale: torch.Tensor | None = None,
++    ) -> None:
++        """AITER's causal unified attention over `attention_kv_views`."""
++        self.unified_attention(
++            q=query,
++            k=key_cache,
++            v=value_cache,
++            out=output,
++            cu_seqlens_q=cu_seqlens_q,
++            max_seqlen_q=max_seqlen_q,
++            seqused_k=seqused_k,
++            max_seqlen_k=max_seqlen_k,
++            softmax_scale=self.scale,
++            causal=True,
++            alibi_slopes=self.alibi_slopes,
++            window_size=self.sliding_window,
++            block_table=block_table,
++            softcap=self.logits_soft_cap,
++            q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
++            k_descale=layer._k_scale,
++            v_descale=layer._v_scale,
++            sinks=self.sinks,
++            output_scale=output_scale,
++            shuffled_kv_cache=self._use_shuffle_kv,
++        )
++
+     def forward(
+         self,
+         layer: torch.nn.Module,
+@@ -298,16 +348,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
+                 layer,
+             )
+ 
+-        key_cache, value_cache = self._split_kv_cache(kv_cache)
++        key_cache, value_cache = self.attention_kv_views(kv_cache)
+ 
+         softmax_scale = self.scale
+-        if is_quantized_kv_cache(self.kv_cache_dtype):
+-            key_cache = key_cache.view(self.fp8_dtype)
+-            value_cache = value_cache.view(self.fp8_dtype)
+-
+-        if self._use_shuffle_kv:
+-            key_cache, value_cache = self._shuffle_kv_views(key_cache, value_cache)
+-
+         cu_seqlens_q = attn_metadata.query_start_loc
+         seqused_k = attn_metadata.seq_lens
+         max_seqlen_q = attn_metadata.max_query_len
+@@ -315,27 +358,18 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
+         block_table = attn_metadata.block_table
+ 
+         if attn_metadata.causal:
+-            self.unified_attention(
+-                q=query[:num_actual_tokens],
+-                k=key_cache,
+-                v=value_cache,
+-                out=output[:num_actual_tokens],
+-                cu_seqlens_q=cu_seqlens_q,
+-                max_seqlen_q=max_seqlen_q,
+-                seqused_k=seqused_k,
+-                max_seqlen_k=max_seqlen_k,
+-                softmax_scale=softmax_scale,
+-                causal=True,
+-                alibi_slopes=self.alibi_slopes,
+-                window_size=self.sliding_window,
+-                block_table=block_table,
+-                softcap=self.logits_soft_cap,
+-                q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
+-                k_descale=layer._k_scale,
+-                v_descale=layer._v_scale,
+-                sinks=self.sinks,
+-                output_scale=output_scale,
+-                shuffled_kv_cache=self._use_shuffle_kv,
++            self.causal_attention(
++                layer,
++                query[:num_actual_tokens],
++                key_cache,
++                value_cache,
++                output[:num_actual_tokens],
++                cu_seqlens_q,
++                max_seqlen_q,
++                seqused_k,
++                max_seqlen_k,
++                block_table,
++                output_scale,
+             )
+         else:
+             # The aiter kernel is causal-only. Non-causal cross-attention
+diff --git a/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py b/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py
+index 5c9979d20d..aeb3e99230 100644
+--- a/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py
++++ b/vllm/v1/attention/ops/triton_reshape_and_cache_flash.py
+@@ -29,7 +29,10 @@ def _is_supported_kv_cache_dtype(kv_cache_dtype: str) -> bool:
+     return True
+ 
+ 
+-@triton.jit
++# The DFlash/DSpark drafter stores prefill context from mid-buffer slot-mapping
++# slices; alignment gains nothing on one scalar load per token and would add a
++# variant that compiles mid-serving.
++@triton.jit(do_not_specialize_on_alignment=["slot_mapping_ptr"])
+ def reshape_and_cache_kernel_flash(
+     key_ptr,  # [num_tokens, num_heads, head_size]
+     value_ptr,  # [num_tokens, num_heads, head_size]
+-- 
+2.50.1 (Apple Git-155)
+

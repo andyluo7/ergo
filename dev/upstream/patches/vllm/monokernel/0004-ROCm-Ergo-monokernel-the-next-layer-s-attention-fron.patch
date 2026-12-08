@@ -1,0 +1,553 @@
+From 20e8a7b2d16cca1893ecca3698aec0239655308a Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 9 Dec 2026 03:37:09 +1100
+Subject: [PATCH 4/4] [ROCm] Ergo monokernel: the next layer's attention front
+ in the launch
+
+The launch also runs the next layer's wqkv GEMV on its output (K split 2,
+on the CTAs the FFN boundary leaves idle, weights loaded before the wait),
+the per-head q / k RMSNorm and the interleaved RoPE of sliding-window
+layers, so the next layer's attention starts from q, k, v. The output is
+stored at device scope for the GEMV tasks on other XCDs.
+VLLM_ERGO_MONO_FRONT=0 keeps the stock front (A/B).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ tests/models/ergo/amd_mono/check_layer.py    |  56 ++++++++-
+ vllm/models/ergo/amd/mono/layer.py           |  78 ++++++++++++-
+ vllm/models/ergo/amd/mono/runtime.py         |  54 ++++++++-
+ vllm/models/ergo/amd/mono/stages/boundary.py |   6 +-
+ vllm/models/ergo/amd/mono/stages/front.py    | 113 +++++++++++++++++++
+ 5 files changed, 296 insertions(+), 11 deletions(-)
+ create mode 100644 vllm/models/ergo/amd/mono/stages/front.py
+
+diff --git a/tests/models/ergo/amd_mono/check_layer.py b/tests/models/ergo/amd_mono/check_layer.py
+index 6038bc090e..8dd22e7be6 100644
+--- a/tests/models/ergo/amd_mono/check_layer.py
++++ b/tests/models/ergo/amd_mono/check_layer.py
+@@ -106,6 +106,11 @@ def make_weights(hot=0):
+         "ffn_bc": torch.sigmoid(rnd(9, (H,))),
+         "ffn_rc": torch.sigmoid(rnd(10, (H,))),
+         "next_w": 1 + rnd(11, (H,), 0.1),
++        # the next layer's attention front
++        "w_qkv": rnd(900 + rank, (QKV, H), 0.02, BF),
++        "q_norm_w": 1 + rnd(12, (L.HEAD_DIM,), 0.1),
++        "k_norm_w": 1 + rnd(13, (L.HEAD_DIM,), 0.1),
++        "cos_sin": _cos_sin(),
+     }
+     w1 = rbytes(500 + rank, (LOCAL, I, H // 2))
+     w1s = rbytes(600 + rank, (LOCAL, I, H // 32), 119, 122)
+@@ -119,6 +124,35 @@ def make_weights(hot=0):
+     return w
+ 
+ 
++QKV = (L.HEADS + 2 * L.KV_HEADS) // TP * L.HEAD_DIM
++MAX_POS = 4096
++
++
++def _cos_sin():
++    d = L.HEAD_DIM
++    inv = 1.0 / (1e6 ** (torch.arange(0, d, 2, device=DEV, dtype=F32) / d))
++    f = torch.arange(MAX_POS, device=DEV, dtype=F32)[:, None] * inv[None]
++    return torch.cat([f.cos(), f.sin()], -1).contiguous()
++
++
++def front_reference(w, out, positions, rope):
++    """q, k, v of the next layer from the launch's own `out`
++    (`ops/attention.py`'s qk_norm_rope numerics)."""
++    d, qh = L.HEAD_DIM, L.HEADS // TP
++    qkv = (out.float() @ w["w_qkv"].float().t()).to(BF).float()
++    heads = qkv.view(-1, qh + 2, d)
++    qk = heads[:, : qh + 1]
++    wts = torch.stack([w["q_norm_w"]] * qh + [w["k_norm_w"]])
++    n = (qk * torch.rsqrt(qk.square().mean(-1, keepdim=True) + EPS) * wts).to(BF).float()
++    if rope:
++        cs = w["cos_sin"][positions]
++        c, sn = cs[:, None, : d // 2], cs[:, None, d // 2 :]
++        x0, x1 = n[..., 0::2], n[..., 1::2]
++        n = torch.stack([x0 * c - x1 * sn, x1 * c + x0 * sn], -1).flatten(-2)
++    n = n.to(BF)
++    return n[:, :qh].reshape(-1, qh * d), n[:, qh], heads[:, qh + 1].to(BF)
++
++
+ def make_inputs(s, seed):
+     return {"core": rnd(seed * 1000 + rank, (s, L.CORE), 1.0, BF),
+             "residual": rnd(seed * 1000 + 99, (s, H), 1.0)}  # fmt: skip
+@@ -200,6 +234,8 @@ def main():
+     ap.add_argument("--nostop", action="store_true", help="report failed waits")
+     ap.add_argument("--timeline", action="store_true", help="stage stamps (rank 0)")
+     ap.add_argument("--hot", type=int, default=0, help="experts favored by the router")
++    ap.add_argument("--front", action="store_true", help="the next attention front")
++    ap.add_argument("--rope", action="store_true", help="... of a sliding-window layer")
+     args = ap.parse_args()
+ 
+     group = dist.new_group(backend="gloo")
+@@ -229,13 +265,18 @@ def main():
+             tensors |= x
+             tensors["out"] = torch.zeros(s, H, dtype=BF, device=DEV)
+             tensors["res_out"] = torch.zeros(s, H, dtype=F32, device=DEV)
++            g = torch.Generator(device=DEV).manual_seed(s * 31 + step)
++            tensors["positions"] = torch.randint(0, MAX_POS, (s,), generator=g, device=DEV)
++            for n_, width in (("q_out", QKV - 2 * L.HEAD_DIM), ("k_out", L.HEAD_DIM),
++                              ("v_out", L.HEAD_DIM)):
++                tensors[n_] = torch.zeros(s, width, dtype=BF, device=DEV)
+             epoch[:1].add_(1)
+             torch.cuda.synchronize()
+             dist.barrier(group)
+             t0 = time.time()
+             K.run_layer(
+                 key, tensors, scratch=scratch, peers=peer.addresses, rank=rank,
+-                epoch=epoch, layer=0,
++                epoch=epoch, layer=0, front=args.front, rope=args.rope,
+             )  # fmt: skip
+             torch.cuda.synchronize()
+             if args.nostop:
+@@ -295,6 +336,14 @@ def main():
+                 c_res = cos(tensors["res_out"], ref["res_out"])
+                 msgs += [f"res_out {c_res:.6f}", f"out {c_out:.6f}"]
+                 ok &= c_res > 0.9999 and c_out > 0.999
++                if args.front:
++                    fq, fk, fv = front_reference(
++                        w, tensors["out"], tensors["positions"], args.rope
++                    )
++                    cq, ck, cv = (cos(tensors[n_], r_) for n_, r_ in
++                                  (("q_out", fq), ("k_out", fk), ("v_out", fv)))
++                    msgs += [f"q {cq:.6f} k {ck:.6f} v {cv:.6f}"]
++                    ok &= min(cq, ck, cv) > 0.9999
+             ok_all &= ok
+             log(f"s={s} step={step} " + " ".join(msgs) + (" ok" if ok else " FAIL"))
+         if args.bench:
+@@ -306,7 +355,8 @@ def main():
+                     epoch[:1].add_(1)
+                     K.run_layer(
+                         key, tensors, scratch=scratch, peers=peer.addresses,
+-                        rank=rank, epoch=epoch, layer=i % 64,
++                        rank=rank, epoch=epoch, layer=i % 64, front=args.front,
++                        rope=args.rope,
+                     )  # fmt: skip
+             for _ in range(2):
+                 torch.cuda.synchronize()
+@@ -323,7 +373,7 @@ def main():
+                 tl = scratch[off : off + n].view(torch.int64).view(K.BLOCKS, -1).cpu()
+                 t0 = tl[:, 0].min()
+                 meds = []
+-                for p in (4, 9, 12, 13, 15, 18, 16):
++                for p in (4, 9, 12, 13, 15, 18, 16, 20, 21):
+                     v = tl[:, p]
+                     v = v[v > 0]
+                     meds.append(f"{p}:{float((v - t0).float().median()) / 100:.1f}")
+diff --git a/vllm/models/ergo/amd/mono/layer.py b/vllm/models/ergo/amd/mono/layer.py
+index 0c88cac982..771794b4a4 100644
+--- a/vllm/models/ergo/amd/mono/layer.py
++++ b/vllm/models/ergo/amd/mono/layer.py
+@@ -48,6 +48,7 @@ from vllm.models.ergo.amd.mono.common.sync import (
+ from vllm.models.ergo.amd.mono.ops import ld_i32, ld_ptr64, uniform
+ from vllm.models.ergo.amd.mono.stages import boundary as B
+ from vllm.models.ergo.amd.mono.stages import experts as E
++from vllm.models.ergo.amd.mono.stages import front as F
+ from vllm.models.ergo.amd.mono.stages import gemv
+ from vllm.models.ergo.amd.mono.stages import route as R
+ from vllm.models.ergo.amd.mono.stages import shared as SH
+@@ -102,11 +103,21 @@ ABI = (
+     "next_w",
+     "out",
+     "res_out",
++    "w_qkv",
++    "q_norm_w",
++    "k_norm_w",
++    "cos_sin",
++    "positions",
++    "q_out",
++    "k_out",
++    "v_out",
+     "scratch",
+     "peers",
+     "rank",
+     "epoch",
+     "layer",
++    "front",
++    "rope",
+ )
+ 
+ 
+@@ -135,6 +146,9 @@ def scratch_layout(s: int) -> dict:
+             "ugf": L.LOCAL * E.UG_GROUPS,
+             "ssqe": picks * BLOCKS,
+             "rstd": picks,
++            "fpart": F.GROUPS * s * L.ROWS,
++            "fqkv": s * F.QKV_ROWS,
++            "outf": NRED,
+         }.items()
+     )
+     for name, nbytes in (
+@@ -153,7 +167,7 @@ def scratch_layout(s: int) -> dict:
+ 
+ MAILBOXES = (
+     "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
+-    "ugf", "ssqe", "rstd",
++    "ugf", "ssqe", "rstd", "fpart", "fqkv", "outf",
+ )  # fmt: skip
+ BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+ 
+@@ -278,11 +292,21 @@ def build_layer(key: LayerBuild):
+         next_w: Int64,
+         out: Int64,
+         res_out: Int64,
++        w_qkv: Int64,
++        q_norm_w: Int64,
++        k_norm_w: Int64,
++        cos_sin: Int64,
++        positions: Int64,
++        q_out: Int64,
++        k_out: Int64,
++        v_out: Int64,
+         scratch: Int64,
+         peers: Int64,
+         rank: Int32,
+         epoch: Int64,
+         layer: Int32,
++        front: Int32,
++        rope: Int32,
+     ):
+         _ = keyed
+         tid = fx.thread_idx.x
+@@ -359,6 +383,15 @@ def build_layer(key: LayerBuild):
+                     "next_w": next_w,
+                     "out": out,
+                     "res_out": res_out,
++                    "w_qkv": w_qkv,
++                    "q_norm_w": q_norm_w,
++                    "k_norm_w": k_norm_w,
++                    "cos_sin": cos_sin,
++                    "positions": positions,
++                    "q_out": q_out,
++                    "k_out": k_out,
++                    "v_out": v_out,
++                    "rope": rope,
+                 },
+             }
+             for region in MAILBOXES:
+@@ -427,6 +460,18 @@ def build_layer(key: LayerBuild):
+                 if bid < NRED:
+                     B.stage_ffn_boundary(c, bid)
+                     stamp(c, 16)
++                # ---- the next layer's attention front (`front` != 0)
++                if front != 0:
++                    if bid < NRED:
++                        c["publish"](c["outf"], bid, 1, tid == 0)
++                    if (bid >= F.F0) & (bid < F.N0):
++                        fops = F.loads(c, bid - F.F0)
++                        F.wait_out(c)
++                        F.stage_gemv(c, bid - F.F0, fops)
++                        stamp(c, 20)
++                    if (bid >= F.N0) & (bid < F.N0 + F.HEADS):
++                        F.stage_head(c, bid - F.N0)
++                        stamp(c, 21)
+ 
+     @flyc.jit
+     def launch(
+@@ -453,11 +498,21 @@ def build_layer(key: LayerBuild):
+         next_w: Int64,
+         out: Int64,
+         res_out: Int64,
++        w_qkv: Int64,
++        q_norm_w: Int64,
++        k_norm_w: Int64,
++        cos_sin: Int64,
++        positions: Int64,
++        q_out: Int64,
++        k_out: Int64,
++        v_out: Int64,
+         scratch: Int64,
+         peers: Int64,
+         rank: Int32,
+         epoch: Int64,
+         layer: Int32,
++        front: Int32,
++        rope: Int32,
+         stream: fx.Stream = _STREAM,
+     ):
+         _ = keyed
+@@ -485,20 +540,35 @@ def build_layer(key: LayerBuild):
+             next_w,
+             out,
+             res_out,
++            w_qkv,
++            q_norm_w,
++            k_norm_w,
++            cos_sin,
++            positions,
++            q_out,
++            k_out,
++            v_out,
+             scratch,
+             peers,
+             rank,
+             epoch,
+             layer,
++            front,
++            rope,
+         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+ 
+     _BUILT[key] = launch
+     return launch
+ 
+ 
+-def run_layer(key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer):
++def run_layer(
++    key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
++    front=False, rope=False,
++):  # fmt: skip
+     """One launch: `tensors` maps every tensor name of `ABI` to its tensor
+-    (vLLM's weights in place)."""
++    (vLLM's weights in place). `front`: also the next layer's q, k, v (its
++    `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
++    sliding-window next layer."""
+     vals = {n: t.data_ptr() for n, t in tensors.items()}
+     vals |= {
+         "scratch": scratch.data_ptr(),
+@@ -506,6 +576,8 @@ def run_layer(key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, la
+         "rank": rank,
+         "epoch": epoch.data_ptr(),
+         "layer": layer,
++        "front": int(front),
++        "rope": int(rope),
+     }
+     missing = set(ABI) - set(vals)
+     L.need(not missing, f"missing launch arguments {sorted(missing)}")
+diff --git a/vllm/models/ergo/amd/mono/runtime.py b/vllm/models/ergo/amd/mono/runtime.py
+index cd90fa443b..be57a97435 100644
+--- a/vllm/models/ergo/amd/mono/runtime.py
++++ b/vllm/models/ergo/amd/mono/runtime.py
+@@ -24,6 +24,8 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+ logger = init_logger(__name__)
+ 
+ DEADLINE_S = 20.0
++FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
++             "v_out")  # fmt: skip
+ 
+ 
+ def config_refusals(vllm_config) -> list[str]:
+@@ -78,6 +80,17 @@ def _layer_tensors(layer, next_norm) -> dict:
+     }
+ 
+ 
++def _front_tensors(attention, cos_sin) -> dict:
++    """The launch's weights of the next layer's attention front."""
++    rope = attention.rotary_emb
++    return {
++        "w_qkv": attention.wqkv.weight,
++        "q_norm_w": attention.q_norm.weight,
++        "k_norm_w": attention.k_norm.weight,
++        "cos_sin": cos_sin if rope is None else rope.cos_sin_cache,
++    }
++
++
+ def _weight_refusals(model) -> list[str]:
+     from vllm.models.ergo.nvidia.moe import ErgoMoE
+ 
+@@ -168,6 +181,23 @@ class ErgoMono:
+             for i, layer in enumerate(model.layers)
+             if isinstance(layer.feed_forward, ErgoMoE)
+         }
++        # the next layer's q, k, v from the launch when that layer is a launch
++        # too (`VLLM_ERGO_MONO_FRONT=0`: its stock front)
++        import os
++
++        cos_sin = next(
++            ly.attention.rotary_emb.cos_sin_cache
++            for ly in model.layers
++            if ly.attention.rotary_emb is not None
++        )
++        self.front = {
++            i: (
++                _front_tensors(model.layers[i + 1].attention, cos_sin),
++                model.layers[i + 1].attention.rotary_emb is not None,
++            )
++            for i in self.tensors
++            if i + 1 in self.tensors and os.environ.get("VLLM_ERGO_MONO_FRONT", "1") == "1"
++        }
+         for key in self.keys.values():
+             build_layer(key)
+         logger.info_once(
+@@ -202,6 +232,7 @@ class ErgoMono:
+         hidden = model.layers[0].attention_norm(residual).to(self.dtype)
+         aux = []
+         n = len(model.layers)
++        qkv = None  # this layer's q, k, v from the previous launch
+         for i, layer in enumerate(model.layers):
+             if i in model.aux_hidden_state_layers:
+                 aux.append(residual.to(self.dtype))
+@@ -209,15 +240,30 @@ class ErgoMono:
+                 nxt = model.layers[i + 1].attention_norm if i + 1 < n else model.norm
+                 residual, hidden = layer(positions, residual, hidden, nxt)
+                 continue
+-            core = layer.attention.core(positions, hidden)
++            if qkv is None:
++                core = layer.attention.core(positions, hidden)
++            else:
++                core = layer.attention.attn(*qkv)
+             out = torch.empty(s, residual.shape[1], dtype=self.dtype, device=residual.device)
+             res_out = torch.empty_like(residual)
++            front, rope = self.front.get(i, (None, False))
++            if front is not None:
++                d = layer.attention.head_dim
++                qkv = tuple(
++                    torch.empty(s, w, dtype=self.dtype, device=residual.device)
++                    for w in (layer.attention.q_size, d, d)
++                )
++                ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
++                      "v_out": qkv[2]}  # fmt: skip
++            else:
++                qkv = None
++                ft = {n_: out for n_ in FRONT_ABI}  # unread
+             run_layer(
+                 self.keys[s],
+-                {**self.tensors[i], "core": core, "residual": residual, "out": out,
+-                 "res_out": res_out},
++                {**self.tensors[i], **ft, "core": core, "residual": residual,
++                 "out": out, "res_out": res_out},
+                 scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
+-                epoch=self.epoch, layer=i,
++                epoch=self.epoch, layer=i, front=front is not None, rope=rope,
+             )  # fmt: skip
+             residual, hidden = res_out, out
+         return (hidden, aux) if aux else hidden
+diff --git a/vllm/models/ergo/amd/mono/stages/boundary.py b/vllm/models/ergo/amd/mono/stages/boundary.py
+index 0c3fb985fb..7174ef9996 100644
+--- a/vllm/models/ergo/amd/mono/stages/boundary.py
++++ b/vllm/models/ergo/amd/mono/stages/boundary.py
+@@ -352,6 +352,10 @@ def stage_ffn_boundary(c, j):
+                 rsrc(a["res_out"]),
+                 t * H + col,
+             )
++            # device scope: the attention front's tasks read it (`stages.front`)
+             bo.buffer_store(
+-                _pair(z0 * r5 * nw0, z1 * r5 * nw1), rsrc(a["out"]), (t * H + col) // 2
++                _pair(z0 * r5 * nw0, z1 * r5 * nw1),
++                rsrc(a["out"]),
++                (t * H + col) // 2,
++                cache_modifier=CM_DEV,
+             )
+diff --git a/vllm/models/ergo/amd/mono/stages/front.py b/vllm/models/ergo/amd/mono/stages/front.py
+new file mode 100644
+index 0000000000..0a0854f497
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/front.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The next layer's attention front at the end of the launch: its wqkv GEMV on
++`out` (bf16, fp32 accumulation, K split 2, on the front tasks), then a task a
++head: the per-head q / k RMSNorm and, on sliding-window layers, the
++interleaved RoPE, in fp32 with `ops/attention.py`'s roundings -> `q_out`,
++`k_out`, `v_out`, the next attention's inputs.
++
++    gemv   (CTAs F0 .. N0 - 1): 16 qkv rows x K half; half 1 puts its fp32
++           partials (FPART), half 0 adds them, rounds to bf16 -> FQKV
++    heads  (CTAs N0 ..): a wave a token, two elements a lane (an interleaved
++           RoPE pair) -> the outputs
++"""
++
++import flydsl.expr as fx
++from flydsl.expr import gpu, range_constexpr
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import WAVES, row_sum
++from vllm.models.ergo.amd.mono.ops import (
++    bf16_pair,
++    bf16_round,
++    hw_rsq,
++    ld,
++    st,
++    traced,
++    wave_sum,
++)
++from vllm.models.ergo.amd.mono.stages import gemv
++
++H, ROWS, D = L.HIDDEN, L.ROWS, L.HEAD_DIM
++QH = L.HEADS // L.TP  # 8 q heads a rank
++KVH = L.KV_HEADS // L.TP  # 1 kv head a rank
++QKV_ROWS = (QH + 2 * KVH) * D  # 1280
++GROUPS = QKV_ROWS // ROWS  # 80
++PARTS = 2
++PART_K = H // PARTS
++TASKS = GROUPS * PARTS  # 160
++HEADS = QH + 2 * KVH  # 10: q heads, k, v
++F0 = L.NRED  # the GEMV tasks' CTAs: 64 .. 223
++N0 = F0 + TASKS  # the head tasks' CTAs: 224 .. 233
++
++
++def f32_of(w):
++    return fx.Int32(w).bitcast(fx.Float32)
++
++
++def loads(c, task):
++    """GEMV task (row group g, K half q): this wave's wqkv rows."""
++    g, q = task // PARTS, task % PARTS
++    return gemv.loads(
++        c["lane"], c["wave"], c["args"]["w_qkv"], g * ROWS, PART_K, ldk=H, k0=q * PART_K
++    )
++
++
++@traced
++def wait_out(c):
++    """Every boundary task's OUTF: `out` is complete."""
++    if c["tid"] < L.NRED:
++        c["poll"]([(c["outf"], c["tid"], 1)])
++    gpu.barrier()
++
++
++@traced
++def stage_gemv(c, task, ops):
++    """GEMV task (g, q) on `out`'s K half q (device scope)."""
++    s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
++    g, q = task // PARTS, task % PARTS
++    acc = gemv.mfmas_global(lane, wave, c["args"]["out"], H, q * PART_K, PART_K, s, ops)
++    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
++    gpu.barrier()
++    if tid < ROWS * s:
++        r, t = tid % ROWS, tid // ROWS
++        v = row_sum(red, r, t)
++        if q == 1:
++            c["put"](c["fpart"], (g * s + t) * ROWS + r, v)
++        if q == 0:
++            got = c["poll"]([(c["fpart"], (g * s + t) * ROWS + r, 1)])
++            v = bf16_round(v + f32_of(got[0][0]))
++            c["put"](c["fqkv"], t * QKV_ROWS + g * ROWS + r, v)
++    gpu.barrier()
++
++
++@traced
++def stage_head(c, h):
++    """Head task h (q heads, then k, then v) over every token."""
++    s, lane, wave = c["S"], c["lane"], c["wave"]
++    a = c["args"]
++    is_q, is_k = h < QH, h == QH
++    w = is_q.select(a["q_norm_w"], a["k_norm_w"])
++    w0, w1 = (v for v in ld(w, 2 * lane, fx.Float32, 2))
++    rope = fx.Int32(a["rope"]) != 0
++    for p in range_constexpr(-(-s // WAVES)):
++        t = wave + WAVES * p
++        if t < s:
++            got = c["poll"]([(c["fqkv"], t * QKV_ROWS + h * D + 2 * lane, 2)])
++            x0, x1 = f32_of(got[0][0]), f32_of(got[0][1])
++            r = hw_rsq(wave_sum(x0 * x0 + x1 * x1) * fx.Float32(1.0 / D) + fx.Float32(c["eps"]))
++            n0, n1 = bf16_round(x0 * r * w0), bf16_round(x1 * r * w1)
++            pos = ld(a["positions"], 2 * t, fx.Int32)
++            cs = ld(a["cos_sin"], pos * D + lane, fx.Float32)
++            sn = ld(a["cos_sin"], pos * D + D // 2 + lane, fx.Float32)
++            cs, sn = rope.select(cs, fx.Float32(1.0)), rope.select(sn, fx.Float32(0.0))
++            y0, y1 = n0 * cs - n1 * sn, n1 * cs + n0 * sn
++            # v: the GEMV's bf16 values as they are
++            y0, y1 = (is_q | is_k).select(y0, x0), (is_q | is_k).select(y1, x1)
++            pair = bf16_pair(y0, y1).bitcast(fx.Int32)
++            if is_q:
++                st(a["q_out"], ((t * QH + h) * D + 2 * lane) // 2, pair)
++            if is_k:
++                st(a["k_out"], (t * D + 2 * lane) // 2, pair)
++            if ~(is_q | is_k):
++                st(a["v_out"], (t * D + 2 * lane) // 2, pair)
+-- 
+2.50.1 (Apple Git-155)
+

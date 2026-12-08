@@ -1,0 +1,61 @@
+From 7f6a2515f229bdd7a212c7334cf48bd033421dcb Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 9 Dec 2026 03:09:10 +1100
+Subject: [PATCH 3/4] [ROCm] Ergo monokernel: expert offset from the
+ amd_kernels experts route
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/models/ergo/amd/mono/runtime.py | 20 ++++++++++++++------
+ 1 file changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/models/ergo/amd/mono/runtime.py b/vllm/models/ergo/amd/mono/runtime.py
+index b5b726ad93..cd90fa443b 100644
+--- a/vllm/models/ergo/amd/mono/runtime.py
++++ b/vllm/models/ergo/amd/mono/runtime.py
+@@ -81,6 +81,7 @@ def _layer_tensors(layer, next_norm) -> dict:
+ def _weight_refusals(model) -> list[str]:
+     from vllm.models.ergo.nvidia.moe import ErgoMoE
+ 
++    from ..akr_experts import contiguous_expert_offset
+     from . import layout as L
+ 
+     reasons = []
+@@ -89,7 +90,7 @@ def _weight_refusals(model) -> list[str]:
+         moe = layer.feed_forward
+         if not isinstance(moe, ErgoMoE):
+             continue
+-        if moe._expert_offset != rank * L.LOCAL:
++        if contiguous_expert_offset(moe) != rank * L.LOCAL:
+             reasons.append(f"layer {i}: experts not contiguous by rank")
+         try:
+             t = _layer_tensors(layer, model.norm)
+@@ -118,13 +119,20 @@ class ErgoMono:
+     epoch), a scratch buffer a width and every MoE layer's tensors."""
+ 
+     def __init__(self, model, vllm_config) -> None:
++        from vllm.models.ergo.nvidia.moe import ErgoMoE
++
++        from . import layout as L
+         from .common import guard
+         from .common.peer import PeerBuffer
+-        from .layer import BLOCKS, LayerBuild, arm_peer_regions, build_layer
+-        from .layer import peer_buffer_bytes
+-        from .layer import scratch_bytes, scratch_layout
+-        from . import layout as L
+-        from vllm.models.ergo.nvidia.moe import ErgoMoE
++        from .layer import (
++            BLOCKS,
++            LayerBuild,
++            arm_peer_regions,
++            build_layer,
++            peer_buffer_bytes,
++            scratch_bytes,
++            scratch_layout,
++        )
+ 
+         reasons = _weight_refusals(model)
+         if not tp_agree(not reasons):
+-- 
+2.50.1 (Apple Git-155)
+

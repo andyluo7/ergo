@@ -6,11 +6,23 @@ Duplicate check (vLLM AGENTS.md: no duplicate PRs) changed the plan:
 |---|---|---|---|
 | amd-kernels all-reduce + Ergo boundary (4/8 ranks) + op entry | `andyluo7/amd-kernels:pr-ergo-allreduce-boundary` | none | opened: Inferact/amd-kernels#42 |
 | amd-kernels #30 / #31 | pushed (op entries, entry tests, README) | - | done: op-entry section added to both bodies |
-| PR-A Triton split-K for draft blocks | `ergo/triton-draft-splitk` | vllm#61760 (same change) | no PR; comment `comment_61760_prA.md` |
-| PR-B AITER unified attention JIT warmup + FP8 long prefill | `ergo/aiter-unified-attn` | vllm#49170 (warmup) | comment `comment_49170_warmup.md`; FP8 long prefill (+1.3 % c64) held |
+| PR-A Triton split-K for draft blocks | `ergo/triton-draft-splitk` | vllm#61760 (same change) | no PR; commented: vllm#61760 issuecomment-7528438415 |
+| PR-B AITER unified attention JIT warmup + FP8 long prefill | `ergo/aiter-unified-attn` | vllm#49170 (warmup) | commented: vllm#49170 issuecomment-7528443868; FP8 long prefill (+1.3 % c64) held |
 | PR-C prefill throttle knobs | `ergo/prefill-throttle-options` | - | held: core scheduler fields, mixed results (TTFT down, P90 interactivity down) |
-| PR-D Ergo ROCm MoE stack + amd_kernels routes | `ergo/rocm-moe` | haic0 #71245 / #71955 / #71956 / #71957 | no competing PR; offer the deltas on top of #71245 (routes in place of `VLLM_ROCM_ERGO_FUSED_EP`, TP4/TP8 fused boundary + shared-expert stream, torch.compile on ROCm, MXFP8 mid-size calls, prefill-size experts) |
-| PR-E DBO all-reduce-overlap with EP on one DP rank | `ergo/dbo-tp-ep` | vllm#72854 (new tp-ep-overlap schedule, 23 files) | PR body `prE_dbo_tp_ep.md` explains the difference; or post it as a comment on #72854 |
+| PR-D Ergo ROCm MoE stack + amd_kernels routes | `ergo/rocm-moe` | haic0 #71245 / #71955 / #71956 / #71957 | no competing PR; message sent to haic0 (`message_haic0.md`): routes in #71956 or a follow-up, then the deltas on top of #71245 (routes in place of `VLLM_ROCM_ERGO_FUSED_EP`, TP4/TP8 fused boundary + shared-expert stream, torch.compile on ROCm, MXFP8 mid-size calls, prefill-size experts) |
+| PR-E DBO all-reduce-overlap with EP on one DP rank | `ergo/dbo-tp-ep` | vllm#72854 (new tp-ep-overlap schedule, 23 files) | commented with TP8 + TP4 data (`comment_72854_dbo.md`, vllm#72854 issuecomment-7528803491); PR body `prE_dbo_tp_ep.md` kept if they want it separate |
+
+## Patches
+
+`patches/vllm/<branch>/` (`git format-patch origin/main..ergo/<branch>`, vLLM main `f656ef94f`; `monokernel/` on top of
+`rocm-all`) and `patches/amd-kernels/<branch>.diff` (vs Inferact/amd-kernels main), so the work does not depend on the
+fork branches. Apply with `git am patches/vllm/<branch>/*.patch` on `f656ef94f`.
+
+## Remaining
+
+- haic0's answer: routes in #71956 or our follow-up; then rebase `rocm-moe`'s deltas onto #71245's `common/` layout.
+- #72854's answer: keep `ergo/dbo-tp-ep` as a separate PR (`prE_dbo_tp_ep.md`) or fold into their schedule.
+- After #61760 lands: the gfx950 64-segment rule from `ergo/triton-draft-splitk` as a follow-up.
 
 ## Commands (run as andyluo7)
 

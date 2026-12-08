@@ -1,0 +1,176 @@
+From bb39eb897db9399b461089a9ee2be4f3744e328d Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Tue, 8 Dec 2026 11:53:57 +1100
+Subject: [PATCH] [Scheduler] Prefill schedule interval: min decodes and free
+ tokens
+
+Two knobs for `prefill_schedule_interval`, which defers prefill compute to
+every N-th step while requests decode:
+
+- `--prefill-schedule-min-decodes N` (default 1, today's behaviour): defer
+  only on steps with at least N decoding requests. Below it, prefill runs on
+  every step, since a step of few decodes loses little to a prefill.
+- `--prefill-schedule-free-tokens T` (default 0): never defer a prefill with
+  at most T tokens left to compute after prefix caching. Agentic turns are
+  short appends to a cached prefix; they stall the decodes they share a step
+  with only briefly.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ tests/v1/core/test_scheduler.py | 34 +++++++++++++++++++++++++++++++++
+ vllm/config/scheduler.py        | 10 ++++++++++
+ vllm/engine/arg_utils.py        | 12 ++++++++++++
+ vllm/v1/core/sched/scheduler.py | 13 +++++++++++--
+ 4 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index a7215f2d2e..b9ccc06b11 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -1540,6 +1540,40 @@ def test_schedule_prefills_gating(has_running: bool):
+     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
+ 
+ 
++@pytest.mark.parametrize(
++    ("min_decodes", "free_tokens", "deferred"),
++    [(1, 0, True), (2, 0, False), (1, 8, False), (1, 7, True)],
++)
++def test_throttle_prefills_min_decodes_and_free_tokens(
++    min_decodes: int, free_tokens: int, deferred: bool
++):
++    """A throttled step defers prefill only with at least
++    `prefill_schedule_min_decodes` decodes running, and never a prefill with at
++    most `prefill_schedule_free_tokens` tokens left."""
++    scheduler = create_scheduler(max_num_seqs=16, max_num_batched_tokens=8192)
++    scheduler.scheduler_config.prefill_schedule_min_decodes = min_decodes
++    scheduler.scheduler_config.prefill_schedule_free_tokens = free_tokens
++    (running_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["run0"])
++    scheduler.add_request(running_req)
++    output = scheduler.schedule()
++    scheduler.update_from_output(
++        output,
++        ModelRunnerOutput(
++            req_ids=["run0"],
++            sampled_token_ids=[[0]],
++            logprobs=None,
++            prompt_logprobs_dict={},
++            pooler_output=[],
++        ),
++    )
++
++    (new_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["new0"])
++    scheduler.add_request(new_req)
++    output = scheduler.schedule(throttle_prefills=True)
++    assert "run0" in output.num_scheduled_tokens
++    assert ("new0" not in output.num_scheduled_tokens) == deferred
++
++
+ def _setup_cache_aware(num_tokens: int = 48, **kwargs):
+     """A scheduler where `warm`'s prompt is already cached and `cold`'s is not.
+ 
+diff --git a/vllm/config/scheduler.py b/vllm/config/scheduler.py
+index ee732abcbc..97b00bbf4b 100644
+--- a/vllm/config/scheduler.py
++++ b/vllm/config/scheduler.py
+@@ -272,6 +272,14 @@ class SchedulerConfig:
+     backstop: holds usually end sooner on `prefill_hold_ttft_weight`. A prompt
+     that takes several steps to prefill can be held this long before each of
+     them."""
++    prefill_schedule_min_decodes: int = Field(default=1, ge=1)
++    """`prefill_schedule_interval` defers prefill only on steps with at least
++    this many decoding requests: below it, prefill is admitted on every step."""
++
++    prefill_schedule_free_tokens: int = Field(default=0, ge=0)
++    """`prefill_schedule_interval` never defers a prefill with at most this many
++    tokens left to compute (after prefix caching): a short prefill stalls the
++    decodes it shares a step with only briefly."""
+ 
+     cache_aware_admission_window: int = Field(default=0, ge=0)
+     """Look-ahead window for cache-aware admission. Within the first N waiting
+@@ -391,6 +399,8 @@ class SchedulerConfig:
+             "enable_prefill_hold",
+             "prefill_hold_ttft_weight",
+             "prefill_hold_max_wait",
++            "prefill_schedule_min_decodes",
++            "prefill_schedule_free_tokens",
+             "async_scheduling",
+             "stream_interval",
+         }
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index 83873b39eb..571d835d6a 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -710,6 +710,8 @@ class EngineArgs:
+     enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
+     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
+     prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
++    prefill_schedule_min_decodes: int = SchedulerConfig.prefill_schedule_min_decodes
++    prefill_schedule_free_tokens: int = SchedulerConfig.prefill_schedule_free_tokens
+     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
+     cache_aware_admission_threshold: float = (
+         SchedulerConfig.cache_aware_admission_threshold
+@@ -1846,6 +1848,14 @@ class EngineArgs:
+             "--prefill-hold-max-wait",
+             **scheduler_kwargs["prefill_hold_max_wait"],
+         )
++        scheduler_group.add_argument(
++            "--prefill-schedule-min-decodes",
++            **scheduler_kwargs["prefill_schedule_min_decodes"],
++        )
++        scheduler_group.add_argument(
++            "--prefill-schedule-free-tokens",
++            **scheduler_kwargs["prefill_schedule_free_tokens"],
++        )
+         scheduler_group.add_argument(
+             "--cache-aware-admission-window",
+             **scheduler_kwargs["cache_aware_admission_window"],
+@@ -2748,6 +2758,8 @@ class EngineArgs:
+             enable_prefill_hold=self.enable_prefill_hold,
+             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
+             prefill_hold_max_wait=self.prefill_hold_max_wait,
++            prefill_schedule_min_decodes=self.prefill_schedule_min_decodes,
++            prefill_schedule_free_tokens=self.prefill_schedule_free_tokens,
+             cache_aware_admission_window=self.cache_aware_admission_window,
+             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 0eebefeca6..306e975032 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -804,7 +804,9 @@ class Scheduler(SchedulerInterface):
+             hold.hold
+             if hold is not None
+             else throttle_prefills and not self.prefill_capacity_bound
+-        ) and any(not r.is_prefill_chunk for r in self.running)
++        ) and sum(
++            not r.is_prefill_chunk for r in self.running
++        ) >= self.scheduler_config.prefill_schedule_min_decodes
+ 
+         # `long_prefill_token_threshold` exists to stop a long prefill from
+         # starving other requests of the token budget. When it is the only
+@@ -834,7 +836,12 @@ class Scheduler(SchedulerInterface):
+                 req_index += 1
+                 continue
+ 
+-            if defer_prefills and request.is_prefill_chunk:
++            if (
++                defer_prefills
++                and request.is_prefill_chunk
++                and request.num_tokens - request.num_computed_tokens
++                > self.scheduler_config.prefill_schedule_free_tokens
++            ):
+                 # DP prefill balancing: defer this in-progress prefill chunk to a
+                 # cadence-aligned step; decodes still run to fill this step.
+                 req_index += 1
+@@ -1392,6 +1399,8 @@ class Scheduler(SchedulerInterface):
+                 elif (
+                     defer_prefills
+                     and effective_computed_tokens < request.num_tokens - 1
++                    and request.num_tokens - effective_computed_tokens
++                    > self.scheduler_config.prefill_schedule_free_tokens
+                 ):
+                     # DP prefill balancing: defer this step's local prefill
+                     # compute to a cadence-aligned step.
+-- 
+2.50.1 (Apple Git-155)
+

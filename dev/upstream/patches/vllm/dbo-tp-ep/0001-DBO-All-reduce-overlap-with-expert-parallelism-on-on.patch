@@ -1,0 +1,141 @@
+From 7492f6c324ba881dbcea4f7bf731e3422a930c09 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 9 Dec 2026 02:57:27 +1100
+Subject: [PATCH] [DBO] All-reduce overlap with expert parallelism on one DP
+ rank
+
+With one DP rank, expert parallelism shards the experts over the TP group
+without all-to-all kernels, so every collective of the forward pass is a TP
+all-reduce and the all-reduce-overlap schedule applies.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ docs/design/dbo.md                  |  8 ++++----
+ tests/v1/worker/test_dbo_pure_tp.py | 14 ++++++++------
+ vllm/config/parallel.py             | 14 ++++++--------
+ 3 files changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/docs/design/dbo.md b/docs/design/dbo.md
+index 7827b8ef5b..b13e4e2588 100644
+--- a/docs/design/dbo.md
++++ b/docs/design/dbo.md
+@@ -2,7 +2,7 @@
+ 
+ ## Motivation
+ 
+-The core motivation of the DBO system in vLLM is to overlap the sparse all-to-all communication in the MoE layer with the surrounding computation. This targets DP+EP deployments. For TP deployments without expert parallelism, the `all-reduce-overlap` [schedule](#schedules) overlaps the TP all-reduces instead.
++The core motivation of the DBO system in vLLM is to overlap the sparse all-to-all communication in the MoE layer with the surrounding computation. This targets DP+EP deployments. For TP deployments on one DP rank, with or without expert parallelism, the `all-reduce-overlap` [schedule](#schedules) overlaps the TP all-reduces instead.
+ 
+ ## Introduction
+ 
+@@ -29,7 +29,7 @@ Below is the overlap schedule that is currently implemented in vLLM.
+ 
+ ## Running with DBO
+ 
+-To enable the DBO system pass in the `--enable-dbo` argument to your vllm serve command. To overlap the all-to-all, this must be run in conjunction with `--data-parallel-size N` where N is greater than 1 and `--enable-expert-parallel`. With tensor parallelism on one DP rank and no expert parallelism, `--enable-dbo` runs the `all-reduce-overlap` [schedule](#schedules) instead. Additionally, there are two configuration knobs.
++To enable the DBO system pass in the `--enable-dbo` argument to your vllm serve command. To overlap the all-to-all, this must be run in conjunction with `--data-parallel-size N` where N is greater than 1 and `--enable-expert-parallel`. With tensor parallelism on one DP rank (with or without expert parallelism), `--enable-dbo` runs the `all-reduce-overlap` [schedule](#schedules) instead. Additionally, there are two configuration knobs.
+ 
+ * `--dbo-decode-token-threshold` the minimum number of tokens in a decode-only batch required to enable DBO for that batch
+ * `--dbo-prefill-token-threshold` the minimum number of tokens in a batch containing at least one prefill required to enable DBO for that batch
+@@ -87,9 +87,9 @@ The `dbo_yield` method puts the current thread to sleep and wakes up the other U
+ 
+ ## Schedules
+ 
+-`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank and no expert parallelism, and `dispatch-combine-overlap` otherwise. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
++`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank, and `dispatch-combine-overlap` otherwise. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
+ 
+ * `dispatch-combine-overlap` is the schedule above: the hand-offs are the all-to-all yield points inside the `FusedMoEModularKernel`, and one microbatch's dispatch / combine overlaps the other's compute.
+-* `all-reduce-overlap` makes each TP all-reduce a hand-off, in `GroupCoordinator._all_reduce_out_place`: the all-reduce runs on the comm stream while the other microbatch computes. It needs tensor parallelism on one DP rank without expert parallelism.
++* `all-reduce-overlap` makes each TP all-reduce a hand-off, in `GroupCoordinator._all_reduce_out_place`: the all-reduce runs on the comm stream while the other microbatch computes. It needs tensor parallelism on one DP rank; expert parallelism there shards the experts over the TP group without all-to-all kernels, so the MoE output is a TP all-reduce too.
+ 
+ Under `all-reduce-overlap` there is no DP handshake: the runner decides per step by the thresholds alone, and a split step runs eagerly. No all-to-all backend is needed, and multimodal models are supported, since the vision encoder runs outside the split.
+diff --git a/tests/v1/worker/test_dbo_pure_tp.py b/tests/v1/worker/test_dbo_pure_tp.py
+index 76b63e38f3..396394b8a3 100644
+--- a/tests/v1/worker/test_dbo_pure_tp.py
++++ b/tests/v1/worker/test_dbo_pure_tp.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""DBO under pure tensor parallelism (one DP rank, no EP), without GPUs."""
++"""DBO under tensor parallelism on one DP rank (with or without EP), without GPUs."""
+ 
+ import threading
+ from types import SimpleNamespace
+@@ -61,7 +61,8 @@ def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
+     [
+         (4, 1, False, "all-reduce-overlap"),
+         (4, 2, False, "dispatch-combine-overlap"),
+-        (4, 1, True, "dispatch-combine-overlap"),
++        (4, 1, True, "all-reduce-overlap"),
++        (4, 2, True, "dispatch-combine-overlap"),
+         (1, 1, False, "dispatch-combine-overlap"),
+     ],
+ )
+@@ -69,7 +70,7 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
+     assert _parallel_config(tp, dp, ep).dbo_schedule == schedule
+ 
+ 
+-@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(ep=True), dict(tp=1)])
++@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(dp=2, ep=True), dict(tp=1)])
+ def test_all_reduce_overlap_rejected_outside_pure_tp(kwargs):
+     with pytest.raises(ValueError, match="all-reduce-overlap"):
+         _parallel_config(schedule="all-reduce-overlap", **kwargs)
+@@ -96,12 +97,13 @@ def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
+ @pytest.mark.parametrize(
+     ("kwargs", "rejected"),
+     [
+-        # pure TP: the vision encoder runs outside the split
++        # TP on one DP rank: the vision encoder runs outside the split
+         (dict(mm=True), None),
+         (dict(spec=True, mm=True), None),
+-        # anything that is not pure TP keeps the old restrictions
++        (dict(mm=True, ep=True), None),
++        # anything else keeps the old restrictions
+         (dict(mm=True, dp=2), "multimodal"),
+-        (dict(mm=True, ep=True), "multimodal"),
++        (dict(mm=True, dp=2, ep=True), "multimodal"),
+         (dict(mm=True, tp=1), "multimodal"),
+         # encoder-decoder models stay out under pure TP too
+         (dict(enc_dec=True), "multimodal"),
+diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
+index 91245dabbe..148eda8ca4 100644
+--- a/vllm/config/parallel.py
++++ b/vllm/config/parallel.py
+@@ -416,8 +416,8 @@ class ParallelConfig:
+     """What one microbatch overlaps with the other's compute:
+     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
+     TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
+-    without expert parallelism and is the default there; everywhere else the
+-    default is `dispatch-combine-overlap`."""
++    (with or without expert parallelism) and is the default there; everywhere
++    else the default is `dispatch-combine-overlap`."""
+ 
+     disable_nccl_for_dp_synchronization: bool | None = None
+     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
+@@ -1427,11 +1427,9 @@ class ParallelConfig:
+                 f"be at least the number of microbatches ({self.num_ubatches})."
+             )
+ 
+-        pure_tp = (
+-            self.tensor_parallel_size > 1
+-            and self.data_parallel_size == 1
+-            and not self.enable_expert_parallel
+-        )
++        # With one DP rank, expert parallelism shards the experts over the TP
++        # group without all-to-all kernels: the MoE output is a TP all-reduce.
++        pure_tp = self.tensor_parallel_size > 1 and self.data_parallel_size == 1
+         if self.dbo_schedule is None:
+             self.dbo_schedule = (
+                 "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
+@@ -1439,7 +1437,7 @@ class ParallelConfig:
+         elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
+             raise ValueError(
+                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
+-                "DP rank without expert parallelism."
++                "DP rank."
+             )
+ 
+         return self
+-- 
+2.50.1 (Apple Git-155)
+

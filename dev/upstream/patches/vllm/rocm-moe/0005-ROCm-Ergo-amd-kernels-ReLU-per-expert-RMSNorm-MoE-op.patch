@@ -1,0 +1,476 @@
+From 9adf938bd4e55d1725b067045a28a6dd6f869929 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 2 Dec 2026 07:50:32 -0800
+Subject: [PATCH 05/14] =?UTF-8?q?[ROCm]=20Ergo:=20amd-kernels=20ReLU=C2=B2?=
+ =?UTF-8?q?=20+=20per-expert=20RMSNorm=20MoE,=20opt-in=20fused=20EP?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- AiterExperts: when the experts carry Ergo's per-expert output norm
+  (post_gemm2_rmsnorm), run GEMM1, GEMM2 and the normalizing combine as
+  amd-kernels' moe/mxfp4_relu2_norm_h8192_i4096_e32_top8 (FlyDSL) on the
+  AITER-shuffled MXFP4 weights; falls back to the split AITER stages when the
+  package is missing or the shapes / token count do not match.
+- VLLM_ROCM_ERGO_FUSED_EP=1 (DP = EP of 2, 4 or 8): the routed experts run as
+  amd-kernels' comm-fused expert-parallel kernel (dispatch, experts, norm and
+  combine in one launch per layer) in place of the all-gather /
+  reduce-scatter dispatch, on steps where every DP rank has at most 1024
+  tokens (decode); larger (prefill) steps keep the all-gather path.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/envs.py                                  |   7 +
+ .../fused_moe/experts/rocm_aiter_moe.py       | 106 +++++++++++++++
+ .../layers/fused_moe/modular_kernel.py        |   7 +
+ vllm/models/ergo/nvidia/moe.py                | 125 +++++++++++++++++-
+ vllm/models/ergo/nvidia/ops/fused_ep.py       |  84 ++++++++++++
+ 5 files changed, 328 insertions(+), 1 deletion(-)
+ create mode 100644 vllm/models/ergo/nvidia/ops/fused_ep.py
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index aa087c9325..118940531b 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -155,6 +155,7 @@ if TYPE_CHECKING:
+     VLLM_ROCM_USE_AITER_LINEAR: bool = True
+     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
+     VLLM_ROCM_USE_AITER_MOE: bool = True
++    VLLM_ROCM_ERGO_FUSED_EP: bool = False
+     VLLM_FP8_MOE_REQUANT: Literal["none", "mxfp4"] = "none"
+     VLLM_FP8_MOE_REQUANT_ACT: Literal["a8w4", "a4w4", "a16w4"] = "a8w4"
+     VLLM_ROCM_AITER_MOE_DISPATCH_POLICY: int = 0
+@@ -1403,6 +1404,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_ROCM_USE_AITER_MOE": lambda: (
+         os.getenv("VLLM_ROCM_USE_AITER_MOE", "True").lower() in ("true", "1")
+     ),
++    # Ergo DP + EP on ROCm: run the routed experts as one comm-fused
++    # expert-parallel kernel (amd-kernels) instead of the all-gather /
++    # reduce-scatter dispatch. Needs DP = EP (2, 4 or 8) and MXFP4 experts.
++    "VLLM_ROCM_ERGO_FUSED_EP": lambda: (
++        os.getenv("VLLM_ROCM_ERGO_FUSED_EP", "0").lower() in ("true", "1")
++    ),
+     # Activation dtype for the Kimi-K3 SiTU MXFP4 MoE (AITER FlyDSL SiTUv2):
+     # auto (= a4w4), a4w4, a8w4 or a16w4. Legacy 1/0 mean a4w4/a16w4.
+     "VLLM_ROCM_USE_AITER_MOE_SITUV2": env_with_choices(
+diff --git a/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py b/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+index 6ebf86196a..2bcb11eb1f 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+@@ -550,6 +550,56 @@ def route_major_permute_map(
+     return out
+ 
+ 
++@triton.jit
++def _local_expert_ids_kernel(
++    topk_ids_ptr,
++    expert_map_ptr,
++    out_ptr,
++    num_routes,
++    HAS_EXPERT_MAP: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    in_range = offs < num_routes
++    ids = tl.load(topk_ids_ptr + offs, mask=in_range, other=-1)
++    if HAS_EXPERT_MAP:
++        local = tl.load(expert_map_ptr + tl.where(ids >= 0, ids, 0), mask=in_range)
++        ids = tl.where(ids >= 0, local, -1)
++    tl.store(out_ptr + offs, ids.to(tl.int32), mask=in_range)
++
++
++def local_expert_ids(
++    topk_ids: torch.Tensor, expert_map: torch.Tensor | None
++) -> torch.Tensor:
++    """Global expert ids -> this rank's local slots through the -1/local-slot
++    `expert_map`, -1 for padding and remote routes, in one launch."""
++    topk_ids = topk_ids.contiguous()
++    out = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
++    num_routes = topk_ids.numel()
++    block = 1024
++    _local_expert_ids_kernel[(triton.cdiv(num_routes, block),)](
++        topk_ids,
++        topk_ids if expert_map is None else expert_map,
++        out,
++        num_routes,
++        HAS_EXPERT_MAP=expert_map is not None,
++        BLOCK=block,
++    )
++    return out
++
++
++@lru_cache(maxsize=1)
++def _amd_kernels_relu2_norm_experts():
++    """amd-kernels' FlyDSL ReLU² MXFP4 experts with the per-expert output
++    RMSNorm fused into their combine (hidden 8192, per-rank intermediate 4096,
++    top 8), or None when the package is not installed."""
++    try:
++        from amd_kernels.moe import mxfp4_relu2_norm_h8192_i4096_e32_top8 as pkg
++    except ImportError:
++        return None
++    return pkg
++
++
+ # Routes per call where MXFP8 activations beat bf16 on gfx950 at Ergo's
+ # per-rank shapes: below, the quantization costs more than the FP8 GEMMs save
+ # (0.7x at 8-64 routes); above, bf16 at block_m 64 catches up (1.02x at 32K).
+@@ -855,6 +905,30 @@ class AiterExperts(mk.FusedMoEExpertsModular):
+         if hooked and self._splits_relu2_routes(
+             hidden_states, activation, a1q_scale, num_local_tokens
+         ):
++            if self._fuses_relu2_rmsnorm(
++                hidden_states, w1, topk_weights, num_tokens, top_k, output
++            ):
++                logger.info_once(
++                    "Running ReLU² MXFP4 experts with their output RMSNorm "
++                    "fused (amd-kernels)."
++                )
++                assert self.post_gemm2_rmsnorm is not None
++                scales, local_map, eps = self.post_gemm2_rmsnorm()
++                pkg = _amd_kernels_relu2_norm_experts()
++                weights = pkg.ExpertWeights.from_shuffled(
++                    w1, self.quant_config.w1_scale, w2, self.quant_config.w2_scale
++                )
++                pkg.mxfp4_experts(
++                    hidden_states,
++                    None,
++                    weights,
++                    topk_weights,
++                    local_expert_ids(topk_ids, local_map),
++                    scales,
++                    eps,
++                    out=output,
++                )
++                return
+             logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
+             # Experts trained on MXFP8 activations run them where the FP8
+             # GEMMs pay for the quantization; small batches keep bf16.
+@@ -917,6 +991,38 @@ class AiterExperts(mk.FusedMoEExpertsModular):
+             return
+         self._finalize_routes(result, topk_weights, topk_ids, expert_map, output)
+ 
++    def _fuses_relu2_rmsnorm(
++        self,
++        hidden_states: torch.Tensor,
++        w1: torch.Tensor,
++        topk_weights: torch.Tensor,
++        num_tokens: int,
++        top_k: int,
++        output: torch.Tensor,
++    ) -> bool:
++        """Whether amd-kernels' experts can run the routes and the
++        per-expert-norm finalize the hook would (MXFP8 activations, which the
++        experts were trained on)."""
++        if self.post_gemm2_rmsnorm is None:
++            return False
++        pkg = _amd_kernels_relu2_norm_experts()
++        if pkg is None:
++            return False
++        host = pkg.host
++        return (
++            self.moe_config.qat_activation_key == kMxfp8Dynamic
++            and hidden_states.shape[1] == host.H
++            and hidden_states.is_contiguous()
++            and w1.shape[1] == host.I
++            and w1.shape[-1] * 2 == host.H
++            and 1 <= w1.shape[0] <= host.NE_MAX
++            and top_k == host.TOPK
++            and 1 <= num_tokens <= host.MAX_TOKENS
++            and topk_weights.dtype == torch.float32
++            and output.dtype == torch.bfloat16
++            and output.is_contiguous()
++        )
++
+     def _splits_relu2_routes(
+         self,
+         hidden_states: torch.Tensor,
+diff --git a/vllm/model_executor/layers/fused_moe/modular_kernel.py b/vllm/model_executor/layers/fused_moe/modular_kernel.py
+index 89ae6eb000..9205d3cdb1 100644
+--- a/vllm/model_executor/layers/fused_moe/modular_kernel.py
++++ b/vllm/model_executor/layers/fused_moe/modular_kernel.py
+@@ -573,6 +573,13 @@ class FusedMoEExperts(ABC):
+     # Called with the unweighted GEMM2 rows and the output to weight and reduce
+     # into, replacing the experts' own top-k reduction.
+     post_gemm2_hook: Callable[[UnfinalizedMoEOutput, torch.Tensor], None] | None = None
++    # Set beside a post_gemm2_hook that RMS-normalizes each route's row with
++    # its expert's scale before the weighted top-k sum: returns the
++    # `[local experts, hidden]` fp32 scales, the -1/local-slot expert map (or
++    # None) and eps, so that experts able to fuse that finalize may skip the hook.
++    post_gemm2_rmsnorm: (
++        Callable[[], tuple[torch.Tensor, torch.Tensor | None, float]] | None
++    ) = None
+ 
+     def __init__(
+         self,
+diff --git a/vllm/models/ergo/nvidia/moe.py b/vllm/models/ergo/nvidia/moe.py
+index d2e7955d5d..707624525d 100644
+--- a/vllm/models/ergo/nvidia/moe.py
++++ b/vllm/models/ergo/nvidia/moe.py
+@@ -8,12 +8,15 @@ from collections.abc import Iterable
+ import torch
+ from torch import nn
+ 
++import vllm.envs as envs
+ from vllm.config import VllmConfig
++from vllm.distributed import get_ep_group
+ from vllm.distributed.communication_op import (
+     tensor_model_parallel_all_gather,
+     tensor_model_parallel_all_reduce,
+ )
+ from vllm.distributed.eplb.eplb_state import EplbState
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.activation import ReLUSquaredActivation
+ from vllm.model_executor.layers.fused_moe import (
+     FusedMoEFactory,
+@@ -32,6 +35,9 @@ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+ from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+     fused_post_expert_finalize,
+ )
++from vllm.model_executor.layers.fused_moe.router.base_router import (
++    get_moe_padding_mask,
++)
+ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+ from vllm.model_executor.layers.linear import (
+     ColumnParallelLinear,
+@@ -48,8 +54,15 @@ from vllm.platforms import current_platform
+ 
+ from ..configs import ErgoConfig
+ from .norm import ErgoNormScale
++from .ops.fused_ep import (
++    amd_kernels_fused_ep,
++    expert_parallel,
++    tokens_across_dp,
++)
+ from .ops.moe import pack_routes
+ 
++logger = init_logger(__name__)
++
+ 
+ def non_expert_linear_quant_config(
+     quant_config: QuantizationConfig | None,
+@@ -231,6 +244,34 @@ class ErgoMoE(nn.Module):
+         self.shared_act_fn = ReLUSquaredActivation()
+         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
+ 
++        self.prefix = prefix
++        self.use_fused_ep = envs.VLLM_ROCM_ERGO_FUSED_EP
++        if self.use_fused_ep:
++            self._check_fused_ep(config, parallel_config)
++            vllm_config.compilation_config.static_forward_context[prefix] = self
++
++    def _check_fused_ep(self, config: ErgoConfig, parallel_config) -> None:
++        moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
++        pkg = amd_kernels_fused_ep()
++        reason = None
++        if not current_platform.is_rocm() or pkg is None:
++            reason = "it needs ROCm and the amd-kernels package"
++        elif not moe_parallel.use_ep or moe_parallel.ep_size not in (2, 4, 8):
++            reason = "it needs expert parallelism over 2, 4 or 8 ranks"
++        elif moe_parallel.dp_size != moe_parallel.ep_size:
++            reason = "every EP rank must be its own DP rank (DP = EP, TP 1)"
++        elif self.is_sequence_parallel or self.n_redundant_experts:
++            reason = "sequence-parallel MoE and EPLB are not supported"
++        elif (
++            config.hidden_size,
++            config.moe_intermediate_size,
++            self.top_k,
++            self.n_local_physical_experts,
++        ) != (pkg.host.H, pkg.host.I, pkg.host.TOPK, pkg.host.E):
++            reason = "it is built for H 8192, I 4096, top-8, 32 experts per rank"
++        if reason is not None:
++            raise ValueError(f"VLLM_ROCM_ERGO_FUSED_EP=1, but {reason}.")
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         params = dict(self.named_parameters())
+         loaded: set[str] = set()
+@@ -269,6 +310,81 @@ class ErgoMoE(nn.Module):
+                 f"{type(experts).__name__} from {type(quant_method).__name__}."
+             )
+         experts.post_gemm2_hook = self._finalize_routes
++        if not self.tp_experts:
++            # Whole expert rows: kernels may fuse the per-expert norm.
++            experts.post_gemm2_rmsnorm = self._finalize_norm
++        if self.use_fused_ep:
++            self._init_fused_ep(experts)
++
++    def _init_fused_ep(self, experts) -> None:
++        """The kernel views of the AITER-shuffled MXFP4 experts and every EP
++        rank's expert output norm scales (the combine runs on the source rank)."""
++        routed_experts = self.experts.routed_experts
++        if experts.quant_config.w1_scale is None:
++            raise ValueError("VLLM_ROCM_ERGO_FUSED_EP=1 needs MXFP4 experts.")
++        self._fused_ep_weights = amd_kernels_fused_ep().ExpertWeights.from_shuffled(
++            routed_experts.w13_weight,
++            experts.quant_config.w1_scale,
++            routed_experts.w2_weight,
++            experts.quant_config.w2_scale,
++        )
++        moe_parallel = routed_experts.moe_config.moe_parallel_config
++        self._fused_ep_norm_scale = get_ep_group().all_gather(
++            routed_experts.expert_output_norm_scale.data.contiguous(), dim=0
++        )
++        self._fused_ep = expert_parallel(
++            moe_parallel.ep_size,
++            self.n_local_physical_experts,
++            self._fused_ep_weights,
++        )
++        logger.info_once(
++            "Running Ergo's routed experts as one fused expert-parallel "
++            "kernel (amd-kernels)."
++        )
++
++    def fused_ep_forward(
++        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
++    ) -> torch.Tensor:
++        """The routed output of this DP rank's tokens (inside the
++        `ergo_fused_ep_moe` custom op): the fused EP kernel when every DP rank
++        has at most its 1024 tokens (decode and small prefill chunks), else the
++        all-gather path, whose large-batch AITER kernels win on prefill."""
++        max_tokens, mean_tokens = tokens_across_dp(hidden_states.shape[0])
++        if max_tokens > amd_kernels_fused_ep().host.MAX_TOKENS:
++            return self.experts(
++                hidden_states=hidden_states, router_logits=router_logits
++            )
++        router = self.experts.router
++        topk_weights, topk_ids = router.select_experts(
++            hidden_states=hidden_states,
++            router_logits=router_logits,
++            topk_indices_dtype=torch.int32,
++        )
++        is_padding = get_moe_padding_mask(hidden_states.shape[0])
++        if is_padding is not None and not router.masks_padding:
++            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
++        # Tiles sized for the mean load: a rank idle in this step still
++        # receives its share of the busy ranks' routes.
++        return self._fused_ep(
++            hidden_states,
++            None,
++            self._fused_ep_weights,
++            topk_weights,
++            topk_ids,
++            self._fused_ep_norm_scale,
++            self.eps,
++            out=torch.empty_like(hidden_states),
++            rows_hint=mean_tokens,
++        )
++
++    def _finalize_norm(self) -> tuple[torch.Tensor, torch.Tensor | None, float]:
++        """`_finalize_routes`' scales, -1/local-slot expert map and eps."""
++        routed_experts = self.experts.routed_experts
++        return (
++            routed_experts.expert_output_norm_scale,
++            routed_experts._expert_map,
++            self.eps,
++        )
+ 
+     def _finalize_routes(
+         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
+@@ -313,7 +429,14 @@ class ErgoMoE(nn.Module):
+         num_tokens = x.shape[0]
+         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
+         router_logits, _ = self.gate(routed_input)
+-        routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
++        if self.use_fused_ep:
++            routed = torch.ops.vllm.ergo_fused_ep_moe(
++                routed_input, router_logits, self.prefix
++            )
++        else:
++            routed = self.experts(
++                hidden_states=routed_input, router_logits=router_logits
++            )
+         if self.is_sequence_parallel:
+             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
+         if self.tp_experts:
+diff --git a/vllm/models/ergo/nvidia/ops/fused_ep.py b/vllm/models/ergo/nvidia/ops/fused_ep.py
+new file mode 100644
+index 0000000000..1d54e8f646
+--- /dev/null
++++ b/vllm/models/ergo/nvidia/ops/fused_ep.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Comm-fused expert-parallel Ergo MoE on ROCm (amd-kernels, FlyDSL): the
++dispatch, the ReLU² MXFP4 experts, the per-expert output RMSNorm and the
++weighted combine of every EP rank's tokens in one launch, in place of the
++all-gather / reduce-scatter of DP + EP."""
++
++import functools
++from typing import TYPE_CHECKING
++
++import torch
++
++from vllm.distributed import get_ep_group
++from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.utils.torch_utils import direct_register_custom_op
++
++if TYPE_CHECKING:
++    from ..moe import ErgoMoE
++
++
++@functools.cache
++def amd_kernels_fused_ep():
++    """The amd-kernels package, None when it is not installed."""
++    try:
++        import amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8 as pkg  # noqa: E501
++    except ImportError:
++        return None
++    return pkg
++
++
++_EXPERT_PARALLEL: dict[int, object] = {}
++
++
++def expert_parallel(world: int, epr: int, warm_up_weights) -> object:
++    """The process' `ExpertParallel`, shared by every layer (calls run one at a
++    time). A collective on first use: every EP rank creates it and runs every
++    kernel variant once, before graph capture."""
++    device_index = torch.accelerator.current_device_index()
++    ep = _EXPERT_PARALLEL.get(device_index)
++    if ep is None:
++        ep_group = get_ep_group()
++        ep = amd_kernels_fused_ep().ExpertParallel(
++            ep_group.rank_in_group,
++            world,
++            ep_group.cpu_group,
++            torch.device("cuda", device_index),
++            epr=epr,
++        )
++        ep.warm_up(warm_up_weights)
++        _EXPERT_PARALLEL[device_index] = ep
++    assert (ep.world, ep.epr) == (world, epr)
++    return ep
++
++
++def tokens_across_dp(num_tokens: int) -> tuple[int, int]:
++    """The largest and the mean (rounded up) token count of this step over the
++    DP ranks, the same on every rank."""
++    if is_forward_context_available():
++        dp_metadata = get_forward_context().dp_metadata
++        if dp_metadata is not None:
++            counts = dp_metadata.num_tokens_across_dp_cpu
++            return int(counts.max()), -(-int(counts.sum()) // counts.numel())
++    # Warmup and profiling: every rank runs the same token counts.
++    return num_tokens, num_tokens
++
++
++def _ergo_fused_ep_moe(
++    hidden_states: torch.Tensor, router_logits: torch.Tensor, layer_name: str
++) -> torch.Tensor:
++    layer: ErgoMoE = get_forward_context().no_compile_layers[layer_name]
++    return layer.fused_ep_forward(hidden_states, router_logits)
++
++
++def _ergo_fused_ep_moe_fake(
++    hidden_states: torch.Tensor, router_logits: torch.Tensor, layer_name: str
++) -> torch.Tensor:
++    return torch.empty_like(hidden_states)
++
++
++direct_register_custom_op(
++    op_name="ergo_fused_ep_moe",
++    op_func=_ergo_fused_ep_moe,
++    fake_impl=_ergo_fused_ep_moe_fake,
++)
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,1281 @@
+diff --git a/amd_kernels/README.md b/amd_kernels/README.md
+index 6d7561c..03963f8 100644
+--- a/amd_kernels/README.md
++++ b/amd_kernels/README.md
+@@ -285,6 +285,8 @@ A walkthrough of the contract and of adding a kernel: [`docs/op_entries.md`](../
+   (`attnres_comm`): (hidden, world size) -> package and the reason a call has no kernel.
+ - [`norm/allreduce_attnres_rmsnorm_h7168_ranks8`](norm/allreduce_attnres_rmsnorm_h7168_ranks8/README.md): eight-rank
+   all-reduce + AttnRes block mix + RMSNorm of a decode step (hidden 7168, bf16).
++- [`norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8`](norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/README.md):
++  eight-rank all-reduce + Ergo sublayer boundary (shared-expert norm, post norm, gated residual, next input norm).
+ - [`norm/rmsnorm_mxfp8_common`](norm/rmsnorm_mxfp8_common/README.md): RMSNorm + MXFP8 and dual RMSNorm entries.
+ - [`norm/mhc_common`](norm/mhc_common/README.md): the mHC seam, finisher and tail entries (seam row ranges).
+ - [`norm/gemma_add_rmsnorm_common`](norm/gemma_add_rmsnorm_common/README.md): Gemma add-RMSNorm + MXFP8 and the
+diff --git a/amd_kernels/norm/__init__.py b/amd_kernels/norm/__init__.py
+index 3f0ed2a..93f421f 100644
+--- a/amd_kernels/norm/__init__.py
++++ b/amd_kernels/norm/__init__.py
+@@ -5,8 +5,10 @@ here only (``amd_kernels/README.md``, "Op entries"); each family's ``__all__`` i
+ 
+ from amd_kernels.routes import available
+ 
+-from . import attnres_rmsnorm_common, gemma_add_rmsnorm_common, mhc_common, rmsnorm_mxfp8_common  # noqa: F401
++from . import (attnres_rmsnorm_common, ergo_boundary_common, gemma_add_rmsnorm_common, mhc_common,  # noqa: F401
++               rmsnorm_mxfp8_common)
+ from .attnres_rmsnorm_common import *  # noqa: F403
++from .ergo_boundary_common import *  # noqa: F403
+ from .gemma_add_rmsnorm_common import *  # noqa: F403
+ from .mhc_common import *  # noqa: F403
+ from .rmsnorm_mxfp8_common import *  # noqa: F403
+@@ -14,6 +16,7 @@ from .rmsnorm_mxfp8_common import *  # noqa: F403
+ __all__ = sorted({
+     "available",
+     *attnres_rmsnorm_common.__all__,
++    *ergo_boundary_common.__all__,
+     *gemma_add_rmsnorm_common.__all__,
+     *mhc_common.__all__,
+     *rmsnorm_mxfp8_common.__all__,
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/README.md b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/README.md
+new file mode 100644
+index 0000000..967aca4
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/README.md
+@@ -0,0 +1,60 @@
++# Four- or eight-rank all-reduce + Ergo sublayer boundary, hidden 8192
++
++## What it does
++
++`ErgoBoundaryComm.allreduce_residual_norm` fuses what an Amazon Ergo TP8 (or TP4) decode layer runs after its
++row-parallel outputs: the all-reduce of the bf16 branch partial (and of the shared expert's, after an MoE layer) and the sublayer
++boundary that follows, in one launch. Per row in fp32: with a shared expert,
++`branch = bf16(branch + bf16(shared * rsqrt(mean(shared^2) + eps) * shared_scale))`; then
++`residual_out = branch_coef * branch * rsqrt(mean(branch^2) + eps) * post_weight + residual_coef * residual` (fp32,
++stored) and `next_input = bf16(residual_out * rsqrt(mean(residual_out^2) + eps) * next_weight)`. Partials bf16
++`[M, 8192]`, residual and weights fp32, M 1..1024, one workgroup per row. `reference.py` is the contract: the
++partials are added in rank order in fp32 and rounded once; the outputs are within one bf16 ulp (the residual within its
++rounding of the branch) of the fp64 evaluation; deterministic, no atomic adds into outputs.
++
++The exchange is that of `norm/allreduce_attnres_rmsnorm_h7168_ranks8` (module docstring of `kernel.py`), for one or
++two inputs per call: nothing is registered per graph, no flags, no host work.
++
++## Entry points
++
++- `ErgoBoundaryComm`: the communicator, a collective on the four or eight TP ranks of its group (CPU group needed);
++  128 MiB of mailboxes per rank. The rank count is a build parameter of the kernel (slices of 8192 / ranks columns).
++- `ErgoBoundaryComm.allreduce_residual_norm` / `allreduce_residual_norm`: the fused call -> (residual_out, next_input).
++- `ErgoBoundaryComm.close`: collective, after the last call completed.
++
++One communicator per stream; every rank makes the same calls in the same order with the same row count. No row-count
++dispatch (one workgroup per row); the two variants (with or without the shared expert) are the entry's warm-up modes.
++
++## Performance
++
++MI350X, 8 ranks, graphs of 8-100 distinct input sets, MAX over ranks, median of 5 alternated rounds, us per call.
++Baseline: AITER's custom all-reduce of each partial, then vLLM's Triton `ergo_residual_norm`.
++
++| M | 1 | 9 | 36 | 72 | 144 | 288 |
++|---:|---:|---:|---:|---:|---:|---:|
++| with the shared expert: stock | 13.5 | 18.7 | 23.1 | 31.6 | 43.8 | 70.6 |
++| with the shared expert: fused | 12.8 | 14.0 | 16.0 | 21.4 | 37.2 | 76.0 |
++| branch only: stock | 7.9 | 10.8 | 12.9 | 17.9 | 24.2 | 39.3 |
++| branch only: fused | 9.6 | 10.9 | 12.5 | 16.1 | 25.1 | 48.6 |
++
++The two-input call saves one all-reduce: 1.06-1.48x up to 144 rows. A single input only matches the custom all-reduce
++plus the separate boundary kernel; from 288 rows the one workgroup per row loses to both.
++
++Four ranks (same setup, `--ranks 4`):
++
++| M | 1 | 9 | 36 | 72 | 144 | 288 |
++|---:|---:|---:|---:|---:|---:|---:|
++| with the shared expert: stock | 13.0 | 18.0 | 25.0 | 37.8 | 58.8 | 104.5 |
++| with the shared expert: fused | 16.6 | 18.6 | 23.4 | 32.9 | 59.8 | 120.8 |
++| branch only: stock | 7.7 | 10.4 | 14.0 | 20.8 | 31.8 | 56.4 |
++| branch only: fused | 8.9 | 10.5 | 13.5 | 19.8 | 34.2 | 65.1 |
++
++On four ranks the custom all-reduce is cheaper, so the fused call pays off only between about 18 and 144 rows with
++the shared expert (1.07-1.15x at 36-72 rows; 0.79x at one row).
++
++## Tests
++
++```bash
++python3 -m pytest tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8 -q                       # 8 GPUs (4- and 8-rank cases)
++PYTHONPATH=. python3 benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py [--shared] [--ranks 4]
++```
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/__init__.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/__init__.py
+new file mode 100644
+index 0000000..0ec9ea5
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/__init__.py
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++from .host import ErgoBoundaryComm, allreduce_residual_norm
++
++__all__ = ["ErgoBoundaryComm", "allreduce_residual_norm"]
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py
+new file mode 100644
+index 0000000..cfa12a3
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py
+@@ -0,0 +1,136 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Eight-rank mailbox buffers and the entry of the all-reduce + Ergo sublayer boundary kernel.
++
++Adapted from norm/allreduce_attnres_rmsnorm_h7168_ranks8/host.py of this repository.
++"""
++import ctypes
++
++import torch
++import torch.distributed as dist
++
++from amd_kernels import warm_up
++from amd_kernels.common import hip_runtime as ops
++
++from . import kernel as K
++from .ipc import _f32_bits, _run_compiled, exchange
++from .kernel import BUF_BYTES, H, MAX_ROWS, WORLDS
++
++NAME = "norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8"
++
++
++class _DevicePointer:
++    """A raw device allocation as a tensor (``__cuda_array_interface__``)."""
++
++    def __init__(self, ptr: int, nbytes: int):
++        self.__cuda_array_interface__ = {"shape": (nbytes,), "typestr": "|u1", "data": (ptr, False), "version": 3}
++
++
++def _release(ptr, peer):
++    hip = ops._hip()
++    fn = hip.hipIpcCloseMemHandle if peer else hip.hipFree
++    fn.argtypes = [ctypes.c_void_p]
++    rc = fn(ctypes.c_void_p(ptr))
++    assert rc == 0, f"HIP buffer release failed: {rc}"
++
++
++def _mode(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared=None,
++          shared_scale=None, residual_out=None, next_input=None):
++    """What a call fixes about its kernel besides the row count (``amd_kernels.warm_up``)."""
++    return shared is not None
++
++
++def _sizes(mode):
++    return (1,)
++
++
++def _inputs(mode, n, comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared=None,
++            shared_scale=None, residual_out=None, next_input=None):
++    dev = partial.device
++    z = torch.zeros(n, H, dtype=torch.bfloat16, device=dev)
++    return (comm, z, torch.zeros(n, H, dtype=torch.float32, device=dev), post_weight, branch_coef, residual_coef,
++            next_weight, eps, z.clone() if shared is not None else None, shared_scale), {}
++
++
++@warm_up.entry(NAME, mode=_mode, sizes=_sizes, inputs=_inputs)
++def allreduce_residual_norm(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps,
++                            shared=None, shared_scale=None, residual_out=None, next_input=None):
++    """Reduce ``partial`` (and ``shared``) over the ranks and run the Ergo sublayer boundary (reference.py).
++    Returns (residual_out fp32, next_input bf16), into ``residual_out`` / ``next_input`` when given."""
++    return comm._launch(partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared,
++                        shared_scale, residual_out, next_input)
++
++
++class ErgoBoundaryComm:
++    """One communicator per stream, created collectively on four or eight ranks (``dist`` group with a CPU backend).
++    Every call runs on the current stream, in the same order on every rank, with the same row count (1 .. 1024).
++    Nothing is registered for graph capture; 128 MiB of mailboxes per rank."""
++
++    def __init__(self, rank, group, device):
++        self.world = dist.get_world_size(group)
++        if self.world not in WORLDS:
++            raise ValueError(f"{WORLDS} ranks supported")
++        device = torch.device(device)
++        if device.index is None:
++            device = torch.device("cuda", torch.cuda.current_device())
++        if torch.cuda.current_device() != device.index or dist.get_rank(group) != rank:
++            raise ValueError("select this rank device before creating the communicator")
++        self.rank, self.group, self.device = rank, group, device
++        ptr, handle = ops.allocate_shared_buffer_and_handle(BUF_BYTES)
++        peers = exchange(handle, rank, group, self.world)
++        self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(self.world)]
++        torch.as_tensor(_DevicePointer(ptr, BUF_BYTES), device=device).fill_(255)
++        self.buf_table = torch.tensor(self.bufs, dtype=torch.int64, device=device)
++        self.counts = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
++        torch.cuda.synchronize(device)
++        dist.barrier(group=group)
++
++    def _launch(self, x, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared, shared_scale,
++                residual_out=None, next_input=None):
++        if not self.bufs:
++            raise RuntimeError("communicator is closed")
++        m = x.shape[0]
++        dev = self.device
++        if not (0 < m <= MAX_ROWS and tuple(x.shape) == (m, H)):
++            raise ValueError(f"expected 1..{MAX_ROWS} rows of hidden {H}")
++        tensors = [(x, torch.bfloat16), (residual, torch.float32)] + ([(shared, torch.bfloat16)] if shared is not None
++                                                                     else [])
++        for t, dt in tensors:
++            if t.dtype != dt or not t.is_contiguous() or t.device != dev or tuple(t.shape) != (m, H):
++                raise ValueError("partials bf16 and the residual fp32, contiguous [rows, 8192] on the device")
++        weights = [post_weight, branch_coef, residual_coef, next_weight]
++        if shared is not None:
++            weights.append(shared_scale)
++        for w in weights:
++            if w is None or w.numel() != H or w.dtype != torch.float32 or not w.is_contiguous() or w.device != dev:
++                raise ValueError("weights and coefficients must be contiguous fp32 [8192]")
++        if residual_out is None:
++            residual_out = torch.empty_like(residual)
++        if next_input is None:
++            next_input = torch.empty_like(x)
++        if not (residual_out.shape == residual.shape and residual_out.dtype == torch.float32
++                and residual_out.is_contiguous() and next_input.shape == x.shape
++                and next_input.dtype == torch.bfloat16 and next_input.is_contiguous()):
++            raise ValueError("residual_out fp32 and next_input bf16, contiguous [rows, 8192]")
++        _run_compiled(
++            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world), m, self.rank, x.data_ptr(),
++            shared.data_ptr() if shared is not None else 0, self.buf_table.data_ptr(), self.counts.data_ptr(),
++            residual.data_ptr(), residual_out.data_ptr(), post_weight.data_ptr(), branch_coef.data_ptr(),
++            residual_coef.data_ptr(), next_weight.data_ptr(), shared_scale.data_ptr() if shared is not None else 0,
++            next_input.data_ptr(), _f32_bits(eps), torch.cuda.current_stream())
++        return residual_out, next_input
++
++    def allreduce_residual_norm(self, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps,
++                                shared=None, shared_scale=None, residual_out=None, next_input=None):
++        """The entry of this package on this communicator."""
++        return allreduce_residual_norm(self, partial, residual, post_weight, branch_coef, residual_coef, next_weight,
++                                       eps, shared, shared_scale, residual_out, next_input)
++
++    def close(self):
++        if not self.bufs:
++            return
++        torch.cuda.synchronize(self.device)
++        dist.barrier(group=self.group)
++        for r, p in enumerate(self.bufs):
++            _release(p, r != self.rank)
++        self.bufs = []
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py
+new file mode 100644
+index 0000000..cf67810
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Handle exchange between the ranks and the launch of a compiled launcher.
++
++Adapted from norm/allreduce_attnres_rmsnorm_h7168_ranks8/ipc.py of this repository.
++"""
++import struct
++
++import torch.distributed as dist
++
++
++
++def _run_compiled(exe, *args):
++    """First call compiles and runs (``flyc.compile``); later calls dispatch the cached CompiledFunction."""
++    import flydsl.compiler as flyc
++
++    cf = getattr(exe, "_cf", None)
++    if cf is None:
++        exe._cf = flyc.compile(exe, *args)
++    else:
++        cf(*args)
++
++
++def _f32_bits(v: float) -> int:
++    return struct.unpack("<i", struct.pack("<f", v))[0]
++
++
++def exchange(obj, rank: int, group, world: int) -> list:
++    """Every rank's ``obj`` (broadcasts on the CPU group: all_gather_object fails on gloo under inference mode)."""
++    out = [[None] for _ in range(world)]
++    out[rank][0] = obj
++    ranks = sorted(dist.get_process_group_ranks(group=group))
++    for i, r in enumerate(ranks):
++        dist.broadcast_object_list(out[i], src=r, group=group, device="cpu")
++    return [o[0] for o in out]
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py
+new file mode 100644
+index 0000000..b699f66
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py
+@@ -0,0 +1,312 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Eight-rank bf16 all-reduce + Ergo sublayer boundary (shared-expert norm, post norm, gated residual, next input
++norm), one workgroup per row.
++
++The exchange is that of ``norm/allreduce_attnres_rmsnorm_h7168_ranks8`` (posted writes into uncached mailboxes, the data
++as its own signal, two mailbox sets per phase alternating with a per-row call parity), for one or two inputs per call:
++rank ``me`` reduces columns [me * 1024, (me + 1) * 1024) of every input over the eight partials (rank order, fp32, one
++bf16 rounding), then every rank runs the boundary on the full row. A mailbox slot holds the slices of both inputs
++whatever the call, so calls with and without a shared expert use one layout and the parity argument of the source
++holds. Eight compute waves hold two 16 B packs of columns per input per thread; a ninth wave reduces this rank's
++slices. The three row norms (shared, branch, residual) are wave sums combined through LDS in wave order.
++"""
++import functools
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from amd_kernels.common import buffer_ops
++from amd_kernels.warm_up import launcher
++from flydsl._mlir.dialects import arith as _arith
++from flydsl.expr import const_expr, range_constexpr
++from flydsl.expr.typing import T, as_ir_value
++from flydsl.expr.typing import Vector as Vec
++
++from .norm_math import (
++    H, PRELOAD_HINTS, SYS, WORLD, compiler_barrier, lds_load16, lds_store16, load_ptrs, pk_bf16, rsq, sel, vstore,
++    wave_sum_lane63,
++)
++
++NC = H // 16  # compute threads: thread t owns the 16 B packs of columns 8t and 8(t + NC) of every input
++NW = NC // 64
++PACKS = 2
++POS = H // 8  # 16 B packs of a row
++ROW_B = H * 2
++MAX_INPUTS = 2
++MAX_ROWS = 1024
++# One phase and parity of mailboxes holds [row][source rank][input][slice]: H * 2 * MAX_INPUTS bytes a row whatever
++# the rank count.
++BUF_BYTES = 4 * MAX_ROWS * ROW_B * MAX_INPUTS
++WORLDS = (4, 8)
++EMPTY = -1
++PROBES = 7  # probe packets per peer slice
++NORMS = 3  # shared, branch, residual
++
++
++def _unpack8(pk):
++    """The eight bf16 of a 16 B pack as fp32, in column order."""
++    out = []
++    for i in range(4):
++        dw = fx.Int32(pk[i])
++        out += [(dw << 16).bitcast(fx.Float32), (dw & -65536).bitcast(fx.Float32)]
++    return out
++
++
++def _pack8(v):
++    return Vec.from_elements([pk_bf16(v[2 * i], v[2 * i + 1]) for i in range_constexpr(4)], fx.Int32)
++
++
++def _round_bf16(v):
++    return _unpack8(_pack8(v))
++
++
++def _empty(v):
++    return (fx.Int32(v[0]) == EMPTY) | (fx.Int32(v[1]) == EMPTY) | (fx.Int32(v[2]) == EMPTY) | (
++        fx.Int32(v[3]) == EMPTY)
++
++
++def _any_empty(big, n):
++    """True if any dword of the first ``n`` packets of ``big`` is the empty marker (unsigned max == 0xFFFFFFFF)."""
++    m = as_ir_value(fx.Int32(big[0]))
++    for k in range(1, 4 * n):
++        m = _arith.maxui(m, as_ir_value(fx.Int32(big[k])))
++    return fx.Int32(m) == EMPTY
++
++
++def _sendable(v):
++    """The pack with a 0xFFFFFFFF dword changed (such a dword is two bf16 NaNs)."""
++    return Vec.from_elements(
++        [(fx.Int32(v[i]) == EMPTY).select(fx.Int32(EMPTY - 1), fx.Int32(v[i])) for i in range_constexpr(4)], fx.Int32)
++
++
++@functools.cache
++@launcher
++def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD):
++    """``shared``: a second input (the shared expert's partial) is reduced and normalized into the branch.
++    ``world``: the rank count (4 or 8)."""
++    assert world in WORLDS
++    nin = 2 if shared else 1
++    name = f"allreduce_ergo_residual_rmsnorm_h8192_ranks{world}" + ("_shared" if shared else "")
++    block = NC + 64
++    slice_t = POS // world  # packs of one rank's slice
++    slice_b = H * 2 // world
++    slot_b = MAX_INPUTS * slice_b  # one (row, source) mailbox slot: the slices of both inputs
++    own_n = slice_t // 64  # packs of this rank's slice a lane of the exchange wave reduces
++    pack_step = NC // slice_t  # slices between a compute thread's two packs
++
++    @fx.struct
++    class Shared:
++        part: fx.Array[fx.Float32, NORMS * 8, 16]
++        own: fx.Array[fx.Int32, nin * slice_t * 4, 16]
++
++    @flyc.kernel(name=name, known_block_size=[block, 1, 1])
++    def kernel(
++        i32_me: fx.Int32,
++        arg_x: fx.Int64,
++        arg_s: fx.Int64,
++        arg_bufs: fx.Int64,
++        arg_cnt: fx.Int64,
++        arg_res: fx.Int64,
++        arg_rout: fx.Int64,
++        arg_pw: fx.Int64,
++        arg_bc: fx.Int64,
++        arg_rc: fx.Int64,
++        arg_nw: fx.Int64,
++        arg_ss: fx.Int64,
++        arg_next: fx.Int64,
++        i32_eps: fx.Int32,
++    ):
++        tx, row = fx.thread_idx.x, fx.block_idx.x
++        smem = fx.SharedAllocator().allocate(Shared).peek()
++        l_part = fx.Int32(fx.ptrtoint(smem.part.ptr))
++        l_own = fx.Int32(fx.ptrtoint(smem.own.ptr))
++        inv_h = fx.Float32(1.0 / H)
++        eps = i32_eps.bitcast(fx.Float32)
++
++        def pack(rsrc, o, mask=None, cm=0):
++            return Vec(buffer_ops.buffer_load(rsrc, o, vec_width=4, dtype=fx.Int32, mask=mask, cache_modifier=cm))
++
++        def at(addr, nbytes):
++            return buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
++
++        bs = load_ptrs(arg_bufs, world)
++        cr = at(arg_cnt, MAX_ROWS * 4)
++        e = fx.Int32(buffer_ops.buffer_load(cr, row, vec_width=1, dtype=fx.Int32, is_scalar=True))
++        par = e & 1
++        mine = sel(i32_me, bs)
++        rs_mine = at(mine, BUF_BYTES)
++        inputs = [arg_x, arg_s][:nin]
++
++        def slot32(phase, src, inp):
++            """Byte offset of the (row, src, input) slice in a mailbox set of ``phase`` (0, 1)."""
++            return (((phase * 2 + par) * MAX_ROWS + row) * world + src) * slot_b + inp * slice_b
++
++        def mbox_load(off_bytes, ok):
++            return pack(rs_mine, off_bytes // 4, ok, SYS)
++
++        def mbox_store(off_bytes, v, ok):
++            buffer_ops.buffer_store(v, rs_mine, off_bytes // 4, mask=ok, cache_modifier=SYS)
++
++        empty = Vec.from_elements([fx.Int32(EMPTY)] * 4, fx.Int32)
++
++        def poll_all(addrs, oks, firsts):
++            """The mailbox packets at ``addrs`` (those with ``oks``), re-read together until none holds an empty
++            dword."""
++            n = len(addrs)
++            big = Vec.from_elements([fx.Int32(f[k]) for f in firsts for k in range(4)], fx.Int32)
++            while _any_empty(big, n):
++                compiler_barrier()
++                news = [mbox_load(a, ok) for a, ok in zip(addrs, oks)]
++                big = Vec.from_elements([fx.Int32(v[k]) for v in news for k in range(4)], fx.Int32)
++            return [Vec.from_elements([fx.Int32(big[4 * i + k]) for k in range(4)], fx.Int32) for i in range(n)]
++
++        sl = tx // slice_t  # compute thread: slice of its pack 0 (pack 1 lies in slice sl + pack_step)
++        idx = tx - sl * slice_t
++
++        def block_sum(value, slot):
++            """Sum over the row of the per-thread ``value``: wave sums in LDS, added in wave order (one barrier)."""
++            part = smem.part.ptr
++            lane = tx % 64
++            wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
++            s = wave_sum_lane63(value)
++            if lane == 63:
++                part[slot * 8 + wave] = s
++            fx.gpu.barrier()
++            a = lds_load16(l_part + slot * 32).bitcast(fx.Float32)
++            b = lds_load16(l_part + slot * 32 + 16).bitcast(fx.Float32)
++            return ((a[0] + a[1]) + (a[2] + a[3])) + ((b[0] + b[1]) + (b[2] + b[3]))
++
++        def exchange():
++            """The ninth wave: phase 1 in, reduce this rank's slices, phase 2 out, own slices into LDS."""
++            cl = tx - NC
++            fx.rocdl.s_setprio(3)
++            own_idx = [cl + 64 * j for j in range(own_n)]
++            mine_parts = []
++            for i in range_constexpr(nin):
++                xrow = at(inputs[i] + fx.Int64(row) * ROW_B, ROW_B)
++                mine_parts.append([pack(xrow, (i32_me * slice_t + own_idx[j]) * 4) for j in range_constexpr(own_n)])
++            pr_ok = cl < (world - 1) * PROBES
++            sp = cl // PROBES
++            pr_rank = sp + (sp >= i32_me).select(fx.Int32(1), fx.Int32(0))
++            pr_addr = slot32(0, pr_rank, 0) + ((cl - sp * PROBES + 1) * (slice_t // PROBES) - 1) * 16
++            probe = mbox_load(pr_addr, pr_ok)
++            while pr_ok & _empty(probe):
++                compiler_barrier()
++                probe = mbox_load(pr_addr, pr_ok)
++            for i in range_constexpr(nin):  # one input at a time: the template's register footprint
++                flat = [(s, j) for j in range(own_n) for s in range(world)]
++                addrs = [slot32(0, s, i) + own_idx[j] * 16 for s, j in flat]
++                oks = [i32_me != s for s, j in flat]
++                got = poll_all(addrs, oks, [mbox_load(a, ok) for a, ok in zip(addrs, oks)])
++                for j in range_constexpr(own_n):
++                    srcs = [(i32_me == r_).select(mine_parts[i][j], got[flat.index((r_, j))]) for r_ in range(world)]
++                    lo = (srcs[0] << 16).bitcast(fx.Float32)
++                    hi = (srcs[0] & -65536).bitcast(fx.Float32)
++                    for r_ in range_constexpr(1, world):
++                        lo = lo + (srcs[r_] << 16).bitcast(fx.Float32)
++                        hi = hi + (srcs[r_] & -65536).bitcast(fx.Float32)
++                    red = Vec.from_elements([pk_bf16(lo[k], hi[k]) for k in range_constexpr(4)], fx.Int32)
++                    send = _sendable(red)
++                    for d in range_constexpr(world):
++                        if i32_me != d:
++                            vstore(bs[d] + fx.Int64(slot32(1, i32_me, i) + own_idx[j] * 16), send)
++                    lds_store16(l_own + (i * slice_t + own_idx[j]) * 16, red)
++                for q in range_constexpr(len(flat)):
++                    mbox_store(addrs[q], empty, oks[q])
++            fx.rocdl.s_waitcnt(lgkmcnt=0)
++            if tx == NC:
++                buffer_ops.buffer_store(e + 1, cr, row)
++
++        def compute():
++            """The eight compute waves: send phase 1, receive phase 2, the boundary."""
++            off = [(tx + p * NC) * 4 for p in range(PACKS)]  # dword offsets of this thread's 16 B packs
++            xp = []
++            for i in range_constexpr(nin):
++                xrow = at(inputs[i] + fx.Int64(row) * ROW_B, ROW_B)
++                xp.append([pack(xrow, off[p]) for p in range_constexpr(PACKS)])
++                for p in range_constexpr(PACKS):
++                    k = sl + pack_step * p
++                    if k != i32_me:
++                        vstore(sel(k, bs) + fx.Int64(slot32(0, i32_me, i) + idx * 16), _sendable(xp[i][p]))
++            # weights and the residual while the packets travel (fp32: two 16 B loads per pack)
++            wr = [at(a, H * 4) for a in (arg_pw, arg_bc, arg_rc, arg_nw)]
++            rrow = at(arg_res + fx.Int64(row) * (H * 4), H * 4)
++
++            def f32x8(rsrc, p):
++                lo = Vec(buffer_ops.buffer_load(rsrc, off[p] * 2, vec_width=4, dtype=fx.Float32))
++                hi = Vec(buffer_ops.buffer_load(rsrc, off[p] * 2 + 4, vec_width=4, dtype=fx.Float32))
++                return [fx.Float32(lo[k]) for k in range(4)] + [fx.Float32(hi[k]) for k in range(4)]
++
++            pw, bc, rc, nw = ([f32x8(w, p) for p in range_constexpr(PACKS)] for w in wr)
++            resid = [f32x8(rrow, p) for p in range_constexpr(PACKS)]
++            if const_expr(shared):
++                ssr = at(arg_ss, H * 4)
++                sscale = [f32x8(ssr, p) for p in range_constexpr(PACKS)]
++            ks = [sl + pack_step * p for p in range(PACKS)]
++            recv = []
++            for i in range_constexpr(nin):
++                addrs = [slot32(1, k, i) + idx * 16 for k in ks]
++                oks = [k != i32_me for k in ks]
++                got = poll_all(addrs, oks, [mbox_load(addrs[p], oks[p]) for p in range(PACKS)])
++                for p in range_constexpr(PACKS):
++                    mbox_store(addrs[p], empty, oks[p])
++                recv.append(got)
++            fx.gpu.barrier()  # the reduced own slices are in LDS
++            u = []
++            for i in range_constexpr(nin):
++                own_d = lds_load16(l_own + (i * slice_t + idx) * 16)
++                u.append([_unpack8(Vec.from_elements([(ks[p] == i32_me).select(fx.Int32(own_d[k]),
++                                                                               fx.Int32(recv[i][p][k]))
++                                                      for k in range_constexpr(4)], fx.Int32))
++                          for p in range_constexpr(PACKS)])
++            b = u[0]
++            if const_expr(shared):
++                sq = fx.Float32(0.0)
++                for p in range_constexpr(PACKS):
++                    for v in u[1][p]:
++                        sq = fx.math.fma(v, v, sq)
++                r_s = rsq(block_sum(sq, 0) * inv_h + eps)
++                nb = []
++                for p in range_constexpr(PACKS):
++                    sh = _round_bf16([u[1][p][c] * r_s * sscale[p][c] for c in range(8)])
++                    nb.append(_round_bf16([b[p][k] + sh[k] for k in range(8)]))
++                b = nb
++            sq = fx.Float32(0.0)
++            for p in range_constexpr(PACKS):
++                for v in b[p]:
++                    sq = fx.math.fma(v, v, sq)
++            r_b = rsq(block_sum(sq, 1) * inv_h + eps)
++            res = [[bc[p][k] * (b[p][k] * r_b * pw[p][k]) + rc[p][k] * resid[p][k] for k in range(8)]
++                   for p in range_constexpr(PACKS)]
++            routr = at(arg_rout + fx.Int64(row) * (H * 4), H * 4)
++            sq = fx.Float32(0.0)
++            for p in range_constexpr(PACKS):
++                buffer_ops.buffer_store(Vec.from_elements(res[p][:4], fx.Float32), routr, off[p] * 2)
++                buffer_ops.buffer_store(Vec.from_elements(res[p][4:], fx.Float32), routr, off[p] * 2 + 4)
++                for v in res[p]:
++                    sq = fx.math.fma(v, v, sq)
++            r_r = rsq(block_sum(sq, 2) * inv_h + eps)
++            nrow = at(arg_next + fx.Int64(row) * ROW_B, ROW_B)
++            for p in range_constexpr(PACKS):
++                buffer_ops.buffer_store(_pack8([res[p][k] * r_r * nw[p][k] for k in range(8)]), nrow, off[p])
++
++        if tx >= NC:
++            exchange()
++            fx.gpu.barrier()  # the compute waves' read of the own slices
++            for _ in range_constexpr(nin + 1):  # their block sums
++                fx.gpu.barrier()
++        else:
++            compute()
++
++    @flyc.jit
++    def launch(
++        i32_m: fx.Int32, i32_me: fx.Int32, arg_x: fx.Int64, arg_s: fx.Int64, arg_bufs: fx.Int64, arg_cnt: fx.Int64,
++        arg_res: fx.Int64, arg_rout: fx.Int64, arg_pw: fx.Int64, arg_bc: fx.Int64, arg_rc: fx.Int64,
++        arg_nw: fx.Int64, arg_ss: fx.Int64, arg_next: fx.Int64, i32_eps: fx.Int32, stream: fx.Stream,
++    ):
++        kernel(i32_me, arg_x, arg_s, arg_bufs, arg_cnt, arg_res, arg_rout, arg_pw, arg_bc, arg_rc, arg_nw, arg_ss,
++               arg_next, i32_eps).launch(grid=(fx.Int64(i32_m), 1, 1), block=(block, 1, 1), stream=stream)
++
++    launch.kernel_name = name
++    launch.compile_hints = PRELOAD_HINTS
++    return launch
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py
+new file mode 100644
+index 0000000..ec3fa84
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py
+@@ -0,0 +1,125 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""bf16 packing, wave reductions, LDS and peer-memory primitives of the eight-rank kernel.
++
++Adapted from norm/allreduce_attnres_rmsnorm_h7168_ranks8/norm_math.py of this repository.
++"""
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from amd_kernels.common import buffer_ops
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import llvm as _llvm
++from flydsl._mlir.dialects import rocdl as _rocdl_ops
++from flydsl.expr import range_constexpr
++from flydsl.expr.typing import T, as_ir_value
++from flydsl.expr.typing import Vector as Vec
++
++H = 8192
++WORLD = 8
++SYS = 0x11  # sc0 | sc1: system-coherent loads, write-through stores
++
++PRELOAD_HINTS = {
++    "llvm_options": {
++        "amdgpu-kernarg-preload": True,
++        "amdgpu-kernarg-preload-count": 16,
++    }
++}
++
++
++def pk_bf16(a, b):
++    """Two fp32 -> two bf16 in a dword (v_cvt_pk_bf16_f32, RNE), ``a`` low."""
++    return fx.Int32(
++        fx.rocdl.cvt_pk_bf16_f32(fx.as_ir_value(fx.Float32(a)), fx.as_ir_value(fx.Float32(b)))
++    )
++
++
++def _bits(x):
++    return fx.Float32(x).bitcast(fx.Int32)
++
++
++def _dpp_f(v, ctrl, row_mask=0xF, old=None):
++    """v_mov_b32_dpp of an fp32; rows ``row_mask`` leaves out keep ``old``, out-of-row sources read 0."""
++    o = _llvm.mlir_undef(T.i32) if old is None else fx.as_ir_value(_bits(old))
++    r = _rocdl_ops.update_dpp(T.i32, o, fx.as_ir_value(_bits(v)), ctrl, row_mask, 0xF, True)
++    return fx.Int32(r).bitcast(fx.Float32)
++
++
++def wave_sum_lane63(acc):
++    """Sum of the 64 lanes, valid in lane 63: row_shr 8/4/2/1 adds, row_bcast 15 and 31."""
++    for sh in (8, 4, 2, 1):
++        acc = acc + _dpp_f(acc, 0x110 + sh)
++    acc = _dpp_f(acc, 0x142, row_mask=0xA, old=acc) + acc
++    return acc + _dpp_f(acc, 0x143)
++
++
++def rsq(x):
++    return fx.Float32(_rocdl_ops.rsq(T.f32, as_ir_value(x)))
++
++
++def exp2(x):
++    return fx.Float32(_rocdl_ops.exp2(T.f32, as_ir_value(x)))
++
++
++def sel(p, a):
++    """a[p] for a runtime p in [0, len(a))."""
++    out = a[-1]
++    for i in range(len(a) - 2, -1, -1):
++        out = (p == i).select(a[i], out)
++    return out
++
++
++def load_ptrs(addr, world=WORLD):
++    """The ``world`` int64 at ``addr`` (scalar loads)."""
++    tr = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=world * 8)
++    out = []
++    for h in range_constexpr(world // 2):
++        v = Vec(buffer_ops.buffer_load(tr, h * 4, vec_width=4, is_scalar=True))
++        for i in range_constexpr(2):
++            lo = fx.Int64(fx.Int32(v[2 * i])) & fx.Int64(0xFFFFFFFF)
++            out.append(lo | (fx.Int64(fx.Int32(v[2 * i + 1])) << 32))
++    return out
++
++
++def _global_ptr(addr):
++    return _llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr))).result
++
++
++def vstore(addr, v):
++    """A non-temporal 16 B global store of 4 i32 at byte address ``addr`` (the mailboxes are uncached memory)."""
++    _llvm.StoreOp(as_ir_value(v), _global_ptr(addr), nontemporal=True, alignment=16)
++
++
++def compiler_barrier():
++    """Memory clobber: the loads of a poll loop are not hoisted out of it."""
++    _llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
++
++
++def lds_ptr(addr):
++    return _llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(fx.Int64(addr)))
++
++
++def lds_store16(addr, v):
++    _llvm.StoreOp(as_ir_value(v), lds_ptr(addr), alignment=16)
++
++
++def lds_load16(addr):
++    return Vec(_llvm.load(T.vec(4, T.i32), lds_ptr(addr), alignment=16))
++
++
++def lds_arrive(addr):
++    """Add 1 to the LDS counter at ``addr`` (release: this wave's earlier LDS writes are visible first)."""
++    _llvm.AtomicRMWOp(_llvm.AtomicBinOp.add, lds_ptr(addr), fx.Int32(1).ir_value(), _llvm.AtomicOrdering.release,
++                      syncscope="workgroup", alignment=4)
++
++
++def _lds_read_counter(addr):
++    return fx.Int32(_llvm.AtomicRMWOp(_llvm.AtomicBinOp.add, lds_ptr(addr), fx.Int32(0).ir_value(),
++                                      _llvm.AtomicOrdering.acquire, syncscope="workgroup", alignment=4).result)
++
++
++@flyc.jit
++def lds_wait(addr, target):
++    """Spin until the LDS counter at ``addr`` reaches ``target`` (acquire: later LDS reads stay after it)."""
++    f = _lds_read_counter(addr)
++    while f < fx.Int32(target):
++        f = _lds_read_counter(addr)
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/reference.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/reference.py
+new file mode 100644
+index 0000000..88956e5
+--- /dev/null
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/reference.py
+@@ -0,0 +1,43 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Contract for the eight-rank all-reduce + Ergo sublayer boundary (hidden 8192).
++
++Reduction: the eight rank partials of the branch (and of the shared expert, when given) are added in rank order 0..7
++in fp32 and rounded once to bf16. Boundary, per row in fp32 (``mean`` over the 8192 columns):
++
++- with a shared expert: ``branch = bf16(branch + bf16(shared * rsqrt(mean(shared^2) + eps) * shared_scale))``;
++- ``post = branch * rsqrt(mean(branch^2) + eps) * post_weight``;
++- ``residual_out = branch_coef * post + residual_coef * residual`` (fp32, stored);
++- ``next_input = bf16(residual_out * rsqrt(mean(residual_out^2) + eps) * next_weight)``.
++
++Weights, coefficients and the residual are fp32 ``[8192]`` / ``[rows, 8192]``; the partials and ``next_input`` bf16.
++
++Tolerance of the tests (fp32 summation order and rsqrt differ, so the rounded shared term and branch can land one
++bf16 ulp apart): ``residual_out`` within 2^-8 |residual_out| + 2^-7 |branch_coef * post| of the fp64 evaluation of
++the same bf16 inputs, ``next_input`` within one bf16 ulp plus that shift carried through its norm; cosine >= 0.99999
++per row; two runs and graph replays match bit for bit.
++"""
++import torch
++
++
++def reduce_reference(parts):
++    """bf16 of the fp32 sum of the partials in rank order."""
++    acc = parts[0].float()
++    for p in parts[1:]:
++        acc = acc + p.float()
++    return acc.bfloat16()
++
++
++def boundary_reference(branch, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared=None,
++                       shared_scale=None):
++    """(residual_out fp64, next_input fp64) of the reduced bf16 ``branch`` (and ``shared``)."""
++    h = branch.shape[-1]
++    b = branch.double()
++    if shared is not None:
++        s = shared.double()
++        s = s * torch.rsqrt((s * s).sum(-1, keepdim=True) / h + eps) * shared_scale.double()
++        b = (b + s.float().bfloat16().double()).float().bfloat16().double()
++    post = b * torch.rsqrt((b * b).sum(-1, keepdim=True) / h + eps) * post_weight.double()
++    res = branch_coef.double() * post + residual_coef.double() * residual.double()
++    nxt = res * torch.rsqrt((res * res).sum(-1, keepdim=True) / h + eps) * next_weight.double()
++    return res, nxt
+diff --git a/amd_kernels/norm/ergo_boundary_common/README.md b/amd_kernels/norm/ergo_boundary_common/README.md
+new file mode 100644
+index 0000000..c4dc7ee
+--- /dev/null
++++ b/amd_kernels/norm/ergo_boundary_common/README.md
+@@ -0,0 +1,28 @@
++# All-reduce + Ergo sublayer boundary entry, routed by (hidden, world)
++
++## What it does
++
++The communicator and the call of `norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8` (the all-reduce of an Amazon
++Ergo layer's row-parallel partials fused with its sublayer boundary), keyed by (hidden, world): (8192, 4) and
++(8192, 8). Numerics are the package's `reference.py`.
++
++## Entry points
++
++- `ergo_boundary_comm`: the communicator (a collective); `ergo_boundary_comm_blocker`, `prepare_ergo_boundary_comm`.
++- `comm.allreduce_residual_norm(...)`: the op, checked by `allreduce_residual_norm_blocker`, which also declines row
++  counts where the custom all-reduces and the separate boundary kernel are faster (`_ROWS`, from the package README);
++  `allreduce_residual_norm_shapes`.
++
++Callers import the names from the category (`amd_kernels.norm`).
++
++## Performance
++
++The entry adds only the dispatch in front of the package's call; the package's README holds its kernel times.
++
++## Tests
++
++```bash
++HIP_VISIBLE_DEVICES= python3 -m pytest tests/test_entry_convention.py tests/test_op_entries.py -q   # host only
++python3 -m pytest tests/norm/ergo_boundary_common -q                                               # 8 GPUs (8 and 4 ranks)
++python3 -m pytest tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8 -q                         # 8 GPUs
++```
+diff --git a/amd_kernels/norm/ergo_boundary_common/__init__.py b/amd_kernels/norm/ergo_boundary_common/__init__.py
+new file mode 100644
+index 0000000..2cb4429
+--- /dev/null
++++ b/amd_kernels/norm/ergo_boundary_common/__init__.py
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Shape-agnostic entry of the all-reduce + Ergo sublayer boundary: the communicator of a (hidden, world) key from the
++shape package that serves it (``_ROUTES`` of ``host.py``), imported on first use, and the reason a call has no kernel
++or loses to the stock path (``*_blocker``)."""
++from .host import (allreduce_residual_norm_blocker, allreduce_residual_norm_shapes, ergo_boundary_comm,
++                   ergo_boundary_comm_blocker, prepare_ergo_boundary_comm)
++
++__all__ = ["allreduce_residual_norm_blocker", "allreduce_residual_norm_shapes", "ergo_boundary_comm",
++           "ergo_boundary_comm_blocker", "prepare_ergo_boundary_comm"]
+diff --git a/amd_kernels/norm/ergo_boundary_common/host.py b/amd_kernels/norm/ergo_boundary_common/host.py
+new file mode 100644
+index 0000000..fe2f873
+--- /dev/null
++++ b/amd_kernels/norm/ergo_boundary_common/host.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Entry of the all-reduce + Ergo sublayer boundary, routed by (hidden, world size). The communicator is built per
++key; the op is its method ``comm.allreduce_residual_norm(...)``, which ``allreduce_residual_norm_blocker`` checks
++(``_ROWS``: the row counts where it beats the custom all-reduces and the separate boundary kernel)."""
++
++import torch
++import torch.distributed as dist
++
++from amd_kernels import routes
++from amd_kernels.routes import Routes, Rows, first, prepare
++
++_NAMES = ("hidden", "world")
++_HOST = "amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.host"
++_ROUTES = Routes("allreduce_residual_norm", {(8192, 4): _HOST, (8192, 8): _HOST}, _NAMES)
++_COMM = Routes("ergo_boundary_comm", _ROUTES.hosts, _NAMES)
++_OP = _ROUTES.op
++# (world, with the shared expert's partial): measured against AITER's custom all-reduce of each partial and the
++# Triton boundary on MI350X (the package README)
++_ROWS = {
++    (8, True): Rows((1, 144)),
++    (8, False): Rows((36, 72)),
++    (4, True): Rows((18, 144)),
++    (4, False): Rows((36, 72)),
++}
++
++
++def ergo_boundary_comm(rank, group, device, *, hidden):
++    """The communicator of this rank (collective over ``group``; ``.close()`` after the work completes)."""
++    return _COMM.package((hidden, dist.get_world_size(group))).ErgoBoundaryComm(rank, group, device)
++
++
++def ergo_boundary_comm_blocker(rank, group, device, *, hidden) -> str | None:
++    if not routes.available():
++        return "ergo_boundary_comm: needs gfx950 with FlyDSL"
++    return _COMM.blocker((hidden, dist.get_world_size(group)))
++
++
++def prepare_ergo_boundary_comm(rank, group, device, *, hidden):
++    """The communicator of this rank, or the reason none serves this key."""
++    return prepare(ergo_boundary_comm_blocker(rank, group, device, hidden=hidden),
++                   lambda: ergo_boundary_comm(rank, group, device, hidden=hidden))
++
++
++def allreduce_residual_norm_shapes() -> frozenset:
++    return _ROUTES.shapes()
++
++
++def allreduce_residual_norm_blocker(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight,
++                                    eps, shared=None, shared_scale=None, residual_out=None,
++                                    next_input=None) -> str | None:  # fmt: skip
++    """None when ``comm.allreduce_residual_norm`` serves these arguments and beats the stock path, else why not."""
++    if not routes.available():
++        return f"{_OP}: needs gfx950 with FlyDSL"
++    key = _ROUTES.owner(type(comm))
++    if key is None:
++        return f"{_OP}: no kernel for a {type(comm).__qualname__} (covered: {sorted(_ROUTES.hosts)})"
++    if not comm.bufs:
++        return f"{_OP}: communicator is closed"
++    host = _ROUTES.package(key)
++    h, dev, m = key[0], comm.device, partial.shape[0]
++    tensors = [partial, residual] + ([shared] if shared is not None else [])
++    return first(
++        None if partial.ndim == 2 and partial.shape[1] == h else f"{_OP}: partial must be [rows, {h}]",
++        None if 1 <= m <= host.MAX_ROWS else f"{_OP}: {m} rows (the kernel takes 1..{host.MAX_ROWS})",
++        None if all(t.is_contiguous() and t.device == dev and tuple(t.shape) == (m, h) for t in tensors) else
++        f"{_OP}: partials and residual must be contiguous [rows, {h}] on the communicator device",
++        None if partial.dtype == torch.bfloat16 and residual.dtype == torch.float32
++        and (shared is None or shared.dtype == torch.bfloat16) else
++        f"{_OP}: partials bf16, residual fp32",
++        None if shared is None or shared_scale is not None else f"{_OP}: a shared partial needs shared_scale",
++        _ROWS[(comm.world, shared is not None)].blocker(_OP, m),
++    )
+diff --git a/benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py b/benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py
+new file mode 100644
+index 0000000..e7aafe3
+--- /dev/null
++++ b/benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""One row count per eight-rank process set; graphs over input sets larger than the LLC, alternated rounds, MAX over
++ranks, us per call (min and median of the rounds).
++
++``PYTHONPATH=. python3 benchmarks/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/benchmark_allreduce.py``
++
++Baseline: AITER's custom all-reduce of the branch partial (and of the shared expert's), then vLLM's Triton
++``ergo_residual_norm`` on the reduced rows; ``--shared`` times the post-FFN call (two inputs), else the post-attention
++call.
++"""
++import argparse
++import contextlib
++import json
++import statistics
++
++import torch
++import torch.distributed as dist
++
++H = 8192
++EPS = 1e-12
++
++
++def worker(rank, errors, m, shared, rounds):
++    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++    from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8 import ErgoBoundaryComm
++    from vllm.models.ergo.nvidia.ops.norm import residual_norm
++
++    torch.manual_seed(7000 + rank)
++    dev = torch.device("cuda", rank)
++    ca = CustomAllreduce(group=dist.group.WORLD, device=dev, max_size=64 * 1024 * 1024)
++    comm = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
++    set_bytes = m * H * (2 * (2 if shared else 1) + 4)
++    n = max(8, min(100, int(600e6 // set_bytes)))
++    bf = lambda *s: torch.randn(*s, device=dev, dtype=torch.bfloat16)  # noqa: E731
++    f32 = lambda *s: torch.randn(*s, device=dev, dtype=torch.float32)  # noqa: E731
++    xs = [bf(m, H) * 0.5 for _ in range(n)]
++    ss = [bf(m, H) * 0.5 for _ in range(n)] if shared else [None] * n
++    res = [f32(m, H) for _ in range(n)]
++    pw, bc, rc, nw = 1 + 0.1 * f32(H), 0.5 + 0.1 * f32(H), 1 + 0.1 * f32(H), 1 + 0.1 * f32(H)
++    sscale = 0.3 + 0.1 * f32(H) if shared else None
++
++    def old(i):
++        b = ca.custom_all_reduce(xs[i])
++        s = ca.custom_all_reduce(ss[i]) if shared else None
++        return residual_norm(b, res[i], pw, bc, rc, nw, EPS, shared=s, shared_scale=sscale)
++
++    def new(i):
++        return comm.allreduce_residual_norm(xs[i], res[i], pw, bc, rc, nw, EPS, ss[i], sscale)
++
++    for fn in (old, new):
++        fn(0)
++    torch.cuda.synchronize()
++    graphs = []
++    for cm, fn in ((ca, old), (None, new)):
++        g = torch.cuda.CUDAGraph()
++        with (cm.capture() if cm else contextlib.nullcontext()), torch.cuda.graph(g):
++            for i in range(n):
++                fn(i)
++        graphs.append(g)
++    for g in graphs:
++        g.replay()
++    torch.cuda.synchronize()
++    ts = [[] for _ in graphs]
++    for r in range(rounds):
++        for k in range(len(graphs)) if r % 2 == 0 else range(len(graphs) - 1, -1, -1):
++            dist.barrier()
++            torch.cuda.synchronize()
++            a, b = torch.cuda.Event(True), torch.cuda.Event(True)
++            a.record()
++            for _ in range(10):
++                graphs[k].replay()
++            b.record()
++            b.synchronize()
++            ts[k].append(a.elapsed_time(b) * 1e3 / (10 * n))
++    every = [None] * dist.get_world_size()
++    dist.all_gather_object(every, ts)
++    if rank == 0:
++        vals = [[max(v[k][r] for v in every) for r in range(rounds)] for k in range(len(graphs))]
++        med = [statistics.median(v) for v in vals]
++        best = min(vals[1])
++        print(json.dumps(dict(rows=m, shared=shared, sets=n, stock_us=round(med[0], 2), fused_us=round(best, 2),
++                              fused_median_us=round(med[1], 2), speedup=round(med[0] / best, 3))), flush=True)
++    comm.close()
++    ca.close()
++
++
++if __name__ == "__main__":
++    p = argparse.ArgumentParser()
++    p.add_argument("--rows", nargs="+", type=int, default=[1, 9, 18, 36, 72, 144, 288, 576, 1024])
++    p.add_argument("--shared", action="store_true")
++    p.add_argument("--rounds", type=int, default=5)
++    p.add_argument("--ranks", type=int, default=8, choices=(4, 8))
++    a = p.parse_args()
++    from tests.multi_gpu import run_on_gpus
++
++    for m in a.rows:
++        run_on_gpus(worker, m, a.shared, a.rounds, world=a.ranks)
+diff --git a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/__init__.py b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py
+new file mode 100644
+index 0000000..545e0e2
+--- /dev/null
++++ b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py
+@@ -0,0 +1,107 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Eight-rank contract at the served row counts, with and without the shared expert: eager and graph calls, replayed
++inputs, determinism, rank skew, alternating variants."""
++import torch
++import torch.distributed as dist
++from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8 import ErgoBoundaryComm
++from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.reference import (
++    boundary_reference,
++    reduce_reference,
++)
++
++from tests.multi_gpu import run_on_gpus
++from tests.multi_gpu8 import run_on_8_gpus
++from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, SERVED_ROWS, make
++
++
++def bits(t):
++    return t.contiguous().view(torch.uint8)
++
++
++def check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, tag):
++    b = reduce_reference(parts)
++    s = reduce_reference(shared) if with_shared else None
++    res, y = boundary_reference(b, residual, pw, bc, rc, nw, EPS, s, ss if with_shared else None)
++    # the branch is a rounded bf16 value: where kernel and reference round the shared term one ulp apart, the branch
++    # term ``branch_coef * post`` of the residual moves by up to one bf16 ulp (2^-7) of itself
++    branch_term = (res - rc.double() * residual.double()).abs()
++    err = (rout.double() - res).abs()
++    tol = 2.0**-8 * res.abs() + 2.0**-7 * branch_term + 1e-6 * res.abs().amax(-1, keepdim=True)
++    assert bool((err <= tol).all()), ("residual", tag, float(err.max()), float((err / tol).max()))
++    gain = torch.where(res != 0, (y / res).abs(), torch.zeros_like(y))  # rstd * next_weight per element
++    err = (nxt.double() - y).abs()
++    tol = 2.0**-7 * y.abs() + 2.0**-7 * branch_term * gain + 1e-5 * y.abs().amax(-1, keepdim=True)
++    assert bool((err <= tol).all()), ("next", tag, float(err.max()), float((err / tol).max()))
++    cos = torch.nn.functional.cosine_similarity(nxt.double(), y, dim=1)
++    assert float(cos.min()) >= 0.99999, ("cos", tag, float(cos.min()))
++
++
++def worker(rank, errors):
++    dev = torch.device("cuda", rank)
++    c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
++    for m in SERVED_ROWS:
++        for with_shared in (False, True):
++            parts, shared, residual, pw, bc, rc, nw, ss = make(m, m * 2 + with_shared, dev, dist.get_world_size())
++
++            def call(x, sh):
++                return c.allreduce_residual_norm(x, residual, pw, bc, rc, nw, EPS, sh if with_shared else None,
++                                                 ss if with_shared else None)
++
++            rout, nxt = call(parts[rank], shared[rank])
++            torch.cuda.synchronize()
++            tag = (m, with_shared)
++            check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, ("eager",) + tag)
++            again = call(parts[rank], shared[rank])
++            torch.cuda.synchronize()
++            assert torch.equal(bits(again[1]), bits(nxt)) and torch.equal(bits(again[0]), bits(rout)), ("repeat",) + tag
++            g = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(g):
++                grout, gnxt = call(parts[rank], shared[rank])
++            for it in range(3):
++                gnxt.view(torch.uint8).fill_(255)
++                g.replay()
++                torch.cuda.synchronize()
++                assert torch.equal(bits(gnxt), bits(nxt)) and torch.equal(bits(grout), bits(rout)), ("replay", it) + tag
++            for x in parts + shared:
++                x.neg_()
++            g.replay()
++            torch.cuda.synchronize()
++            check(grout, gnxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, ("changed",) + tag)
++        if rank == 0:
++            print("contract PASS rows", m, flush=True)
++    c.close()
++
++
++def test_allreduce_contract():
++    run_on_8_gpus(worker, timeout=900)
++
++
++def test_allreduce_contract_ranks4():
++    run_on_gpus(worker, world=4, timeout=900)
++
++
++def worker_skew(rank, errors):
++    """Calls queued back to back, variants alternating, a different rank delayed before each, rows changing: the
++    parity sets and the per-row counters stay in step; every output is checked after the whole sequence."""
++    dev = torch.device("cuda", rank)
++    c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
++    history = []
++    rows = (9, 1, 72, 576, 18, 144, 36, 1024)
++    for call in range(48):
++        m = rows[call % len(rows)]
++        with_shared = call % 3 != 0
++        parts, shared, residual, pw, bc, rc, nw, ss = make(m, 5000 + call, dev)
++        if rank == call % 8:
++            torch.cuda._sleep(3_000_000)
++        rout, nxt = c.allreduce_residual_norm(parts[rank], residual, pw, bc, rc, nw, EPS,
++                                              shared[rank] if with_shared else None, ss if with_shared else None)
++        history.append((rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, m))
++    torch.cuda.synchronize()
++    for i, (rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, m) in enumerate(history):
++        check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, with_shared, ("skew", i, m))
++    c.close()
++
++
++def test_rank_skew_and_variants():
++    run_on_8_gpus(worker_skew, timeout=600)
+diff --git a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py
+new file mode 100644
+index 0000000..e181e53
+--- /dev/null
++++ b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py
+@@ -0,0 +1,30 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Inputs of the eight-rank Ergo boundary all-reduce at served shapes, identical on every rank (the oracle needs all
++partials)."""
++import torch
++
++H = 8192
++WORLD = 8
++EPS = 1e-12
++SERVED_ROWS = (1, 9, 18, 36, 72, 144, 288, 576, 1024)
++
++
++def rand(shape, seed, dev, scale=1.0, dtype=torch.bfloat16):
++    g = torch.Generator().manual_seed(seed)
++    return (torch.randn(shape, generator=g) * scale).to(dev, dtype)
++
++
++def make(m, seed, dev, world=WORLD):
++    """(branch partials, shared partials, residual, post_weight, branch_coef, residual_coef, next_weight,
++    shared_scale)."""
++    parts = [rand((m, H), seed * 100 + r, dev, 0.7) for r in range(world)]
++    shared = [rand((m, H), seed * 100 + 10 + r, dev, 0.4) for r in range(world)]
++    residual = rand((m, H), seed * 100 + 20, dev, 3.0, torch.float32)
++    f32 = torch.float32
++    post_w = 1.0 + rand((H,), seed * 100 + 21, dev, 0.2, f32)
++    bc = 0.5 + rand((H,), seed * 100 + 22, dev, 0.1, f32)
++    rc = 1.0 + rand((H,), seed * 100 + 23, dev, 0.1, f32)
++    next_w = 1.0 + rand((H,), seed * 100 + 24, dev, 0.2, f32)
++    sscale = 0.3 + rand((H,), seed * 100 + 25, dev, 0.1, f32)
++    return parts, shared, residual, post_w, bc, rc, next_w, sscale
+diff --git a/tests/norm/ergo_boundary_common/__init__.py b/tests/norm/ergo_boundary_common/__init__.py
+new file mode 100644
+index 0000000..3158f21
+--- /dev/null
++++ b/tests/norm/ergo_boundary_common/__init__.py
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+diff --git a/tests/norm/ergo_boundary_common/test_entry_ranks8.py b/tests/norm/ergo_boundary_common/test_entry_ranks8.py
+new file mode 100644
+index 0000000..912d3ba
+--- /dev/null
++++ b/tests/norm/ergo_boundary_common/test_entry_ranks8.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""On 8 and 4 ranks: the communicator from the entry is the package's; at the smallest and the largest row count
++where the fused call wins (with the shared expert's partial) the reason is None and the call matches the reference;
++row counts where the stock path is faster, unsupported arguments and a closed communicator get a reason."""
++import importlib
++
++import torch
++import torch.distributed as dist
++
++from tests.multi_gpu import run_on_gpus
++from tests.multi_gpu8 import run_on_8_gpus
++from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.test_allreduce import check
++from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, H, make
++
++SERVED = {8: (1, 144), 4: (18, 144)}
++
++
++def body(rank, errors):
++    from amd_kernels.norm import ergo_boundary_common as N
++    from amd_kernels.norm.ergo_boundary_common import host as entry
++
++    world = dist.get_world_size()
++    dev = torch.device("cuda", rank)
++    group = dist.group.WORLD
++    host = importlib.import_module(entry._COMM.hosts[(H, world)])
++    if N.ergo_boundary_comm_blocker(rank, group, dev, hidden=H) is not None:
++        errors.append(f"rank {rank}: factory reason")
++    if "no kernel for hidden=7168" not in N.prepare_ergo_boundary_comm(rank, group, dev, hidden=7168):
++        errors.append(f"rank {rank}: no reason for hidden 7168")
++    comm = N.prepare_ergo_boundary_comm(rank, group, dev, hidden=H)
++    if type(comm) is not host.ErgoBoundaryComm:
++        errors.append(f"rank {rank}: factory built a {type(comm)}")
++        return
++
++    for m in SERVED[world]:
++        parts, shared, residual, pw, bc, rc, nw, ss = make(m, m, dev, world)
++        a = (parts[rank], residual, pw, bc, rc, nw, EPS, shared[rank], ss)
++        if N.allreduce_residual_norm_blocker(comm, *a) is not None:
++            errors.append(f"rank {rank}: reason on served rows {m}")
++        rout, nxt = comm.allreduce_residual_norm(*a)
++        torch.cuda.synchronize()
++        try:
++            check(rout, nxt, parts, shared, residual, pw, bc, rc, nw, ss, True, ("entry", m))
++        except AssertionError as e:
++            errors.append(f"rank {rank}: {e}")
++
++    parts, shared, residual, pw, bc, rc, nw, ss = make(200, 3, dev, world)
++    a = (parts[rank], residual, pw, bc, rc, nw, EPS)
++    reasons = {
++        "stock faster": N.allreduce_residual_norm_blocker(comm, *a, shared[rank], ss),
++        "stock faster without shared": N.allreduce_residual_norm_blocker(comm, parts[rank][:1], residual[:1],
++                                                                         *a[2:]),
++        "dtypes": N.allreduce_residual_norm_blocker(comm, parts[rank], residual.bfloat16(), *a[2:]),
++        "shared scale": N.allreduce_residual_norm_blocker(comm, *a, shared[rank], None),
++    }
++    expect = {
++        "stock faster": "at 200 rows the served path is faster",
++        "stock faster without shared": "at 1 rows the served path is faster",
++        "dtypes": "partials bf16, residual fp32",
++        "shared scale": "a shared partial needs shared_scale",
++    }
++    for k, r in reasons.items():
++        if r is None or expect[k] not in r:
++            errors.append(f"rank {rank}: {k}: {r!r}")
++    comm.close()
++    r = N.allreduce_residual_norm_blocker(comm, *a)
++    if r is None or "closed" not in r:
++        errors.append(f"rank {rank}: closed: {r!r}")
++
++
++def test_ergo_boundary_entry_on_8_ranks():
++    run_on_8_gpus(body, timeout=900)
++
++
++def test_ergo_boundary_entry_on_4_ranks():
++    run_on_gpus(body, world=4, timeout=900)
+diff --git a/tools/ci/targets.tsv b/tools/ci/targets.tsv
+index 7d780ce..6b9fad4 100644
+--- a/tools/ci/targets.tsv
++++ b/tools/ci/targets.tsv
+@@ -132,3 +132,5 @@ decoder/dense_mxfp8_h6144_i6144_ranks2/test_decoder_ranks2.py	2
+ engram/ngram_rows_mxfp8_d256_c24_ranks8/test_ngram_rows_ranks8.py	8
+ moe/fused_ep_mxfp4_h5120_i2304_e48_top6_ranks8/test_fused_ranks8.py	8
+ moe/fused_ep_mxfp4_h5120_i2304_e16_top3_ranks8/test_fused_ranks8.py	8
++norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8	8
++norm/ergo_boundary_common/test_entry_ranks8.py	8

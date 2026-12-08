@@ -1,0 +1,47 @@
+From ad79a23a95bb1229692dda556beaa3b63b8b88ac Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 9 Dec 2026 01:51:43 +1100
+Subject: [PATCH 12/14] [ROCm] Ergo: torch.compile the backbone on ROCm
+
+Without torch.compile and outside the breakable-CUDA-graph architectures
+(none on ROCm for Ergo), the FULL_AND_PIECEWISE default falls back to
+FULL_DECODE_ONLY: every mixed prefill-decode step runs eager. Compiling
+ErgoModel on ROCm restores piecewise CUDA graphs and Inductor's fusions for
+those steps.
+
+AgentX (TP4 + EP4, 4x MI350X, golden AL 3.96): P90 interactivity c8
+147.0 -> 153.7, c12 110.5 -> 119.5 tok/s/user at equal throughput.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/models/ergo/nvidia/model.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/vllm/models/ergo/nvidia/model.py b/vllm/models/ergo/nvidia/model.py
+index 1e885d094e..b7c674c018 100644
+--- a/vllm/models/ergo/nvidia/model.py
++++ b/vllm/models/ergo/nvidia/model.py
+@@ -12,6 +12,7 @@ import torch
+ from torch import nn
+ 
+ import vllm.envs as envs
++from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -149,6 +150,12 @@ class ErgoDecoderLayer(nn.Module):
+         )
+ 
+ 
++# Compiled on ROCm only: there piecewise CUDA graphs cover the mixed
++# prefill-decode steps, which otherwise run eager.
++@support_torch_compile(
++    dynamic_arg_dims={"input_ids": 0, "positions": -1, "inputs_embeds": 0},
++    enable_if=lambda vllm_config: current_platform.is_rocm(),
++)
+ class ErgoModel(nn.Module, EagleModelMixin):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,33 @@
+From 481ba7c6e96da0e7f33c1df9487f54426e83a50c Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Tue, 8 Dec 2026 12:00:18 +1100
+Subject: [PATCH 08/14] [ROCm] MoE: routed scale inside AITER's biased top-k
+
+AITER's biased grouped top-k applies `routed_scaling_factor` after the
+renormalization in the kernel, so the separate multiply (one launch per MoE
+layer) is not needed.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../layers/fused_moe/router/fused_topk_bias_router.py         | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py b/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py
+index 7cea3082d6..f377f99238 100644
+--- a/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py
++++ b/vllm/model_executor/layers/fused_moe/router/fused_topk_bias_router.py
+@@ -293,9 +293,9 @@ def fused_topk_bias(
+                 num_expert_group=num_expert_group,
+                 topk_group=num_expert_group,
+                 need_renorm=renormalize,
++                # In the kernel, after the renormalization: one launch less.
++                routed_scaling_factor=routed_scaling_factor,
+             )
+-            if routed_scaling_factor != 1.0:
+-                topk_weights *= routed_scaling_factor
+             return topk_weights, topk_ids
+ 
+     if (
+-- 
+2.50.1 (Apple Git-155)
+
