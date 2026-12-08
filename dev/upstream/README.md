@@ -4,8 +4,8 @@ Duplicate check (vLLM AGENTS.md: no duplicate PRs) changed the plan:
 
 | Item | Branch | Upstream overlap | Action |
 |---|---|---|---|
-| amd-kernels all-reduce + Ergo boundary (4/8 ranks) + op entry | `andyluo7/amd-kernels:pr-ergo-allreduce-boundary` | none | new PR, body `ak_allreduce_boundary.md` |
-| amd-kernels #30 / #31 | pushed (op entries, entry tests, README) | - | add the section in `ak30_31_op_entry_addendum.md` to both bodies |
+| amd-kernels all-reduce + Ergo boundary (4/8 ranks) + op entry | `andyluo7/amd-kernels:pr-ergo-allreduce-boundary` | none | opened: Inferact/amd-kernels#42 |
+| amd-kernels #30 / #31 | pushed (op entries, entry tests, README) | - | done: op-entry section added to both bodies |
 | PR-A Triton split-K for draft blocks | `ergo/triton-draft-splitk` | vllm#61760 (same change) | no PR; comment `comment_61760_prA.md` |
 | PR-B AITER unified attention JIT warmup + FP8 long prefill | `ergo/aiter-unified-attn` | vllm#49170 (warmup) | comment `comment_49170_warmup.md`; FP8 long prefill (+1.3 % c64) held |
 | PR-C prefill throttle knobs | `ergo/prefill-throttle-options` | - | held: core scheduler fields, mixed results (TTFT down, P90 interactivity down) |
