@@ -12,3 +12,22 @@ Helpers used while building round 6 (the monokernel and the B200 comparison); no
 | `scripts/serve_mono*.sh`, `speed_arm.sh`, `prof_arm.sh`, `prefill_prof.sh` | serve with / without `--monokernel` (+GSM8K), TPOT A/B, profiles |
 | `scripts/agentx1.sh`, `agentx2.sh`, `collect_results.sh`, `agentx_pareto.py` | AgentX sweeps on two nodes, result collection (scrubbed), Pareto chart |
 | `scripts/agentx/` | DP behind a sticky-session proxy, trace analysis |
+| `scripts/tp4_pair.sh` | two TP4 + EP4 AgentX servers a node (GPUs 0-3 and 4-7), each its own client |
+| `scripts/validate_main.sh`, `docker-main/` | an image from vLLM main + the split branches; smoke, GSM8K and AgentX on it |
+| `marlowe_review.md` | MarloweAI's SGLang Ergo stack on MI355X: what we borrowed (TP4 + EP4) and what is left |
+
+## Split branches on vLLM main (not yet proposed upstream)
+
+`andyluo7/vllm`, each on vLLM main `f656ef94f` (Ergo merged as #71117):
+
+| branch | content |
+|---|---|
+| `ergo/triton-draft-splitk` | Triton attention: split-K for non-causal (DSpark draft) blocks, window segments with a query margin (patch 0008) |
+| `ergo/aiter-unified-attn` | AITER unified attention warm-up (no mid-serving JIT) and long prefill chunks through AITER FP8 flash attention (0007, 0010) |
+| `ergo/prefill-throttle-options` | `--prefill-schedule-min-decodes`, `--prefill-schedule-free-tokens`, with a scheduler test (0014) |
+| `ergo/rocm-moe` | Ergo on ROCm: AITER / amd-kernels ReLU² MXFP4 experts, fused EP, fused all-reduce boundary (TP4 / TP8), shared-expert stream, router scale (0001-0006, 0009, 0011, parts of 0012 / 0014) |
+| `ergo/rocm-all` | all of the above, the tested combination (image `docker-main/`: GSM8K 97.12 %) |
+| `ergo/monokernel-wip` | `rocm-all` + the MoE-layer monokernel (0012-0013), not for upstream yet |
+
+amd-kernels: `andyluo7/amd-kernels` branches `ergo-ne64` (64 local experts, prefill-size calls) and `ergo-ranks4`
+(fused all-reduce boundary on 4 ranks).

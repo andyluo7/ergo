@@ -1,0 +1,369 @@
+From a4ba72bc1dd73ae6103ca59277e0f04edf68c618 Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Tue, 8 Dec 2026 13:02:41 +1100
+Subject: [PATCH] norm: Ergo all-reduce + sublayer boundary on four ranks too
+ (TP4)
+
+The rank count becomes a build parameter (4 or 8; the communicator takes it
+from its group): slices of H / world columns, the exchange wave reduces
+SLICE_T / 64 packs a lane, a compute thread's second pack lies NC / SLICE_T
+slices on. The mailbox buffer size does not depend on it. The contract test
+runs on four ranks as well; both pass on MI350X.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../host.py                                   | 17 ++---
+ .../ipc.py                                    |  7 +-
+ .../kernel.py                                 | 64 ++++++++++---------
+ .../norm_math.py                              | 16 ++---
+ .../test_allreduce.py                         |  7 +-
+ .../workload.py                               |  6 +-
+ 6 files changed, 64 insertions(+), 53 deletions(-)
+
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py
+index 5efd2de..cfa12a3 100644
+--- a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/host.py
+@@ -14,7 +14,7 @@ from amd_kernels.common import hip_runtime as ops
+ 
+ from . import kernel as K
+ from .ipc import _f32_bits, _run_compiled, exchange
+-from .kernel import BUF_BYTES, H, MAX_ROWS, WORLD
++from .kernel import BUF_BYTES, H, MAX_ROWS, WORLDS
+ 
+ NAME = "norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8"
+ 
+@@ -55,20 +55,21 @@ def _inputs(mode, n, comm, partial, residual, post_weight, branch_coef, residual
+ @warm_up.entry(NAME, mode=_mode, sizes=_sizes, inputs=_inputs)
+ def allreduce_residual_norm(comm, partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps,
+                             shared=None, shared_scale=None, residual_out=None, next_input=None):
+-    """Reduce ``partial`` (and ``shared``) over the eight ranks and run the Ergo sublayer boundary (reference.py).
++    """Reduce ``partial`` (and ``shared``) over the ranks and run the Ergo sublayer boundary (reference.py).
+     Returns (residual_out fp32, next_input bf16), into ``residual_out`` / ``next_input`` when given."""
+     return comm._launch(partial, residual, post_weight, branch_coef, residual_coef, next_weight, eps, shared,
+                         shared_scale, residual_out, next_input)
+ 
+ 
+ class ErgoBoundaryComm:
+-    """One communicator per stream, created collectively on eight ranks (``dist`` group with a CPU backend).
++    """One communicator per stream, created collectively on four or eight ranks (``dist`` group with a CPU backend).
+     Every call runs on the current stream, in the same order on every rank, with the same row count (1 .. 1024).
+     Nothing is registered for graph capture; 128 MiB of mailboxes per rank."""
+ 
+     def __init__(self, rank, group, device):
+-        if dist.get_world_size(group) != WORLD:
+-            raise ValueError("eight ranks required")
++        self.world = dist.get_world_size(group)
++        if self.world not in WORLDS:
++            raise ValueError(f"{WORLDS} ranks supported")
+         device = torch.device(device)
+         if device.index is None:
+             device = torch.device("cuda", torch.cuda.current_device())
+@@ -76,8 +77,8 @@ class ErgoBoundaryComm:
+             raise ValueError("select this rank device before creating the communicator")
+         self.rank, self.group, self.device = rank, group, device
+         ptr, handle = ops.allocate_shared_buffer_and_handle(BUF_BYTES)
+-        peers = exchange(handle, rank, group)
+-        self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(WORLD)]
++        peers = exchange(handle, rank, group, self.world)
++        self.bufs = [ptr if r == rank else ops.open_mem_handle(peers[r]) for r in range(self.world)]
+         torch.as_tensor(_DevicePointer(ptr, BUF_BYTES), device=device).fill_(255)
+         self.buf_table = torch.tensor(self.bufs, dtype=torch.int64, device=device)
+         self.counts = torch.zeros(MAX_ROWS, dtype=torch.int32, device=device)
+@@ -112,7 +113,7 @@ class ErgoBoundaryComm:
+                 and next_input.dtype == torch.bfloat16 and next_input.is_contiguous()):
+             raise ValueError("residual_out fp32 and next_input bf16, contiguous [rows, 8192]")
+         _run_compiled(
+-            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None), m, self.rank, x.data_ptr(),
++            K.compile_allreduce_ergo_residual_rmsnorm(shared is not None, self.world), m, self.rank, x.data_ptr(),
+             shared.data_ptr() if shared is not None else 0, self.buf_table.data_ptr(), self.counts.data_ptr(),
+             residual.data_ptr(), residual_out.data_ptr(), post_weight.data_ptr(), branch_coef.data_ptr(),
+             residual_coef.data_ptr(), next_weight.data_ptr(), shared_scale.data_ptr() if shared is not None else 0,
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py
+index 56e837b..cf67810 100644
+--- a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/ipc.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+-"""Handle exchange between the eight ranks and the launch of a compiled launcher.
++"""Handle exchange between the ranks and the launch of a compiled launcher.
+ 
+ Adapted from norm/allreduce_attnres_rmsnorm_h7168_ranks8/ipc.py of this repository.
+ """
+@@ -8,7 +8,6 @@ import struct
+ 
+ import torch.distributed as dist
+ 
+-from .norm_math import WORLD
+ 
+ 
+ def _run_compiled(exe, *args):
+@@ -26,9 +25,9 @@ def _f32_bits(v: float) -> int:
+     return struct.unpack("<i", struct.pack("<f", v))[0]
+ 
+ 
+-def exchange(obj, rank: int, group) -> list:
++def exchange(obj, rank: int, group, world: int) -> list:
+     """Every rank's ``obj`` (broadcasts on the CPU group: all_gather_object fails on gloo under inference mode)."""
+-    out = [[None] for _ in range(WORLD)]
++    out = [[None] for _ in range(world)]
+     out[rank][0] = obj
+     ranks = sorted(dist.get_process_group_ranks(group=group))
+     for i, r in enumerate(ranks):
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py
+index 727cab1..b699f66 100644
+--- a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/kernel.py
+@@ -23,7 +23,7 @@ from flydsl.expr.typing import T, as_ir_value
+ from flydsl.expr.typing import Vector as Vec
+ 
+ from .norm_math import (
+-    H, PRELOAD_HINTS, SYS, WORLD, compiler_barrier, lds_load16, lds_store16, load_ptrs, pk_bf16, rsq, sel8, vstore,
++    H, PRELOAD_HINTS, SYS, WORLD, compiler_barrier, lds_load16, lds_store16, load_ptrs, pk_bf16, rsq, sel, vstore,
+     wave_sum_lane63,
+ )
+ 
+@@ -31,14 +31,13 @@ NC = H // 16  # compute threads: thread t owns the 16 B packs of columns 8t and
+ NW = NC // 64
+ PACKS = 2
+ POS = H // 8  # 16 B packs of a row
+-SLICE_T = POS // WORLD  # packs of one rank's slice
+-SLICE_B = H * 2 // WORLD
+ ROW_B = H * 2
+ MAX_INPUTS = 2
+-SLOT_B = MAX_INPUTS * SLICE_B  # one (row, source) mailbox slot: the slices of both inputs
+ MAX_ROWS = 1024
+-MAILBOX_SET = MAX_ROWS * WORLD * SLOT_B  # one phase, one parity: [row][source rank][input][slice]
+-BUF_BYTES = 4 * MAILBOX_SET
++# One phase and parity of mailboxes holds [row][source rank][input][slice]: H * 2 * MAX_INPUTS bytes a row whatever
++# the rank count.
++BUF_BYTES = 4 * MAX_ROWS * ROW_B * MAX_INPUTS
++WORLDS = (4, 8)
+ EMPTY = -1
+ PROBES = 7  # probe packets per peer slice
+ NORMS = 3  # shared, branch, residual
+@@ -82,16 +81,23 @@ def _sendable(v):
+ 
+ @functools.cache
+ @launcher
+-def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+-    """``shared``: a second input (the shared expert's partial) is reduced and normalized into the branch."""
++def compile_allreduce_ergo_residual_rmsnorm(shared: bool, world: int = WORLD):
++    """``shared``: a second input (the shared expert's partial) is reduced and normalized into the branch.
++    ``world``: the rank count (4 or 8)."""
++    assert world in WORLDS
+     nin = 2 if shared else 1
+-    name = "allreduce_ergo_residual_rmsnorm_h8192_ranks8" + ("_shared" if shared else "")
++    name = f"allreduce_ergo_residual_rmsnorm_h8192_ranks{world}" + ("_shared" if shared else "")
+     block = NC + 64
++    slice_t = POS // world  # packs of one rank's slice
++    slice_b = H * 2 // world
++    slot_b = MAX_INPUTS * slice_b  # one (row, source) mailbox slot: the slices of both inputs
++    own_n = slice_t // 64  # packs of this rank's slice a lane of the exchange wave reduces
++    pack_step = NC // slice_t  # slices between a compute thread's two packs
+ 
+     @fx.struct
+     class Shared:
+         part: fx.Array[fx.Float32, NORMS * 8, 16]
+-        own: fx.Array[fx.Int32, nin * SLICE_T * 4, 16]
++        own: fx.Array[fx.Int32, nin * slice_t * 4, 16]
+ 
+     @flyc.kernel(name=name, known_block_size=[block, 1, 1])
+     def kernel(
+@@ -123,17 +129,17 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+         def at(addr, nbytes):
+             return buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=nbytes)
+ 
+-        bs = load_ptrs(arg_bufs)
++        bs = load_ptrs(arg_bufs, world)
+         cr = at(arg_cnt, MAX_ROWS * 4)
+         e = fx.Int32(buffer_ops.buffer_load(cr, row, vec_width=1, dtype=fx.Int32, is_scalar=True))
+         par = e & 1
+-        mine = sel8(i32_me, bs)
++        mine = sel(i32_me, bs)
+         rs_mine = at(mine, BUF_BYTES)
+         inputs = [arg_x, arg_s][:nin]
+ 
+         def slot32(phase, src, inp):
+             """Byte offset of the (row, src, input) slice in a mailbox set of ``phase`` (0, 1)."""
+-            return (((phase * 2 + par) * MAX_ROWS + row) * WORLD + src) * SLOT_B + inp * SLICE_B
++            return (((phase * 2 + par) * MAX_ROWS + row) * world + src) * slot_b + inp * slice_b
+ 
+         def mbox_load(off_bytes, ok):
+             return pack(rs_mine, off_bytes // 4, ok, SYS)
+@@ -154,8 +160,8 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+                 big = Vec.from_elements([fx.Int32(v[k]) for v in news for k in range(4)], fx.Int32)
+             return [Vec.from_elements([fx.Int32(big[4 * i + k]) for k in range(4)], fx.Int32) for i in range(n)]
+ 
+-        sl = tx // SLICE_T  # compute thread: slice of its pack 0 (pack 1 lies in slice sl + 4)
+-        idx = tx - sl * SLICE_T
++        sl = tx // slice_t  # compute thread: slice of its pack 0 (pack 1 lies in slice sl + pack_step)
++        idx = tx - sl * slice_t
+ 
+         def block_sum(value, slot):
+             """Sum over the row of the per-thread ``value``: wave sums in LDS, added in wave order (one barrier)."""
+@@ -174,37 +180,37 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+             """The ninth wave: phase 1 in, reduce this rank's slices, phase 2 out, own slices into LDS."""
+             cl = tx - NC
+             fx.rocdl.s_setprio(3)
+-            own_idx = [cl, cl + 64]
++            own_idx = [cl + 64 * j for j in range(own_n)]
+             mine_parts = []
+             for i in range_constexpr(nin):
+                 xrow = at(inputs[i] + fx.Int64(row) * ROW_B, ROW_B)
+-                mine_parts.append([pack(xrow, (i32_me * SLICE_T + own_idx[j]) * 4) for j in range_constexpr(2)])
+-            pr_ok = cl < (WORLD - 1) * PROBES
++                mine_parts.append([pack(xrow, (i32_me * slice_t + own_idx[j]) * 4) for j in range_constexpr(own_n)])
++            pr_ok = cl < (world - 1) * PROBES
+             sp = cl // PROBES
+             pr_rank = sp + (sp >= i32_me).select(fx.Int32(1), fx.Int32(0))
+-            pr_addr = slot32(0, pr_rank, 0) + ((cl - sp * PROBES + 1) * (SLICE_T // PROBES) - 1) * 16
++            pr_addr = slot32(0, pr_rank, 0) + ((cl - sp * PROBES + 1) * (slice_t // PROBES) - 1) * 16
+             probe = mbox_load(pr_addr, pr_ok)
+             while pr_ok & _empty(probe):
+                 compiler_barrier()
+                 probe = mbox_load(pr_addr, pr_ok)
+             for i in range_constexpr(nin):  # one input at a time: the template's register footprint
+-                flat = [(s, j) for j in range(2) for s in range(WORLD)]
++                flat = [(s, j) for j in range(own_n) for s in range(world)]
+                 addrs = [slot32(0, s, i) + own_idx[j] * 16 for s, j in flat]
+                 oks = [i32_me != s for s, j in flat]
+                 got = poll_all(addrs, oks, [mbox_load(a, ok) for a, ok in zip(addrs, oks)])
+-                for j in range_constexpr(2):
+-                    srcs = [(i32_me == r_).select(mine_parts[i][j], got[flat.index((r_, j))]) for r_ in range(WORLD)]
++                for j in range_constexpr(own_n):
++                    srcs = [(i32_me == r_).select(mine_parts[i][j], got[flat.index((r_, j))]) for r_ in range(world)]
+                     lo = (srcs[0] << 16).bitcast(fx.Float32)
+                     hi = (srcs[0] & -65536).bitcast(fx.Float32)
+-                    for r_ in range_constexpr(1, WORLD):
++                    for r_ in range_constexpr(1, world):
+                         lo = lo + (srcs[r_] << 16).bitcast(fx.Float32)
+                         hi = hi + (srcs[r_] & -65536).bitcast(fx.Float32)
+                     red = Vec.from_elements([pk_bf16(lo[k], hi[k]) for k in range_constexpr(4)], fx.Int32)
+                     send = _sendable(red)
+-                    for d in range_constexpr(WORLD):
++                    for d in range_constexpr(world):
+                         if i32_me != d:
+                             vstore(bs[d] + fx.Int64(slot32(1, i32_me, i) + own_idx[j] * 16), send)
+-                    lds_store16(l_own + (i * SLICE_T + own_idx[j]) * 16, red)
++                    lds_store16(l_own + (i * slice_t + own_idx[j]) * 16, red)
+                 for q in range_constexpr(len(flat)):
+                     mbox_store(addrs[q], empty, oks[q])
+             fx.rocdl.s_waitcnt(lgkmcnt=0)
+@@ -219,9 +225,9 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+                 xrow = at(inputs[i] + fx.Int64(row) * ROW_B, ROW_B)
+                 xp.append([pack(xrow, off[p]) for p in range_constexpr(PACKS)])
+                 for p in range_constexpr(PACKS):
+-                    k = sl + 4 * p
++                    k = sl + pack_step * p
+                     if k != i32_me:
+-                        vstore(sel8(k, bs) + fx.Int64(slot32(0, i32_me, i) + idx * 16), _sendable(xp[i][p]))
++                        vstore(sel(k, bs) + fx.Int64(slot32(0, i32_me, i) + idx * 16), _sendable(xp[i][p]))
+             # weights and the residual while the packets travel (fp32: two 16 B loads per pack)
+             wr = [at(a, H * 4) for a in (arg_pw, arg_bc, arg_rc, arg_nw)]
+             rrow = at(arg_res + fx.Int64(row) * (H * 4), H * 4)
+@@ -236,7 +242,7 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+             if const_expr(shared):
+                 ssr = at(arg_ss, H * 4)
+                 sscale = [f32x8(ssr, p) for p in range_constexpr(PACKS)]
+-            ks = [sl + 4 * p for p in range(PACKS)]
++            ks = [sl + pack_step * p for p in range(PACKS)]
+             recv = []
+             for i in range_constexpr(nin):
+                 addrs = [slot32(1, k, i) + idx * 16 for k in ks]
+@@ -248,7 +254,7 @@ def compile_allreduce_ergo_residual_rmsnorm(shared: bool):
+             fx.gpu.barrier()  # the reduced own slices are in LDS
+             u = []
+             for i in range_constexpr(nin):
+-                own_d = lds_load16(l_own + (i * SLICE_T + idx) * 16)
++                own_d = lds_load16(l_own + (i * slice_t + idx) * 16)
+                 u.append([_unpack8(Vec.from_elements([(ks[p] == i32_me).select(fx.Int32(own_d[k]),
+                                                                                fx.Int32(recv[i][p][k]))
+                                                       for k in range_constexpr(4)], fx.Int32))
+diff --git a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py
+index e734809..ec3fa84 100644
+--- a/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py
++++ b/amd_kernels/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/norm_math.py
+@@ -60,19 +60,19 @@ def exp2(x):
+     return fx.Float32(_rocdl_ops.exp2(T.f32, as_ir_value(x)))
+ 
+ 
+-def sel8(p, a):
+-    """a[p] for a runtime p in [0, 8) over a list of eight values."""
+-    out = a[7]
+-    for i in range(6, -1, -1):
++def sel(p, a):
++    """a[p] for a runtime p in [0, len(a))."""
++    out = a[-1]
++    for i in range(len(a) - 2, -1, -1):
+         out = (p == i).select(a[i], out)
+     return out
+ 
+ 
+-def load_ptrs(addr):
+-    """The 8 int64 at ``addr`` (scalar loads)."""
+-    tr = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=WORLD * 8)
++def load_ptrs(addr, world=WORLD):
++    """The ``world`` int64 at ``addr`` (scalar loads)."""
++    tr = buffer_ops.create_buffer_resource_from_addr(addr, num_records_bytes=world * 8)
+     out = []
+-    for h in range_constexpr(4):
++    for h in range_constexpr(world // 2):
+         v = Vec(buffer_ops.buffer_load(tr, h * 4, vec_width=4, is_scalar=True))
+         for i in range_constexpr(2):
+             lo = fx.Int64(fx.Int32(v[2 * i])) & fx.Int64(0xFFFFFFFF)
+diff --git a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py
+index 5d9944a..545e0e2 100644
+--- a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py
++++ b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/test_allreduce.py
+@@ -10,6 +10,7 @@ from amd_kernels.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.reference imp
+     reduce_reference,
+ )
+ 
++from tests.multi_gpu import run_on_gpus
+ from tests.multi_gpu8 import run_on_8_gpus
+ from tests.norm.allreduce_ergo_residual_rmsnorm_h8192_ranks8.workload import EPS, SERVED_ROWS, make
+ 
+@@ -41,7 +42,7 @@ def worker(rank, errors):
+     c = ErgoBoundaryComm(rank, dist.group.WORLD, dev)
+     for m in SERVED_ROWS:
+         for with_shared in (False, True):
+-            parts, shared, residual, pw, bc, rc, nw, ss = make(m, m * 2 + with_shared, dev)
++            parts, shared, residual, pw, bc, rc, nw, ss = make(m, m * 2 + with_shared, dev, dist.get_world_size())
+ 
+             def call(x, sh):
+                 return c.allreduce_residual_norm(x, residual, pw, bc, rc, nw, EPS, sh if with_shared else None,
+@@ -76,6 +77,10 @@ def test_allreduce_contract():
+     run_on_8_gpus(worker, timeout=900)
+ 
+ 
++def test_allreduce_contract_ranks4():
++    run_on_gpus(worker, world=4, timeout=900)
++
++
+ def worker_skew(rank, errors):
+     """Calls queued back to back, variants alternating, a different rank delayed before each, rows changing: the
+     parity sets and the per-row counters stay in step; every output is checked after the whole sequence."""
+diff --git a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py
+index bf76a56..e181e53 100644
+--- a/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py
++++ b/tests/norm/allreduce_ergo_residual_rmsnorm_h8192_ranks8/workload.py
+@@ -15,11 +15,11 @@ def rand(shape, seed, dev, scale=1.0, dtype=torch.bfloat16):
+     return (torch.randn(shape, generator=g) * scale).to(dev, dtype)
+ 
+ 
+-def make(m, seed, dev):
++def make(m, seed, dev, world=WORLD):
+     """(branch partials, shared partials, residual, post_weight, branch_coef, residual_coef, next_weight,
+     shared_scale)."""
+-    parts = [rand((m, H), seed * 100 + r, dev, 0.7) for r in range(WORLD)]
+-    shared = [rand((m, H), seed * 100 + 10 + r, dev, 0.4) for r in range(WORLD)]
++    parts = [rand((m, H), seed * 100 + r, dev, 0.7) for r in range(world)]
++    shared = [rand((m, H), seed * 100 + 10 + r, dev, 0.4) for r in range(world)]
+     residual = rand((m, H), seed * 100 + 20, dev, 3.0, torch.float32)
+     f32 = torch.float32
+     post_w = 1.0 + rand((H,), seed * 100 + 21, dev, 0.2, f32)
+-- 
+2.50.1 (Apple Git-155)
+

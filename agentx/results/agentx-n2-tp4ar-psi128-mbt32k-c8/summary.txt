@@ -1,0 +1,1 @@
+agentx-n2-tp4ar-psi128-mbt32k-c8 out=290 tok/s in=39031 tok/s req=353 err=0.0% TTFT p50/p90/p99=914/2530/6471 ms ITL p50/p99=4.20/21.7 ms intvty p50=238 e2e p50/p99=2.4/48.6 s prefix_hit=0.923 (theory 0.977) AL=3.96 preempt=0

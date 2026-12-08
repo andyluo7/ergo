@@ -1,0 +1,1 @@
+agentx-n1-main2-tp4-c12        out=343 tok/s in=54054 tok/s req=492 err=0.0% TTFT p50/p90/p99=1349/3871/11180 ms ITL p50/p99=5.31/28.3 ms intvty p50=188 e2e p50/p99=3.1/46.3 s prefix_hit=0.907 (theory 0.971) AL=3.96 preempt=0

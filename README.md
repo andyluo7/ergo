@@ -427,6 +427,13 @@ See [`agentx/`](agentx/README.md#against-sglang-on-8x-b200-december-2026): every
 - `0014`: in-place relu2 on that stream; `--prefill-schedule-min-decodes` and `--prefill-schedule-free-tokens` for the prefill throttle.
 - `configs/`: bf16 GEMM rows for the decode projections at M 16–32.
 
+### Seventh round: TP4 + EP4 servers (`patches/0015`, `amd-kernels/0003`)
+
+See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP4 + EP4 server on 4 GPUs (the layout of MarloweAI's SGLang Ergo setup on MI355X, reviewed in [`dev/marlowe_review.md`](dev/marlowe_review.md)) beats SGLang B200's c16-c32 points by 3-13 % in throughput per GPU at higher interactivity.
+- `amd-kernels/0003`: the fused all-reduce + sublayer boundary on four ranks as well as eight.
+- `0015`: Ergo takes that boundary at TP4 (and with it the shared-expert stream).
+- The whole series is also rebased on vLLM main as split branches (`dev/README.md`); no upstream PRs opened yet.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.

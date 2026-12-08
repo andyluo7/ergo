@@ -1,0 +1,65 @@
+From 90898b6c368556d593d03d92de631583f496e74c Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Tue, 8 Dec 2026 14:49:56 +1100
+Subject: [PATCH] [ROCm] Ergo: fused all-reduce boundary at TP4 too
+
+amd-kernels' all-reduce + Ergo sublayer boundary now builds for four ranks
+as well as eight (andyluo7/amd-kernels ergo-ranks4), so TP4 + EP4 serving
+takes it (and with it the shared-expert stream).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/models/ergo/nvidia/model.py             | 6 +++---
+ vllm/models/ergo/nvidia/ops/fused_ar_norm.py | 6 +++---
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/models/ergo/nvidia/model.py b/vllm/models/ergo/nvidia/model.py
+index b282202429..403ef57e13 100644
+--- a/vllm/models/ergo/nvidia/model.py
++++ b/vllm/models/ergo/nvidia/model.py
+@@ -47,15 +47,15 @@ _EXPERT_WHOLE_RE = re.compile(r"(.+\.feed_forward)\.(up_proj|down_proj)(_scale)?
+ 
+ 
+ def _fused_ar_norm(vllm_config: VllmConfig) -> bool:
+-    """Whether the TP8 all-reduces run inside the sublayer boundary kernel."""
++    """Whether the TP all-reduces run inside the sublayer boundary kernel."""
+     parallel_config = vllm_config.parallel_config
+     if not envs.VLLM_ROCM_ERGO_FUSED_AR_NORM:
+         return False
+     reason = None
+     if not current_platform.is_rocm() or amd_kernels_boundary() is None:
+         reason = "it needs ROCm and the amd-kernels package"
+-    elif parallel_config.tensor_parallel_size != 8:
+-        reason = "it needs tensor parallelism over exactly 8 ranks"
++    elif parallel_config.tensor_parallel_size not in (4, 8):
++        reason = "it needs tensor parallelism over 4 or 8 ranks"
+     elif parallel_config.use_sequence_parallel_moe:
+         reason = "sequence-parallel MoE is not supported"
+     if reason is not None:
+diff --git a/vllm/models/ergo/nvidia/ops/fused_ar_norm.py b/vllm/models/ergo/nvidia/ops/fused_ar_norm.py
+index 759beb1e76..14aae8a760 100644
+--- a/vllm/models/ergo/nvidia/ops/fused_ar_norm.py
++++ b/vllm/models/ergo/nvidia/ops/fused_ar_norm.py
+@@ -1,8 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""TP8 all-reduce fused into the Ergo sublayer boundary on ROCm (amd-kernels,
++"""TP4 / TP8 all-reduce fused into the Ergo sublayer boundary on ROCm (amd-kernels,
+ FlyDSL): the row-parallel partials of the branch (and of the shared expert)
+-are reduced over the eight TP ranks and normalized in one launch, in place of
++are reduced over the TP ranks and normalized in one launch, in place of
+ an all-reduce per partial and the Triton `ergo_residual_norm`."""
+ 
+ import functools
+@@ -130,7 +130,7 @@ def allreduce_residual_norm(
+     shared: torch.Tensor | None = None,
+     shared_scale: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+-    """`residual_norm` of the TP8 all-reduced `branch` (and `shared`), given
++    """`residual_norm` of the TP all-reduced `branch` (and `shared`), given
+     their unreduced row-parallel partials."""
+     branch = branch.contiguous()
+     shared = None if shared is None else shared.contiguous()
+-- 
+2.50.1 (Apple Git-155)
+

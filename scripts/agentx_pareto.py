@@ -32,6 +32,10 @@ for system in ("MI350X", "B200"):
     for x, y, lab in fr:
         ax.annotate(lab, (x, y), textcoords="offset points", xytext=(5, 5 if system == "MI350X" else -12),
                     fontsize=7.5, color=COLORS[system])
+tp4 = [r for r in rows if r["system"] == "MI350X" and r["label"].startswith("TP4")]
+if tp4:
+    ax.scatter([float(r["p90_intvty"]) for r in tp4], [float(r["tput_per_gpu"]) for r in tp4], s=70, marker="D",
+               facecolors="none", edgecolors=COLORS["MI350X"], lw=1.5, label="MI350X TP4 + EP4 (one 4-GPU server)")
 ax.set_xlabel("P90 interactivity (tok/s/user)")
 ax.set_ylabel("Total throughput per GPU (tok/s)")
 ax.set_title("Ergo AgentX (cc-traces-weka, golden AL k6 3.96): MI350X vLLM vs B200 SGLang, measured")

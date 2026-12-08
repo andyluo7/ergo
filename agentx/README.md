@@ -8,20 +8,24 @@ Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on
 
 Both systems measured by us with the same client, corpus and settings: `agentx-harness` 1.0.14, `semianalysis_cc_traces_weka_062126`, FAST mode (1200 s, one warm-up request per lane), DSpark k=6 at InferenceX's golden acceptance length 3.96. Total throughput per GPU counts input (cached included) and output tokens; interactivity is 1 / P90 of the per-request inter-token latency. B200: `lmsysorg/sglang:ergo` with the SGLang cookbook's Balanced MegaMoE + DSpark + FP8 KV flags (`scripts/b200_sglang_point.sh`, raw artifacts not included). MI350X: the points below (`agentx_pareto.py` on `pareto_mi350x_vs_b200.csv`).
 
-Every measured B200 point is beaten on both axes by a measured MI350X point:
+Every measured B200 point is beaten on both axes by a measured MI350X point (TP8 + EP8 on 8 GPUs, or, from round 7,
+one TP4 + EP4 server on 4 GPUs, see the TP4 section below):
 
 | B200 point | B200 tok/s/GPU @ tok/s/user | MI350X point | MI350X tok/s/GPU @ tok/s/user |
 |---|---|---|---|
 | c1 | 2,879 @ 270.2 | c1 | 2,896 @ 296.1 |
 | c8, `--prefill-decode-interval 96` | 6,092 @ 207.8 | c10 | 7,390 @ 214.2 |
-| c16, pdi 96 | 9,068 @ 152.8 | c20 | 10,043 @ 157.1 |
-| c24, pdi 96 | 11,950 @ 129.0 | c24 | 12,388 @ 132.4 |
-| c32, pdi 96 | 13,340 @ 113.2 | c26 | 14,173 @ 114.9 |
-| c32, max running 40, pdi 48 | 14,751 @ 111.0 | c27, 16K batched tokens, psi 128 | 14,900 @ 113.0 |
+| c16, pdi 96 | 9,068 @ 152.8 | TP4 c8 | 10,008 @ 159.7 |
+| c24, pdi 96 | 11,950 @ 129.0 | TP4 c10 | 13,458 @ 138.9 |
+| c32, pdi 96 | 13,340 @ 113.2 | TP4 c12 | 13,695 @ 125.5 |
+| c32, max running 40, pdi 48 | 14,751 @ 111.0 | TP4 c14 | 15,410 @ 113.0 |
 | c32 (default) | 15,191 @ 54.2 | c32 | 17,830 @ 91.4 |
 | c64, max running 72, pdi 16 | 10,946 @ 51.7 | c64, 32 active, psi 16 | 25,033 @ 41.7 |
 
-The margin at B200's 111 tok/s/user point is within run-to-run noise (about 2 % in throughput and up to 5-8 % in interactivity between repeated runs near the knee); elsewhere it is 3-30 %. At the same concurrency c16 B200 stays about 2 % ahead in throughput: its prefill (time to first token p50 183 ms vs our ~1 s) completes more agent turns, while our P90 interactivity is equal. The c1, c8 and c64 MI350X points are from the `0011` image (sections below); the rest are this round's.
+With the TP4 points the margins are 3-13 % in throughput (10-13 % at B200 c16 and c24) at higher interactivity across B200's c16-c32
+range (round 6, TP8 only: within noise at B200's 111 tok/s/user point and about 2 % behind at c16). Run-to-run noise
+is about 2 % in throughput and up to 5-8 % in interactivity near the knee. The c1, c8 and c64 MI350X points are from
+the `0011` image (sections below).
 
 MI350X recipe for this round: `0001`-`0014` (the monokernel in `0012`-`0013` is off without `--monokernel`), the tuned GEMM rows, `scripts/serve_recommended.sh` with `K=6`, golden AL 3.96, `--max-num-batched-tokens 32768` (16384 where noted), `--prefill-schedule-interval 96` (psi; 128 where noted), and the environment `VLLM_ROCM_ERGO_FUSED_AR_NORM=1 VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`, Rust frontend. Results: `results/agentx-n1-*`, `results/agentx-n2-*` (two 8x MI350X nodes, 1000 W).
 
@@ -31,6 +35,40 @@ What this round changed and what each did:
 - Tuned bf16 GEMM rows for M 16-32 (5 rows; the tuner found no valid candidate for the other M 16-64 shapes). Within noise at c16, c24 129.3 -> 132.4.
 - `0014`: `--prefill-schedule-min-decodes N` (the throttle only with at least N decoding requests, SGLang's `--prefill-decode-interval-min-bs`) and `--prefill-schedule-free-tokens N` (never throttle a prefill of at most N new tokens). Both cut TTFT (c16 p50 1,030 -> 165-650 ms) but cost P90 interactivity; none is on the frontier.
 - `0012`-`0013`: an MoE-layer monokernel (`vllm/models/ergo/amd/mono`, one FlyDSL launch from the attention output to the next layer's input, 1-16 rows, `--monokernel`). Correct (outputs within 1e-6 cosine of a torch reference on 8 GPUs, coherent serving output), but not faster than the stock path yet: 63 / 114 / 138 us per layer at 1 / 8 / 16 rows against ~120 us for the same part of the stock layer at 8 rows; serving TPOT c1 2.42 vs 2.48 ms, c2 3.07 vs 2.54 ms.
+
+## TP4 + EP4 servers (December 2026, round 7)
+
+AgentX divides throughput by the GPUs a server uses. Following MarloweAI's SGLang setup on MI355X (one TP4 + EP4 server
+on 4 GPUs; review of their stack in `dev/marlowe_review.md`), we measured one TP4 + EP4 server on 4 MI350X GPUs per
+point, two servers per node on GPUs 0-3 and 4-7 (`dev/scripts/tp4_pair.sh`), otherwise this round's recipe (`K=6`,
+golden AL 3.96, psi 96, 16K batched tokens). The TP4 KV pool is 11.3M tokens per server.
+
+| Concurrency (one 4-GPU server) | TP4 + EP4 | + fused all-reduce boundary on 4 ranks |
+|---|---|---|
+| c6 | 7,168 @ 165.0 | |
+| c8 | 9,947 @ 152.2 | 10,008 @ 159.7 |
+| c10 | 13,339 @ 133.2 | 13,458 @ 138.9 |
+| c12 | 13,720 @ 124.2 | 13,695 @ 125.5; psi 128 + 32K batched tokens: 13,799 @ 132.1 |
+| c14 | 15,044 @ 106.1 | 15,410 @ 113.0 |
+| c16 | 15,679 @ 90.4 | 15,690 @ 89.1 |
+
+(tok/s/GPU @ P90 tok/s/user; results `results/agentx-n*-tp4*`, each a 4-GPU server, so per-GPU = total / 4.) A
+repeat of the fused-boundary c8 / c12 points gave 10,008 @ 166.6 and 13,866 @ 124.8. psi 128 with 32K batched tokens
+was within noise at c8, c10, c14 and c16. GSM8K on a TP4 server with the fused boundary: 97.04 %. The fused all-reduce
+boundary now builds for four ranks (`andyluo7/amd-kernels`
+branch `ergo-ranks4`, contract test passing on 4 and 8 ranks), which also turns on the shared-expert stream at TP4.
+
+Against the B200 points: TP4 c8 beats B200 c16 (9,068 @ 152.8) by 10 % in throughput at higher interactivity, c10
+beats B200 c24 (11,950 @ 129.0) by 13 %, c12 beats B200 c32 pdi 96 (13,340 @ 113.2), and c14 beats B200's best c32
+(14,751 @ 111.0) on both axes. TP8 + EP8 stays better below about c8 (higher interactivity) and above c16 (higher
+throughput). TTFT is higher at TP4 (p50 0.8-1.8 s).
+
+The same stack rebased on vLLM main (`andyluo7/vllm` `ergo/rocm-all`, image from `dev/docker-main/`) decodes at the
+same speed (identical decode-kernel time in a c8 / 32K profile, equal random-prompt throughput at c1-c16, 64K TTFT
+3 % slower) and scores GSM8K 97.12 % (TP8) / 97.04 % (TP4), but its AgentX P90 interactivity is 6-12 % lower (TP8 c16
+141.8 vs 150-153; TP4 c8 147.0 vs 160-167; TP4 c12 110.5 vs 125) with the median per-request ITL unchanged: the tail,
+not the decode step, got slower. Not yet explained (candidates: the newer Rust frontend's streaming, scheduler
+changes on main).
 
 ## Current recipe and numbers
 

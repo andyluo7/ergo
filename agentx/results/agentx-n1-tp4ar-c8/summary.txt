@@ -1,0 +1,1 @@
+agentx-n1-tp4ar-c8             out=291 tok/s in=39741 tok/s req=361 err=0.0% TTFT p50/p90/p99=772/1909/5913 ms ITL p50/p99=4.22/18.5 ms intvty p50=237 e2e p50/p99=2.3/31.4 s prefix_hit=0.925 (theory 0.977) AL=3.96 preempt=0

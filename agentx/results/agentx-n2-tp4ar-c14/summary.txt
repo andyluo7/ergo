@@ -1,0 +1,1 @@
+agentx-n2-tp4ar-c14            out=459 tok/s in=61180 tok/s req=534 err=0.0% TTFT p50/p90/p99=1464/3757/10920 ms ITL p50/p99=5.80/27.9 ms intvty p50=172 e2e p50/p99=3.9/70.4 s prefix_hit=0.907 (theory 0.967) AL=3.96 preempt=0
