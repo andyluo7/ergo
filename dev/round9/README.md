@@ -82,5 +82,6 @@ Launch time (CUDA graph of 32 launches, hot routing):
 | 8 | 113.4 | 125.8 | 121.5 | 122.8 |
 | 16 | 134.9 | 144.8 | 145.1 | 146.6 |
 
-The front v2 saves 1.7-4.3 us of v1's cost at 1-8 rows (the hand-off it drops); the KV insert costs 1.3-1.5 us in the
-launch in place of the ~4.5 us cache-update kernel.
+Measured against the no-front launch of the same run, front v1 cost 7.2 / 9.7 / 9.0 us and front v2 5.4 / 8.1 / 10.2 us
+at 1 / 8 / 16 rows: 1.6-1.8 us less at 1-8 rows (the hand-off it drops), 1.2 us more at 16. The KV insert costs
+1.3-1.5 us in the launch in place of the ~4.5 us cache-update kernel.
