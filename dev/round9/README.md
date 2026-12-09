@@ -97,3 +97,14 @@ Launch time (CUDA graph of 32 launches, hot routing):
 Measured against the no-front launch of the same run, front v1 cost 7.2 / 9.7 / 9.0 us and front v2 5.4 / 8.1 / 10.2 us
 at 1 / 8 / 16 rows: 1.6-1.8 us less at 1-8 rows (the hand-off it drops), 1.2 us more at 16. The KV insert costs
 1.3-1.5 us in the launch in place of the ~4.5 us cache-update kernel.
+
+Serving (TP8 + EP8, node -2, image `mono-r9b`: the monokernel for steps of up to 8 rows with front v2 and the KV
+insert). GSM8K 97.75 % (400 questions, real acceptance). Random 4K / 1K prompts, acceptance fixed at 3.96, output tok/s:
+
+| c | stock | monokernel, no KV insert | monokernel v2 |
+|---:|---:|---:|---:|
+| 1 | 353.2 | 369.1 | 379.3 (+7.4 %) |
+| 2 | 630.6 | 628.0 | 631.2 |
+| 4 | 1,059.8 | 1,055.6 | 1,054.5 |
+
+At c2 / c4 the steps are wider than 8 rows and take the stock path (the 8-row cap removed the c2 loss of round 8).
