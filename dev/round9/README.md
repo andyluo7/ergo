@@ -156,3 +156,7 @@ Official results need native reductions (BF16 inputs, FP32 accumulation), so the
 | TP8 + EP8, DBO | 16 | 8,830 @ 145.2 | 8,690 @ 141.4 (-1.6 % / -2.6 %) | 2,659 -> 3,134 ms |
 | TP8 + EP8, DBO | 24 | 12,255 @ 125.8 | 11,897 @ 121.6 (-2.9 % / -3.3 %) | 3,344 -> 3,849 ms |
 | TP4 + EP4 (two servers, mean) | 8 | 9,872 @ 149.7 | 9,870 @ 149.6 (equal) | 1,999 -> 2,497 ms |
+| TP4 + EP4 (two servers, mean) | 12 | 13,720 @ 115.8 | 13,384 @ 103.4 (-2.4 % / -10.7 %) | 3,694 -> 4,705 ms |
+
+INT4 QuickReduce was worth 2-3 % at TP8 and up to 11 % P90 interactivity at TP4 c12 (prefill all-reduces at TP4 move
+twice the bytes a rank); the compliant recipe drops it, so these rows replace the round 6-9 points for official use.
