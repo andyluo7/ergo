@@ -43,10 +43,16 @@ TP8 + EP8 c16, identical flags:
 | main (`main3`: vLLM 0.35.0rc1, torch 2.14, AITER 0.1.30.post2, FlyDSL 0.5.3) | 8,727 @ 142.9 | 4.01 ms |
 | main with AITER 0.1.29.post1 (JIT modules rebuilt for torch 2.14) | 8,783 @ 138.3 | 4.10 ms |
 
-AITER is not the cause: main with 0.1.29 is as slow as main. The gap (-5 % P90 interactivity, +13 % ITL p50) is in
-vLLM 0.35 / torch 2.14 / FlyDSL 0.5.3. Next bisection steps: FlyDSL 0.5.0 in the main image (the monokernel-free
-FlyDSL kernels are amd-kernels' experts and boundary), then vLLM main's model runner / scheduler commits between
-`217c2e30e` and `899943466`.
+AITER is not the cause: main with 0.1.29 is as slow as main.
+
+Profile of steady decode outside AgentX (torch profiler, rank 0, 3 s window, c8, random 32K prompts, acceptance 3.96;
+`dev/scripts/step_overlap.py`, `gap_analysis.py`): the two images take the same time a forward pass (main 18.5 ms,
+round-7 base 18.9 ms), with the same kernel sums on the main and routed-expert streams and no host gaps over 100 us
+on either. So the decode step itself is not slower on main; the AgentX gap (ITL p50 4.01 vs 3.55 ms) comes from
+what AgentX adds: mixed prefill + decode steps on long cached prefixes and the scheduler around them. A profile under
+the AgentX replay itself (TP8 c16, both images) is queued (`n2_r9f.sh`). The gap (-5 % P90 interactivity, +13 % ITL p50) is in
+vLLM 0.35 / torch 2.14 / FlyDSL 0.5.3. The decode kernels match (below), so the bisection
+continues in the scheduler and mixed steps rather than in FlyDSL or AITER.
 
 ## 4. DP8 + EP8 with the fused EP route at c64 / c128
 
