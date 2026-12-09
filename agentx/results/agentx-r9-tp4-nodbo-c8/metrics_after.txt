@@ -1,0 +1,8 @@
+vllm:kv_cache_usage_perc{model_name="Amazon-FMR/Ergo",engine="0"} 0.0
+vllm:num_preemptions_total{model_name="Amazon-FMR/Ergo",engine="0"} 0
+vllm:prefix_cache_queries_total{model_name="Amazon-FMR/Ergo",engine="0"} 51273294
+vllm:prefix_cache_hits_total{model_name="Amazon-FMR/Ergo",engine="0"} 47395712
+vllm:spec_decode_num_drafts_total{model_name="Amazon-FMR/Ergo",engine="0"} 89492
+vllm:spec_decode_num_accepted_tokens_total{model_name="Amazon-FMR/Ergo",engine="0"} 264876
+vllm:prompt_tokens_total{model_name="Amazon-FMR/Ergo",engine="0"} 51273294
+vllm:generation_tokens_total{model_name="Amazon-FMR/Ergo",engine="0"} 354234

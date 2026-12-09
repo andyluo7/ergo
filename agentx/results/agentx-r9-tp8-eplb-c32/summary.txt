@@ -1,0 +1,1 @@
+agentx-r9-tp8-eplb-c32                     total/GPU=  17145 P90intvty=  82.9 out= 1003 TTFT p50/p90=2161/4661 req=1436 err=0.0%

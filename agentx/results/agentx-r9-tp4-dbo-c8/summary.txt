@@ -1,0 +1,1 @@
+agentx-r9-tp4-dbo-c8                       total/GPU=   9826 P90intvty= 153.6 out=  287 TTFT p50/p90=965/2214 req=354 err=0.0%

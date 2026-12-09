@@ -1,0 +1,1 @@
+agentx-r9-main3-c16                        total/GPU=   8727 P90intvty= 142.9 out=  521 TTFT p50/p90=1062/3265 req=593 err=0.0%

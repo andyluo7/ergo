@@ -1,0 +1,1 @@
+agentx-r9-tp4-nodbo-c12                    total/GPU=  13720 P90intvty= 115.8 out=  348 TTFT p50/p90=1498/3694 req=493 err=0.0%

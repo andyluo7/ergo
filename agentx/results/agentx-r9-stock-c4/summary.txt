@@ -1,0 +1,1 @@
+agentx-r9-stock-c4                         total/GPU=   3523 P90intvty= 282.2 out=  212 TTFT p50/p90=210/1113 req=212 err=0.0%

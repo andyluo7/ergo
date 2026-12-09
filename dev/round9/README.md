@@ -1,0 +1,67 @@
+# Round 9: AgentX follow-ups (2026-12-09 / 10)
+
+8x MI350X, AgentX FAST (1,200 s, cc-traces-weka), K = 6, acceptance fixed at 3.96, psi 96, MBT 32K unless noted.
+tok/s/GPU = total tokens / GPUs of the server; P90 interactivity = 1000 / p90 inter-token latency (tok/s/user).
+Raw results: `agentx/results/agentx-r9-*` (summary, aiperf export, vLLM counters before / after). Queue scripts in
+this directory (`n2_r9.sh`, `n1_r9.sh`, then `*_r9b.sh`).
+
+## 1. DBO (all-reduce overlap with EP on one DP rank)
+
+Image `main4` (main + `ergo/rocm-all` + `ergo/dbo-tp-ep`), `--enable-dbo --dbo-prefill-token-threshold 2048
+--dbo-decode-token-threshold 65536`.
+
+| Server | c | DBO off: tok/s/GPU @ P90 | DBO on | TTFT p90 off -> on |
+|---|---:|---|---|---|
+| TP8 + EP8 | 16 | 8,802 @ 140.2 | 8,830 @ 145.2 | 3,047 -> 2,659 ms |
+| TP8 + EP8 | 24 | 12,165 @ 118.8 | 12,255 @ 125.8 | 3,929 -> 3,344 ms |
+| TP4 + EP4 (one 4-GPU server) | 8 | 9,872 @ 149.7 | 9,826 @ 153.6 | 1,999 -> 2,214 ms |
+| TP4 + EP4 | 12 | 13,720 @ 115.8 | 13,445 @ 107.6 | 3,694 -> 3,815 ms |
+
+TP8: same throughput, P90 interactivity +3.6-5.9 %, TTFT p90 -13-15 %. TP4: no gain (c12 -2 % / -7 %). AgentX
+prefills are mostly short appends to a cached prefix; only the long ones split. Use DBO at TP8, not at TP4.
+
+## 2. Monokernel only for steps of up to 8 rows (with the attention front)
+
+Image `mono-r9` (round-7 base `tp4ar` + the monokernel), TP8 + EP8, same image with and without `--monokernel`.
+
+| c | stock | monokernel <= 8 rows | monokernel <= 16 rows |
+|---:|---|---|---|
+| 4 | 3,523 @ 282.2 | 3,603 @ 272.9 | |
+| 8 | 6,066 @ 245.6 | 6,045 @ 241.6 | 5,965 @ 241.0 |
+
+Random-prompt decode (c1) gains 4 %, but under AgentX the launch is not a win: throughput +2 % / -0.3 %, P90
+interactivity -3 % / -2 %. AgentX steps mix one request's 7-row verify steps with prefill chunks and larger batches,
+and the monokernel only replaces the 7-row ones. Not enabled for AgentX.
+
+## 3. The main-branch gap (AITER 0.1.29 vs 0.1.30)
+
+TP8 + EP8 c16, identical flags:
+
+| Image | tok/s/GPU @ P90 | ITL p50 |
+|---|---|---|
+| round-7 base (`tp4ar`: vLLM 0.34.1rc1, torch 2.13, AITER 0.1.29.post1, FlyDSL 0.5.0) | 8,901 @ 150.7 | 3.55 ms |
+| main (`main3`: vLLM 0.35.0rc1, torch 2.14, AITER 0.1.30.post2, FlyDSL 0.5.3) | 8,727 @ 142.9 | 4.01 ms |
+| main with AITER 0.1.29.post1 (JIT modules rebuilt for torch 2.14) | 8,783 @ 138.3 | 4.10 ms |
+
+AITER is not the cause: main with 0.1.29 is as slow as main. The gap (-5 % P90 interactivity, +13 % ITL p50) is in
+vLLM 0.35 / torch 2.14 / FlyDSL 0.5.3. Next bisection steps: FlyDSL 0.5.0 in the main image (the monokernel-free
+FlyDSL kernels are amd-kernels' experts and boundary), then vLLM main's model runner / scheduler commits between
+`217c2e30e` and `899943466`.
+
+## 4. DP8 + EP8 with the fused EP route at c64 / c128
+
+See the r9b rerun below (the first attempt at 32K batched tokens a rank left no KV memory).
+
+## 5. EPLB (32 redundant experts) at TP8
+
+| c | no EPLB (routes image) | EPLB |
+|---:|---|---|
+| 32 | 17,221 @ 81.9 | 17,145 @ 82.9 |
+| 64 | 23,681 @ 34.0 | 23,308 @ 34.9 |
+
+No gain (within noise at c32, -1.6 % throughput at c64): the routed-expert load on AgentX traffic is already even
+enough that the extra experts' memory and rebalancing cost what they save.
+
+## 7. Monokernel v2
+
+See the r9b section below.

@@ -1,0 +1,1 @@
+agentx-r9-tp8-routes-c64                   total/GPU=  23681 P90intvty=  34.0 out= 1322 TTFT p50/p90=4206/8187 req=1796 err=0.0%
