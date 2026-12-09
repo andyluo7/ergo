@@ -144,3 +144,13 @@ AgentX (TP8 + EP8, node -2, same image `mono-r9b`, with vs without `--monokernel
 With the front v2 and the KV insert the monokernel now gains under AgentX too (round 9's first version: +2 % / -3 %
 at c4, -0.3 % / -2 % at c8): small, +1-3 % throughput and +1-2 % P90 interactivity at c4-c8. Still capped at 8 rows,
 so it helps only the high-interactivity end of the curve.
+
+## Without INT4 QuickReduce
+
+All AgentX numbers through round 9 ran `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4` (prefill-size all-reduces in INT4).
+Official results need native reductions (BF16 inputs, FP32 accumulation), so the recipe drops it. Reruns
+(`n2_r9e2.sh`, image `main4`, otherwise the same flags), tok/s/GPU @ P90 interactivity:
+
+| Server | c | INT4 QuickReduce | without | TTFT p90 |
+|---|---:|---|---|---|
+| TP8 + EP8, DBO | 16 | 8,830 @ 145.2 | 8,690 @ 141.4 (-1.6 % / -2.6 %) | 2,659 -> 3,134 ms |
