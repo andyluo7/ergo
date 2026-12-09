@@ -114,3 +114,8 @@ AgentX (TP8 + EP8, node -2, same image `mono-r9b`, with vs without `--monokernel
 | c | stock | monokernel v2 (<= 8 rows, front v2, KV insert) |
 |---:|---|---|
 | 4 | 3,456 @ 276.1 (TTFT p90 1,157 ms) | 3,558 @ 278.4 (+3.0 % / +0.8 %, TTFT p90 977 ms) |
+| 8 | 6,001 @ 240.9 (TTFT p90 1,455 ms) | 6,070 @ 246.0 (+1.1 % / +2.1 %, TTFT p90 1,397 ms) |
+
+With the front v2 and the KV insert the monokernel now gains under AgentX too (round 9's first version: +2 % / -3 %
+at c4, -0.3 % / -2 % at c8): small, +1-3 % throughput and +1-2 % P90 interactivity at c4-c8. Still capped at 8 rows,
+so it helps only the high-interactivity end of the curve.

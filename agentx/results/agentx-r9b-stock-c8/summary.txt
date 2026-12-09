@@ -1,0 +1,1 @@
+agentx-r9b-stock-c8                        total/GPU=   6001 P90intvty= 240.9 out=  361 TTFT p50/p90=584/1455 req=468 err=0.0%

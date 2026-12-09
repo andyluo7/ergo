@@ -1,0 +1,1 @@
+agentx-r9b-mono-c8                         total/GPU=   6070 P90intvty= 246.0 out=  372 TTFT p50/p90=497/1397 req=479 err=0.0%
