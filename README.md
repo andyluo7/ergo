@@ -465,6 +465,18 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
   overlaps vllm#49170, the ROCm MoE stack is being upstreamed by vllm#71245 / #71955 / #71956 / #71957 (from
   amd-kernels #30 / #31), and DBO overlaps vllm#72854. Plan, bodies and commands: `dev/upstream/`.
 
+### Ninth round: AgentX follow-ups (`dev/round9/`)
+
+- DBO (all-reduce overlap with EP on one DP rank, vllm#73156): TP8 AgentX +4-6 % P90 interactivity, TTFT p90 -13-15 %;
+  no gain at TP4.
+- Monokernel v2 (steps <= 8 rows, next layer's attention front, k / v written into the paged cache): AgentX c4
+  +3.0 % / +0.8 %, c8 +1.1 % / +2.1 % (throughput / P90 interactivity); random-prompt c1 +7.4 %.
+- Main-branch gap: not AITER (0.1.29 on main is as slow); not the decode step outside AgentX. Under AgentX main runs a
+  slower INT4 QuickReduce path (and ignores our renamed size threshold) and picks hipBLASLt for the skinny bf16 GEMMs
+  where the base ran `wvSplitKrc` and our tuned rows.
+- DP8 + EP8 with fused EP: not viable for AgentX (prefix hit 0.06 across 8 DP ranks without session-affine routing).
+- EPLB (dynamic, 32 redundant experts): no gain at TP8.
+
 ## Results
 
 8x MI350X (288 GB each), `vllm 0.34.1rc1.dev438+g217c2e30e.rocm101`, `amd-aiter 0.1.29.post1`, `torch 2.13.0+rocm10.1.0`. All runs use `--max-model-len 65536 --max-num-batched-tokens 8192 --enable-prefix-caching --async-scheduling` and 4x concurrency prompts (min 8, or 16 for InstructCoder). The tables in Findings above are the second and third rounds.
