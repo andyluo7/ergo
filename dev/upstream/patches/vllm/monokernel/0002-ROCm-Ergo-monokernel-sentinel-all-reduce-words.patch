@@ -1,7 +1,7 @@
 From 265de5426159d9d15c7fd0f9b8cb9929e004feb6 Mon Sep 17 00:00:00 2001
 From: andyluo7 <andy.luo@amd.com>
 Date: Wed, 9 Dec 2026 02:37:14 +1100
-Subject: [PATCH 2/4] [ROCm] Ergo monokernel: sentinel all-reduce words
+Subject: [PATCH 2/5] [ROCm] Ergo monokernel: sentinel all-reduce words
 
 The launch's three all-reduces move bf16 pairs as plain words (an unwritten
 word is all ones; its one reader re-arms it) instead of (value, tag) pairs:

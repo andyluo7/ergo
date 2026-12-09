@@ -1,0 +1,572 @@
+From 05f9c239041bd65637e7212789cdff3ba01140bf Mon Sep 17 00:00:00 2001
+From: andyluo7 <andy.luo@amd.com>
+Date: Wed, 9 Dec 2026 15:36:57 -0800
+Subject: [PATCH 5/5] [ROCm] Ergo monokernel: steps of up to 8 rows, front v2
+ (32-row K-quarter tasks), k / v into the paged KV cache
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ tests/models/ergo/amd_mono/check_layer.py |  30 ++++-
+ vllm/models/ergo/amd/mono/layer.py        |  36 +++++-
+ vllm/models/ergo/amd/mono/runtime.py      |  79 ++++++++++----
+ vllm/models/ergo/amd/mono/stages/front.py | 127 +++++++++++++++++-----
+ 4 files changed, 215 insertions(+), 57 deletions(-)
+
+diff --git a/tests/models/ergo/amd_mono/check_layer.py b/tests/models/ergo/amd_mono/check_layer.py
+index 8dd22e7be6..4c50e2478d 100644
+--- a/tests/models/ergo/amd_mono/check_layer.py
++++ b/tests/models/ergo/amd_mono/check_layer.py
+@@ -236,6 +236,7 @@ def main():
+     ap.add_argument("--hot", type=int, default=0, help="experts favored by the router")
+     ap.add_argument("--front", action="store_true", help="the next attention front")
+     ap.add_argument("--rope", action="store_true", help="... of a sliding-window layer")
++    ap.add_argument("--kv", type=int, default=0, help="k / v into a cache: 1 bf16, 2 fp8")
+     args = ap.parse_args()
+ 
+     group = dist.new_group(backend="gloo")
+@@ -270,6 +271,16 @@ def main():
+             for n_, width in (("q_out", QKV - 2 * L.HEAD_DIM), ("k_out", L.HEAD_DIM),
+                               ("v_out", L.HEAD_DIM)):
+                 tensors[n_] = torch.zeros(s, width, dtype=BF, device=DEV)
++            blocks, bs = 64, 16
++            cache_dtype = torch.uint8 if args.kv == 2 else BF
++            tensors["kv_cache"] = torch.zeros(blocks, 1, bs, 2 * L.HEAD_DIM, dtype=cache_dtype,
++                                              device=DEV)
++            slots = torch.randperm(blocks * bs, generator=g, device=DEV)[:s]
++            if s > 2:
++                slots[-1] = -1  # a padding token
++            tensors["slot_mapping"] = slots.to(torch.int64)
++            tensors["k_scale"] = torch.full((1,), 0.5, device=DEV)
++            tensors["v_scale"] = torch.full((1,), 2.0, device=DEV)
+             epoch[:1].add_(1)
+             torch.cuda.synchronize()
+             dist.barrier(group)
+@@ -277,6 +288,7 @@ def main():
+             K.run_layer(
+                 key, tensors, scratch=scratch, peers=peer.addresses, rank=rank,
+                 epoch=epoch, layer=0, front=args.front, rope=args.rope,
++                kv=args.kv,
+             )  # fmt: skip
+             torch.cuda.synchronize()
+             if args.nostop:
+@@ -344,6 +356,22 @@ def main():
+                                   (("q_out", fq), ("k_out", fk), ("v_out", fv)))
+                     msgs += [f"q {cq:.6f} k {ck:.6f} v {cv:.6f}"]
+                     ok &= min(cq, ck, cv) > 0.9999
++                if args.front and args.kv:
++                    cache = tensors["kv_cache"].view(-1, 2 * L.HEAD_DIM)
++                    live = tensors["slot_mapping"] >= 0
++                    got_kv = cache[tensors["slot_mapping"][live]]
++                    kk, vv = tensors["k_out"][live], tensors["v_out"][live]
++                    if args.kv == 2:
++                        f8 = torch.float8_e4m3fn
++                        want = torch.cat([(kk.float() / 0.5).to(f8).view(torch.uint8),
++                                          (vv.float() / 2.0).to(f8).view(torch.uint8)], -1)
++                    else:
++                        want = torch.cat([kk, vv], -1)
++                    same = float((got_kv == want).float().mean())
++                    untouched = int(cache.view(torch.uint8).float().abs().sum()) - int(
++                        got_kv.view(torch.uint8).float().abs().sum())
++                    msgs += [f"kv== {same:.4f} other {untouched}"]
++                    ok &= same > 0.999 and untouched == 0
+             ok_all &= ok
+             log(f"s={s} step={step} " + " ".join(msgs) + (" ok" if ok else " FAIL"))
+         if args.bench:
+@@ -356,7 +384,7 @@ def main():
+                     K.run_layer(
+                         key, tensors, scratch=scratch, peers=peer.addresses,
+                         rank=rank, epoch=epoch, layer=i % 64, front=args.front,
+-                        rope=args.rope,
++                        rope=args.rope, kv=args.kv,
+                     )  # fmt: skip
+             for _ in range(2):
+                 torch.cuda.synchronize()
+diff --git a/vllm/models/ergo/amd/mono/layer.py b/vllm/models/ergo/amd/mono/layer.py
+index 771794b4a4..ded5640a6a 100644
+--- a/vllm/models/ergo/amd/mono/layer.py
++++ b/vllm/models/ergo/amd/mono/layer.py
+@@ -111,6 +111,10 @@ ABI = (
+     "q_out",
+     "k_out",
+     "v_out",
++    "kv_cache",
++    "slot_mapping",
++    "k_scale",
++    "v_scale",
+     "scratch",
+     "peers",
+     "rank",
+@@ -118,6 +122,7 @@ ABI = (
+     "layer",
+     "front",
+     "rope",
++    "kv",
+ )
+ 
+ 
+@@ -146,8 +151,7 @@ def scratch_layout(s: int) -> dict:
+             "ugf": L.LOCAL * E.UG_GROUPS,
+             "ssqe": picks * BLOCKS,
+             "rstd": picks,
+-            "fpart": F.GROUPS * s * L.ROWS,
+-            "fqkv": s * F.QKV_ROWS,
++            "fpart": s * F.QKV_ROWS * F.PARTS,
+             "outf": NRED,
+         }.items()
+     )
+@@ -167,7 +171,7 @@ def scratch_layout(s: int) -> dict:
+ 
+ MAILBOXES = (
+     "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
+-    "ugf", "ssqe", "rstd", "fpart", "fqkv", "outf",
++    "ugf", "ssqe", "rstd", "fpart", "outf",
+ )  # fmt: skip
+ BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
+ 
+@@ -300,6 +304,10 @@ def build_layer(key: LayerBuild):
+         q_out: Int64,
+         k_out: Int64,
+         v_out: Int64,
++        kv_cache: Int64,
++        slot_mapping: Int64,
++        k_scale: Int64,
++        v_scale: Int64,
+         scratch: Int64,
+         peers: Int64,
+         rank: Int32,
+@@ -307,6 +315,7 @@ def build_layer(key: LayerBuild):
+         layer: Int32,
+         front: Int32,
+         rope: Int32,
++        kv: Int32,
+     ):
+         _ = keyed
+         tid = fx.thread_idx.x
+@@ -392,6 +401,11 @@ def build_layer(key: LayerBuild):
+                     "k_out": k_out,
+                     "v_out": v_out,
+                     "rope": rope,
++                    "kv_cache": kv_cache,
++                    "slot_mapping": slot_mapping,
++                    "k_scale": k_scale,
++                    "v_scale": v_scale,
++                    "kv": kv,
+                 },
+             }
+             for region in MAILBOXES:
+@@ -506,6 +520,10 @@ def build_layer(key: LayerBuild):
+         q_out: Int64,
+         k_out: Int64,
+         v_out: Int64,
++        kv_cache: Int64,
++        slot_mapping: Int64,
++        k_scale: Int64,
++        v_scale: Int64,
+         scratch: Int64,
+         peers: Int64,
+         rank: Int32,
+@@ -513,6 +531,7 @@ def build_layer(key: LayerBuild):
+         layer: Int32,
+         front: Int32,
+         rope: Int32,
++        kv: Int32,
+         stream: fx.Stream = _STREAM,
+     ):
+         _ = keyed
+@@ -548,6 +567,10 @@ def build_layer(key: LayerBuild):
+             q_out,
+             k_out,
+             v_out,
++            kv_cache,
++            slot_mapping,
++            k_scale,
++            v_scale,
+             scratch,
+             peers,
+             rank,
+@@ -555,6 +578,7 @@ def build_layer(key: LayerBuild):
+             layer,
+             front,
+             rope,
++            kv,
+         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
+ 
+     _BUILT[key] = launch
+@@ -563,12 +587,13 @@ def build_layer(key: LayerBuild):
+ 
+ def run_layer(
+     key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
+-    front=False, rope=False,
++    front=False, rope=False, kv=0,
+ ):  # fmt: skip
+     """One launch: `tensors` maps every tensor name of `ABI` to its tensor
+     (vLLM's weights in place). `front`: also the next layer's q, k, v (its
+     `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
+-    sliding-window next layer."""
++    sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
++    next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
+     vals = {n: t.data_ptr() for n, t in tensors.items()}
+     vals |= {
+         "scratch": scratch.data_ptr(),
+@@ -578,6 +603,7 @@ def run_layer(
+         "layer": layer,
+         "front": int(front),
+         "rope": int(rope),
++        "kv": int(kv),
+     }
+     missing = set(ABI) - set(vals)
+     L.need(not missing, f"missing launch arguments {sorted(missing)}")
+diff --git a/vllm/models/ergo/amd/mono/runtime.py b/vllm/models/ergo/amd/mono/runtime.py
+index be57a97435..67f0eb5adb 100644
+--- a/vllm/models/ergo/amd/mono/runtime.py
++++ b/vllm/models/ergo/amd/mono/runtime.py
+@@ -11,6 +11,7 @@ the launches for every width compile before graph capture."""
+ 
+ from __future__ import annotations
+ 
++import os
+ import weakref
+ 
+ import torch
+@@ -24,8 +25,44 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+ logger = init_logger(__name__)
+ 
+ DEADLINE_S = 20.0
++# Steps of up to 8 rows (one request's verify step at k <= 7): served at c2
++# (14 rows) the launch lost 4.5 % to the stock path, at c1 it won 4 %.
++MAX_ROWS = 8
+ FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
+-             "v_out")  # fmt: skip
++             "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
++
++
++def _kv_target(attn):
++    """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
++    insert the next layer's k / v itself: one KV head, `[blocks, 1,
++    block_size, 2 D]` contiguous (bf16: 1, fp8: 2); (0, ...) otherwise
++    (`VLLM_ERGO_MONO_KV=0`), and the attention updates its cache."""
++    from vllm.model_executor.layers.attention.attention import get_attention_context
++
++    if os.environ.get("VLLM_ERGO_MONO_KV", "1") != "1":
++        return (0,)
++    _, layer, cache, slots = get_attention_context(attn.layer_name)
++    if (
++        slots is None
++        or cache.dim() != 4
++        or cache.shape[1] != 1
++        or cache.shape[-1] != 2 * layer.head_size
++        or not cache.is_contiguous()
++    ):
++        return (0,)
++    return (1 if cache.element_size() == 2 else 2, cache, slots, layer._k_scale,
++            layer._v_scale)  # fmt: skip
++
++
++def _attend_cached(attn, q, k, v):
++    """The attention on k / v the launch already wrote to the cache: the
++    shared-cache path, which skips the cache update."""
++    saved = attn.kv_sharing_target_layer_name
++    attn.kv_sharing_target_layer_name = attn.layer_name
++    try:
++        return attn(q, k, v)
++    finally:
++        attn.kv_sharing_target_layer_name = saved
+ 
+ 
+ def config_refusals(vllm_config) -> list[str]:
+@@ -63,7 +100,7 @@ def _layer_tensors(layer, next_norm) -> dict:
+         "attn_bc": layer.post_attention_residual.branch_coefficient,
+         "attn_rc": layer.post_attention_residual.residual_coefficient,
+         "ffn_w": layer.ffn_norm.weight,
+-        "w_gate": moe.gate.weight,
++        "w_gate": moe.gate_kernel,
+         "router_bias": moe.router_bias,
+         "w_su": moe.shared_up_proj.weight,
+         "w_sd": moe.shared_down_proj.weight,
+@@ -132,20 +169,13 @@ class ErgoMono:
+     epoch), a scratch buffer a width and every MoE layer's tensors."""
+ 
+     def __init__(self, model, vllm_config) -> None:
+-        from vllm.models.ergo.nvidia.moe import ErgoMoE
+-
+-        from . import layout as L
+         from .common import guard
+         from .common.peer import PeerBuffer
+-        from .layer import (
+-            BLOCKS,
+-            LayerBuild,
+-            arm_peer_regions,
+-            build_layer,
+-            peer_buffer_bytes,
+-            scratch_bytes,
+-            scratch_layout,
+-        )
++        from .layer import BLOCKS, LayerBuild, arm_peer_regions, build_layer
++        from .layer import peer_buffer_bytes
++        from .layer import scratch_bytes, scratch_layout
++        from . import layout as L
++        from vllm.models.ergo.nvidia.moe import ErgoMoE
+ 
+         reasons = _weight_refusals(model)
+         if not tp_agree(not reasons):
+@@ -166,8 +196,10 @@ class ErgoMono:
+         lo = ticks & 0xFFFFFFFF
+         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
+         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
+-        self.widths = tuple(range(1, L.MAX_TOKENS + 1))
+-        eps = model.layers[0].post_attention_norm.variance_epsilon
++        # the widths the launch beats the stock layer at (VLLM_ERGO_MONO_MAX_ROWS)
++        max_rows = int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS))
++        self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
++        eps = model.layers[0].post_attention_norm.eps
+         self.keys = {s: LayerBuild(tokens=s, eps=eps) for s in self.widths}
+         self.scratch = {
+             s: torch.zeros(scratch_bytes(scratch_layout(s)), dtype=torch.uint8, device=device)
+@@ -183,8 +215,6 @@ class ErgoMono:
+         }
+         # the next layer's q, k, v from the launch when that layer is a launch
+         # too (`VLLM_ERGO_MONO_FRONT=0`: its stock front)
+-        import os
+-
+         cos_sin = next(
+             ly.attention.rotary_emb.cos_sin_cache
+             for ly in model.layers
+@@ -233,6 +263,7 @@ class ErgoMono:
+         aux = []
+         n = len(model.layers)
+         qkv = None  # this layer's q, k, v from the previous launch
++        kv_done = False  # ... and its k / v already in its cache
+         for i, layer in enumerate(model.layers):
+             if i in model.aux_hidden_state_layers:
+                 aux.append(residual.to(self.dtype))
+@@ -242,6 +273,8 @@ class ErgoMono:
+                 continue
+             if qkv is None:
+                 core = layer.attention.core(positions, hidden)
++            elif kv_done:
++                core = _attend_cached(layer.attention.attn, *qkv)
+             else:
+                 core = layer.attention.attn(*qkv)
+             out = torch.empty(s, residual.shape[1], dtype=self.dtype, device=residual.device)
+@@ -255,17 +288,21 @@ class ErgoMono:
+                 )
+                 ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
+                       "v_out": qkv[2]}  # fmt: skip
++                kvt = _kv_target(model.layers[i + 1].attention.attn)
++                kv = kvt[0]
++                ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
++                               kvt[1:] if kv else (out,) * 4))  # fmt: skip
+             else:
+-                qkv = None
++                qkv, kv = None, 0
+                 ft = {n_: out for n_ in FRONT_ABI}  # unread
+             run_layer(
+                 self.keys[s],
+                 {**self.tensors[i], **ft, "core": core, "residual": residual,
+                  "out": out, "res_out": res_out},
+                 scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
+-                epoch=self.epoch, layer=i, front=front is not None, rope=rope,
++                epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
+             )  # fmt: skip
+-            residual, hidden = res_out, out
++            residual, hidden, kv_done = res_out, out, kv != 0
+         return (hidden, aux) if aux else hidden
+ 
+     def close(self) -> None:
+diff --git a/vllm/models/ergo/amd/mono/stages/front.py b/vllm/models/ergo/amd/mono/stages/front.py
+index 0a0854f497..80ccf5603c 100644
+--- a/vllm/models/ergo/amd/mono/stages/front.py
++++ b/vllm/models/ergo/amd/mono/stages/front.py
+@@ -1,41 +1,51 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """The next layer's attention front at the end of the launch: its wqkv GEMV on
+-`out` (bf16, fp32 accumulation, K split 2, on the front tasks), then a task a
++`out` (bf16, fp32 accumulation, K split 4, on the front tasks), then a task a
+ head: the per-head q / k RMSNorm and, on sliding-window layers, the
+ interleaved RoPE, in fp32 with `ops/attention.py`'s roundings -> `q_out`,
+-`k_out`, `v_out`, the next attention's inputs.
++`k_out`, `v_out`, the next attention's inputs, and k / v into its paged KV
++cache (`kv` != 0) in place of the attention's own cache update.
+ 
+-    gemv   (CTAs F0 .. N0 - 1): 16 qkv rows x K half; half 1 puts its fp32
+-           partials (FPART), half 0 adds them, rounds to bf16 -> FQKV
++    gemv   (CTAs F0 .. N0 - 1): 32 qkv rows x a quarter of K (the token rows
++           read once for both row groups) -> fp32 partials (FPART)
+     heads  (CTAs N0 ..): a wave a token, two elements a lane (an interleaved
+-           RoPE pair) -> the outputs
++           RoPE pair): the K parts added in order and rounded to bf16 (the
++           GEMM's output), the norm and RoPE -> the outputs
+ """
+ 
+ import flydsl.expr as fx
+-from flydsl.expr import gpu, range_constexpr
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import const_expr, gpu, range_constexpr
++from flydsl.expr.typing import T
+ 
+ from vllm.models.ergo.amd.mono import layout as L
+ from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+ from vllm.models.ergo.amd.mono.ops import (
++    CM_DEV,
+     bf16_pair,
+     bf16_round,
+     hw_rsq,
+     ld,
++    mfma_bf16,
++    rsrc,
+     st,
+     traced,
+     wave_sum,
++    xshfl,
+ )
+ from vllm.models.ergo.amd.mono.stages import gemv
++from vllm.models.ergo.amd.mono.stages.boundary import fp8x2
+ 
+ H, ROWS, D = L.HIDDEN, L.ROWS, L.HEAD_DIM
+ QH = L.HEADS // L.TP  # 8 q heads a rank
+ KVH = L.KV_HEADS // L.TP  # 1 kv head a rank
+ QKV_ROWS = (QH + 2 * KVH) * D  # 1280
+ GROUPS = QKV_ROWS // ROWS  # 80
+-PARTS = 2
++TASK_GROUPS = 2  # row groups a task: the token rows read once for both
++PARTS = 4
+ PART_K = H // PARTS
+-TASKS = GROUPS * PARTS  # 160
++TASKS = GROUPS // TASK_GROUPS * PARTS  # 160
+ HEADS = QH + 2 * KVH  # 10: q heads, k, v
+ F0 = L.NRED  # the GEMV tasks' CTAs: 64 .. 223
+ N0 = F0 + TASKS  # the head tasks' CTAs: 224 .. 233
+@@ -45,12 +55,19 @@ def f32_of(w):
+     return fx.Int32(w).bitcast(fx.Float32)
+ 
+ 
++def _task(task):
++    """(first row group, K part) of GEMV task `task`."""
++    return task // PARTS * TASK_GROUPS, task % PARTS
++
++
+ def loads(c, task):
+-    """GEMV task (row group g, K half q): this wave's wqkv rows."""
+-    g, q = task // PARTS, task % PARTS
+-    return gemv.loads(
+-        c["lane"], c["wave"], c["args"]["w_qkv"], g * ROWS, PART_K, ldk=H, k0=q * PART_K
+-    )
++    """GEMV task (row groups g, g + 1, K part q): this wave's wqkv rows."""
++    g, q = _task(task)
++    return [
++        gemv.loads(c["lane"], c["wave"], c["args"]["w_qkv"], (g + i) * ROWS, PART_K,
++                   ldk=H, k0=q * PART_K)
++        for i in range(TASK_GROUPS)
++    ]  # fmt: skip
+ 
+ 
+ @traced
+@@ -61,24 +78,48 @@ def wait_out(c):
+     gpu.barrier()
+ 
+ 
++def _mfmas(lane, wave, x, k0, s, ops):
++    """`gemv.mfmas_global` for every row group of `ops` on one read of the
++    token rows (bf16 `[s, H]` at `x`, columns k0 .. k0 + PART_K)."""
++    per, n = gemv.chunks(PART_K)
++    g = lane // ROWS
++    t = fx.min(lane % ROWS, s - 1)
++    r_x = rsrc(x)
++    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in ops]
++    for i in range_constexpr(per):
++        kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
++        for q in range_constexpr(4):
++            xb = fx.Vector(
++                bo.buffer_load(r_x, (t * H + k0 + kk + 32 * q) // 2, vec_width=4,
++                               dtype=T.i32, cache_modifier=CM_DEV)
++            )  # fmt: skip
++            if const_expr(gemv.const_live(per, n)):
++                live = wave + WAVES * i < n
++                xb = fx.Vector.from_elements(
++                    [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
++                )
++            for j in range_constexpr(len(ops)):
++                accs[j] = mfma_bf16(
++                    ops[j][i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), accs[j]
++                )
++    return accs
++
++
+ @traced
+ def stage_gemv(c, task, ops):
+-    """GEMV task (g, q) on `out`'s K half q (device scope)."""
++    """GEMV task (g, q) on `out`'s K part q (device scope): fp32 partials of
++    its 32 rows -> FPART [token][row][part]; the head tasks add the parts."""
+     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
+-    g, q = task // PARTS, task % PARTS
+-    acc = gemv.mfmas_global(lane, wave, c["args"]["out"], H, q * PART_K, PART_K, s, ops)
+-    fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+-    gpu.barrier()
+-    if tid < ROWS * s:
+-        r, t = tid % ROWS, tid // ROWS
+-        v = row_sum(red, r, t)
+-        if q == 1:
+-            c["put"](c["fpart"], (g * s + t) * ROWS + r, v)
+-        if q == 0:
+-            got = c["poll"]([(c["fpart"], (g * s + t) * ROWS + r, 1)])
+-            v = bf16_round(v + f32_of(got[0][0]))
+-            c["put"](c["fqkv"], t * QKV_ROWS + g * ROWS + r, v)
+-    gpu.barrier()
++    g, q = _task(task)
++    accs = _mfmas(lane, wave, c["args"]["out"], q * PART_K, s, ops)
++    for j in range_constexpr(TASK_GROUPS):
++        fx.ptr_store(accs[j], red + (wave * 64 + lane) * 4)
++        gpu.barrier()
++        if tid < ROWS * s:
++            r, t = tid % ROWS, tid // ROWS
++            row = (g + j) * ROWS + r
++            c["put"](c["fpart"], (t * QKV_ROWS + row) * PARTS + q, row_sum(red, r, t))
++        gpu.barrier()
+ 
+ 
+ @traced
+@@ -93,8 +134,14 @@ def stage_head(c, h):
+     for p in range_constexpr(-(-s // WAVES)):
+         t = wave + WAVES * p
+         if t < s:
+-            got = c["poll"]([(c["fqkv"], t * QKV_ROWS + h * D + 2 * lane, 2)])
+-            x0, x1 = f32_of(got[0][0]), f32_of(got[0][1])
++            # the K parts of elements 2 lane, 2 lane + 1, added in part order
++            e0 = (t * QKV_ROWS + h * D + 2 * lane) * PARTS
++            got = c["poll"]([(c["fpart"], e0 + 2 * i, 2) for i in range(PARTS)])
++            parts = [f32_of(got[i // 2][i % 2]) for i in range(2 * PARTS)]
++            x0, x1 = parts[0], parts[PARTS]
++            for i in range_constexpr(1, PARTS):
++                x0, x1 = x0 + parts[i], x1 + parts[PARTS + i]
++            x0, x1 = bf16_round(x0), bf16_round(x1)
+             r = hw_rsq(wave_sum(x0 * x0 + x1 * x1) * fx.Float32(1.0 / D) + fx.Float32(c["eps"]))
+             n0, n1 = bf16_round(x0 * r * w0), bf16_round(x1 * r * w1)
+             pos = ld(a["positions"], 2 * t, fx.Int32)
+@@ -111,3 +158,23 @@ def stage_head(c, h):
+                 st(a["k_out"], (t * D + 2 * lane) // 2, pair)
+             if ~(is_q | is_k):
+                 st(a["v_out"], (t * D + 2 * lane) // 2, pair)
++            if ~is_q:
++                _kv_insert(a, t, is_k, lane, pair, bf16_round(y0), bf16_round(y1))
++
++
++@traced
++def _kv_insert(a, t, is_k, lane, pair, y0, y1):
++    """k or v of token t into the next layer's paged cache (`kv`: 0 none, 1
++    bf16, 2 fp8 per-tensor scale), as `reshape_and_cache_flash`: one KV head,
++    `[blocks, 1, block_size, 2 D]`, so slot s holds k at s 2 D, v after it;
++    padding slots are negative."""
++    kv = fx.Int32(a["kv"])
++    slot = ld(a["slot_mapping"], 2 * t, fx.Int32)
++    e = slot * (2 * D) + is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
++    if (kv == 1) & (slot >= 0):
++        st(a["kv_cache"], e // 2, pair)
++    inv = fx.Float32(1.0) / ld(is_k.select(a["k_scale"], a["v_scale"]), 0, fx.Float32)
++    code = fp8x2(y0 * inv, y1 * inv, fx.Int32(127))
++    word = code | (xshfl(code, 1) << 16)
++    if (kv == 2) & (slot >= 0) & (lane % 2 == 0):
++        st(a["kv_cache"], e // 4, word)
+-- 
+2.50.1 (Apple Git-155)
+

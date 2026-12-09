@@ -1,7 +1,7 @@
 From 20e8a7b2d16cca1893ecca3698aec0239655308a Mon Sep 17 00:00:00 2001
 From: andyluo7 <andy.luo@amd.com>
 Date: Wed, 9 Dec 2026 03:37:09 +1100
-Subject: [PATCH 4/4] [ROCm] Ergo monokernel: the next layer's attention front
+Subject: [PATCH 4/5] [ROCm] Ergo monokernel: the next layer's attention front
  in the launch
 
 The launch also runs the next layer's wqkv GEMV on its output (K split 2,

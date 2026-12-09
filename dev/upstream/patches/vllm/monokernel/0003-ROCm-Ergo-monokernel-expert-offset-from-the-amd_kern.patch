@@ -1,7 +1,7 @@
 From 7f6a2515f229bdd7a212c7334cf48bd033421dcb Mon Sep 17 00:00:00 2001
 From: andyluo7 <andy.luo@amd.com>
 Date: Wed, 9 Dec 2026 03:09:10 +1100
-Subject: [PATCH 3/4] [ROCm] Ergo monokernel: expert offset from the
+Subject: [PATCH 3/5] [ROCm] Ergo monokernel: expert offset from the
  amd_kernels experts route
 
 Co-Authored-By: Claude <noreply@anthropic.com>
