@@ -9,7 +9,7 @@ Ordered by when they can go. "Ours" = we open it; "haic0" = goes through haic0's
 | 3 | Fused all-reduce + Ergo boundary, 4 / 8 ranks | amd-kernels #42 | ours | kernel 1.06-1.48x; TP4 AgentX +0.6-2.4 % tput, +5 % intvty | opened 12-09 | review |
 | 4 | Ergo on gfx950 (AITER ReLU² experts) + finalize warm-up fix | vllm #71245 | haic0 | MoE off emulation: c1 31 -> 358 tok/s (with the rest of our stack) | changes requested | haic0 |
 | 5 | amd_kernels routes for #1 / #2 (no env switch) | vllm #71955 / #71956 | haic0 (agreed 12-09) | parity, cleaner config | haic0 takes it | none for us |
-| 6 | DBO all-reduce-overlap with EP on one DP rank | vllm, `ergo/dbo-tp-ep` | ours | 64K TTFT -15-17 %, mixed c8 +13 % (TP8 and TP4) | opened: vllm#73156 (12-10) | review |
+| 6 | DBO all-reduce-overlap with EP on one DP rank | vllm, `ergo/dbo-tp-ep` | ours | 64K TTFT -15-17 %, mixed c8 +13 % (TP8 and TP4) | opened: [vllm#73156](https://github.com/vllm-project/vllm/pull/73156) (12-10) | waiting for review |
 | 7 | Fused boundary route + shared-expert stream at TP4 / TP8 | vllm, follow-up on #71245 | ours | TP8 decode step -3 % at c1; TP4 AgentX as #3 | ready on `ergo/rocm-moe` | after #71245 and #3 merge (needs the amd-kernels pin bump) |
 | 8 | torch.compile the Ergo backbone on ROCm | vllm, follow-up on #71245 | ours | piecewise graphs for mixed steps; half of the main-branch TP4 AgentX gap | `ergo/rocm-torch-compile` | after #71245 merges (moves to `vllm/models/ergo/amd/model.py`) |
 | 9 | Prefill-size experts (<= 32,767 tokens) and MXFP8 mid-size calls | vllm, follow-up on #71955 | ours | 16K-token MoE 2.97 -> 2.14 ms; TTFT 16K 472 ms | on `ergo/rocm-moe` | after #71955 merges; diff against it first (part may already be there) |
