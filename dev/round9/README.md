@@ -108,3 +108,9 @@ insert). GSM8K 97.75 % (400 questions, real acceptance). Random 4K / 1K prompts,
 | 4 | 1,059.8 | 1,055.6 | 1,054.5 |
 
 At c2 / c4 the steps are wider than 8 rows and take the stock path (the 8-row cap removed the c2 loss of round 8).
+
+AgentX (TP8 + EP8, node -2, same image `mono-r9b`, with vs without `--monokernel`), tok/s/GPU @ P90 interactivity:
+
+| c | stock | monokernel v2 (<= 8 rows, front v2, KV insert) |
+|---:|---|---|
+| 4 | 3,456 @ 276.1 (TTFT p90 1,157 ms) | 3,558 @ 278.4 (+3.0 % / +0.8 %, TTFT p90 977 ms) |
