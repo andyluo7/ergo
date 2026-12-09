@@ -50,7 +50,13 @@ FlyDSL kernels are amd-kernels' experts and boundary), then vLLM main's model ru
 
 ## 4. DP8 + EP8 with the fused EP route at c64 / c128
 
-See the r9b rerun below (the first attempt at 32K batched tokens a rank left no KV memory).
+Not viable for AgentX. At 32K batched tokens a rank the server had no KV memory left (DP replicates the attention and
+shared-expert weights); at 8K it served, but the c64 replay ran at ~15-19 output tok/s with 9 requests waiting, against
+1,322 tok/s for TP8 + EP8 at the same concurrency, and was stopped after 25 minutes. The cause is prefix caching: the
+8 DP ranks keep separate prefix caches and requests land on any rank, so a session's next turn rarely finds its cached
+prefix. Server prefix hit 0.062 over 32.5M queried tokens (`agentx/results/agentx-r9-dep8-fusedep-c64-partial/`),
+against 0.89-0.90 at TP8 and a trace theory of 0.96. DP8 needs session-affine routing (e.g. a router that keys on the
+conversation) before the fused EP kernel matters; c128 and the fused-EP-off control were skipped.
 
 ## 5. EPLB (32 redundant experts) at TP8
 

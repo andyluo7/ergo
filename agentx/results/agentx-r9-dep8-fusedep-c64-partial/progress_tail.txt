@@ -1,0 +1,6 @@
+17:11:40.796 INFO       tot     in=1,824,924  out=3,287 (records_manager.py:1521)
+17:11:40.796 INFO       trace  theoretical_prefix_cache_hit=96.0% (records_manager.py:1521)
+17:11:40.796 INFO       srv    prefix_cache_hit=8.7% unique_in_srv=4,425,577 kv_usage=27.8% queue=4r/9w tput_in_srv=8,855/s tput_out_srv=15/s (records_manager.py:1521)
+17:12:10.799 INFO       tot     in=1,859,127  out=3,455 (records_manager.py:1521)
+17:12:10.799 INFO       trace  theoretical_prefix_cache_hit=96.0% (records_manager.py:1521)
+17:12:10.799 INFO       srv    prefix_cache_hit=15.2% unique_in_srv=4,767,611 kv_usage=37.2% queue=5r/9w tput_in_srv=11,735/s tput_out_srv=15/s (records_manager.py:1521)
