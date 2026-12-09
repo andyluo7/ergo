@@ -50,7 +50,29 @@ Profile of steady decode outside AgentX (torch profiler, rank 0, 3 s window, c8,
 round-7 base 18.9 ms), with the same kernel sums on the main and routed-expert streams and no host gaps over 100 us
 on either. So the decode step itself is not slower on main; the AgentX gap (ITL p50 4.01 vs 3.55 ms) comes from
 what AgentX adds: mixed prefill + decode steps on long cached prefixes and the scheduler around them. A profile under
-the AgentX replay itself (TP8 c16, both images) is queued (`n2_r9f.sh`). The gap (-5 % P90 interactivity, +13 % ITL p50) is in
+the AgentX replay itself (TP8 c16, both images, a 3 s window 10 min into the replay; `n2_r9f.sh`,
+`dev/scripts/small_gaps.py`, `kdiff.py`) shows where it goes:
+
+| | main (`main3`) | round-7 base (`tp4ar`) |
+|---|---:|---:|
+| GPU time a forward pass | 21.5 ms | 17.7 ms |
+| GPU idle (gaps between kernels, all streams) | 19 % | 23 % |
+| kernels a forward pass | 1,395 | 1,402 |
+
+The kernel time itself grows (idle is no larger on main). Largest differences, us a forward pass (main vs base):
+- QuickReduce: main runs AITER's FlyDSL INT4 QuickReduce (`quick_allreduce_mesh_0`, 2.6 calls, 1,269 us) where the base
+  ran the HIP INT4 kernel (`quick_allreduce_int4_0`, 2.1 calls, 553 us). Main also renamed the size threshold
+  (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB`), so our `..._MIN_SIZE_BYTES_MB=16` is ignored there and more
+  all-reduces take the quantized path. Either way INT4 QuickReduce is not used for official results (reruns without
+  it in progress, `n2_r9e2.sh`).
+- bf16 skinny GEMMs: main picks hipBLASLt (`Cijk_...MT32x48x512`, 594 us) where the base ran `wvSplitKrc` (466 us) and
+  our tuned hgemm rows; the tuned rows in `configs/` were not carried over to main's GEMM tuning files.
+- Routed experts (+1,010 us) and unified attention (+777 us) at the same call counts: larger mixed steps in main's
+  window (the two windows' batches are not identical, so these two are only indicative).
+- QK norm + RoPE: main runs its own `fusedQKNormRopeKernel` (292 us) in place of Ergo's Triton kernel (288 us): even.
+
+Next: port the tuned bf16 GEMM rows to main's tuning files, then rerun AgentX TP8 c16 on main without QuickReduce
+quantization against the base without it. The gap (-5 % P90 interactivity, +13 % ITL p50) is in
 vLLM 0.35 / torch 2.14 / FlyDSL 0.5.3. The decode kernels match (below), so the bisection
 continues in the scheduler and mixed steps rather than in FlyDSL or AITER.
 
