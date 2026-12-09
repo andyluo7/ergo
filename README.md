@@ -471,9 +471,10 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
   no gain at TP4.
 - Monokernel v2 (steps <= 8 rows, next layer's attention front, k / v written into the paged cache): AgentX c4
   +3.0 % / +0.8 %, c8 +1.1 % / +2.1 % (throughput / P90 interactivity); random-prompt c1 +7.4 %.
-- Main-branch gap: not AITER (0.1.29 on main is as slow); not the decode step outside AgentX. Under AgentX main runs a
-  slower INT4 QuickReduce path (and ignores our renamed size threshold) and picks hipBLASLt for the skinny bf16 GEMMs
-  where the base ran `wvSplitKrc` and our tuned rows.
+- Main-branch gap: not AITER (0.1.29 on main is as slow), not the decode step, not step sizes (identical per-step
+  token distributions). The engine runs 2 % fewer steps a second on main (a different INT4 QuickReduce kernel; main
+  also ignores our renamed QuickReduce size threshold); the remaining ~3 points of P90 interactivity are in per-request
+  token delivery (scheduler share, streaming), not GPU work.
 - DP8 + EP8 with fused EP: not viable for AgentX (prefix hit 0.06 across 8 DP ranks without session-affine routing).
 - EPLB (dynamic, 32 redundant experts): no gain at TP8.
 

@@ -59,20 +59,23 @@ the AgentX replay itself (TP8 c16, both images, a 3 s window 10 min into the rep
 | GPU idle (gaps between kernels, all streams) | 19 % | 23 % |
 | kernels a forward pass | 1,395 | 1,402 |
 
-The kernel time itself grows (idle is no larger on main). Largest differences, us a forward pass (main vs base):
-- QuickReduce: main runs AITER's FlyDSL INT4 QuickReduce (`quick_allreduce_mesh_0`, 2.6 calls, 1,269 us) where the base
-  ran the HIP INT4 kernel (`quick_allreduce_int4_0`, 2.1 calls, 553 us). Main also renamed the size threshold
-  (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB`), so our `..._MIN_SIZE_BYTES_MB=16` is ignored there and more
-  all-reduces take the quantized path. Either way INT4 QuickReduce is not used for official results (reruns without
-  it in progress, `n2_r9e2.sh`).
-- bf16 skinny GEMMs: main picks hipBLASLt (`Cijk_...MT32x48x512`, 594 us) where the base ran `wvSplitKrc` (466 us) and
-  our tuned hgemm rows; the tuned rows in `configs/` were not carried over to main's GEMM tuning files.
-- Routed experts (+1,010 us) and unified attention (+777 us) at the same call counts: larger mixed steps in main's
-  window (the two windows' batches are not identical, so these two are only indicative).
-- QK norm + RoPE: main runs its own `fusedQKNormRopeKernel` (292 us) in place of Ergo's Triton kernel (288 us): even.
+A 3 s window catches different steps on the two servers, so per-forward kernel sums mix in batch composition (main's
+window had more rows a step: `moe_sort ... ppt2` 30 vs 1.7 calls a forward, and hipBLASLt GEMMs where the base ran
+`wvSplitKrc`, which serves only 10-128 rows; the dispatch code is identical in both trees). The per-run step
+statistics settle it (`dev/scripts/itok.py` on aiperf's `vllm:iteration_tokens_total`, whole 1,200 s runs):
 
-Next: port the tuned bf16 GEMM rows to main's tuning files, then rerun AgentX TP8 c16 on main without QuickReduce
-quantization against the base without it. The gap (-5 % P90 interactivity, +13 % ITL p50) is in
+| Image | steps / s | tokens a step avg / p50 / p90 | steps <= 8 tokens | output tok/s | P90 tok/s/user |
+|---|---:|---|---:|---:|---:|
+| main | 54.0 | 78.8 / 6.8 / 21.7 | 0.66 | 521 | 142.9 |
+| main + AITER 0.1.29 | 53.3 | 79.8 / 6.9 / 22.5 | 0.67 | 528 | 138.3 |
+| round-7 base | 55.1 | 78.1 / 6.8 / 22.0 | 0.68 | 537 | 150.7 |
+
+Same step sizes; the engine runs 2 % fewer steps a second on main, while P90 interactivity is 5 % lower and ITL
+p50 13 % higher. So about 2 points of the gap are engine speed (main's FlyDSL INT4 QuickReduce, `quick_allreduce_mesh_0`,
+in place of the HIP INT4 kernel; main also renamed the size threshold to
+`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB`, so our `..._MIN_SIZE_BYTES_MB=16` is ignored there), and the rest is
+in how a request's tokens reach the client (per-request step share under the scheduler, output streaming), not in
+the GPU work. INT4 QuickReduce is not used for official results anyway (reruns without it in progress, `n2_r9e2.sh`). The gap (-5 % P90 interactivity, +13 % ITL p50) is in
 vLLM 0.35 / torch 2.14 / FlyDSL 0.5.3. The decode kernels match (below), so the bisection
 continues in the scheduler and mixed steps rather than in FlyDSL or AITER.
 
