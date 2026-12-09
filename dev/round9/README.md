@@ -64,4 +64,23 @@ enough that the extra experts' memory and rebalancing cost what they save.
 
 ## 7. Monokernel v2
 
-See the r9b section below.
+Changes (vLLM `vllm/models/ergo/amd/mono/`, dev worktree commits `d2ed312134`, `65f7e7cca2`):
+- the next layer's attention front: 32-row GEMV tasks on a quarter of K each (the token rows read once for both row
+  groups, half the L2 traffic of 16-row tasks), the K parts summed by the head tasks (one cross-CTA hand-off less);
+- the head tasks also write k / v into the next layer's paged KV cache (bf16 sliding-window layers, fp8 per-tensor
+  scale global layers; `[blocks, 1, block_size, 2 D]`), and that layer's attention skips its own cache update
+  (`reshape_and_cache`, ~4.5 us a layer in the stock profile). `VLLM_ERGO_MONO_KV=0` keeps the stock update.
+
+8-GPU layer check (random weights at Ergo shapes, vs torch): q / k / v cos 1.000000, cache rows exact for bf16 and fp8
+(and no other cache bytes written), at 1, 5 and 16 rows.
+
+Launch time (CUDA graph of 32 launches, hot routing):
+
+| rows | no front | front v1 | front v2 | front v2 + KV insert |
+|---:|---:|---:|---:|---:|
+| 1 | 59.3 us | 66.4 | 64.7 | 66.2 |
+| 8 | 113.4 | 125.8 | 121.5 | 122.8 |
+| 16 | 134.9 | 144.8 | 145.1 | 146.6 |
+
+The front v2 saves 1.7-4.3 us of v1's cost at 1-8 rows (the hand-off it drops); the KV insert costs 1.3-1.5 us in the
+launch in place of the ~4.5 us cache-update kernel.
