@@ -1,0 +1,1 @@
+agentx-r10-tp4-mbt8k-c8                    total/GPU=   9852 P90intvty= 148.2 out=  283 TTFT p50/p90=947/2435 req=353 err=0.0%
