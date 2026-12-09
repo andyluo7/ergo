@@ -6,7 +6,7 @@ while docker ps --format "{{.Names}}" | grep -q "^ergo-tp4"; do sleep 30; done
 cd /scratch/work/ergo-repo
 export DATA=/scratch/work/models RESULTS=/scratch/work/ergo-results IMG=${IMG:-vllm-rocm-ergo:main1} NAME=ergo-best \
   RUST_FRONTEND=1 AGENTX=/scratch/work/agentx-1014 HF_HOME=/scratch/work/hf \
-  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 -e VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16"
+  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1"
 TAG=${TAG:-n2-main1}
 OUT=$RESULTS/$TAG-gsm8k; mkdir -p "$OUT"
 docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/null

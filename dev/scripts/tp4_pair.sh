@@ -5,7 +5,7 @@
 cd ${REPO:-/scratch/work/ergo-repo}
 export DATA=${DATA:-/scratch/work/models} RESULTS=${RESULTS:-/scratch/work/ergo-results} IMG=${IMG:-vllm-rocm-ergo:mono4} \
   RUST_FRONTEND=1 TP=4 AGENTX=${AGENTX:-/scratch/work/agentx-1014} HF_HOME=${HF_HOME:-/scratch/work/hf} \
-  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 -e VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16 ${EXTRA_ENV}"
+  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 ${EXTRA_ENV}"
 export MAX_LEN=1048576 ADAPTIVE=0 K=${K:-6} MBT=${MBT:-16384}
 export SPEC_EXTRA="\"rejection_sample_method\":\"synthetic\",\"synthetic_acceptance_length\":${SYNTH_AL:-3.96}"
 docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/null

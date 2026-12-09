@@ -2,7 +2,7 @@
 # Original node: profile one agentic-turn prefill (NEW tokens on a CACHED-token prefix) on the stock path.
 cd /data/work/ergo-934
 export DATA=/data IMG=${IMG:-vllm-rocm-ergo:mono4} NAME=ergo-best RUST_FRONTEND=1 \
-  DOCKER_ENV="-e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 -e VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16"
+  DOCKER_ENV="-e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1"
 OUT=/data/work/ergo/prof/prefill-${TAG:-agentic}; rm -rf $OUT; mkdir -p $OUT
 docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/null
 export ADAPTIVE=0 SPEC_EXTRA="\"rejection_sample_method\":\"synthetic\",\"synthetic_acceptance_length\":3.96"

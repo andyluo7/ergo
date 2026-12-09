@@ -3,7 +3,7 @@
 cd /scratch/work/ergo-repo
 export DATA=/scratch/work/models RESULTS=/scratch/work/ergo-results IMG=${IMG:-vllm-rocm-ergo:mono} NAME=ergo-best \
   RUST_FRONTEND=1 AGENTX=/scratch/work/agentx-1014 HF_HOME=/scratch/work/hf \
-  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 -e VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16"
+  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1"
 EXTRA=""; [ "${MONO:-0}" = 1 ] && EXTRA="--monokernel"
 for c in ${CONCS:-16}; do
   echo "=== $TAG c$c"

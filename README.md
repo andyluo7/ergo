@@ -477,6 +477,8 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
   token delivery (scheduler share, streaming), not GPU work.
 - DP8 + EP8 with fused EP: not viable for AgentX (prefix hit 0.06 across 8 DP ranks without session-affine routing).
 - EPLB (dynamic, 32 redundant experts): no gain at TP8.
+- The recipe no longer uses INT4 QuickReduce (official results need native BF16 reductions): -1.6 to -2.9 % throughput
+  at TP8, -2.4 % / -10.7 % P90 interactivity at TP4 c12, no change at TP4 c8.
 
 ## Results
 

@@ -27,6 +27,11 @@ range (round 6, TP8 only: within noise at B200's 111 tok/s/user point and about 
 is about 2 % in throughput and up to 5-8 % in interactivity near the knee. The c1, c8 and c64 MI350X points are from
 the `0011` image (sections below).
 
+> **Precision note (December 2026).** The results in this file (rounds 5-8) used INT4 QuickReduce for
+> prefill-size all-reduces (`VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`). The official AgentX rules require native
+> reductions (BF16 inputs, FP32 accumulation), so the current recipe drops it: points without it cost 0-3 % at TP8 and
+> TP4 c8 and up to 11 % P90 interactivity at TP4 c12 (`dev/round9/README.md`, "Without INT4 QuickReduce").
+
 MI350X recipe for this round: `0001`-`0014` (the monokernel in `0012`-`0013` is off without `--monokernel`), the tuned GEMM rows, `scripts/serve_recommended.sh` with `K=6`, golden AL 3.96, `--max-num-batched-tokens 32768` (16384 where noted), `--prefill-schedule-interval 96` (psi; 128 where noted), and the environment `VLLM_ROCM_ERGO_FUSED_AR_NORM=1 VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`, Rust frontend. Results: `results/agentx-n1-*`, `results/agentx-n2-*` (two 8x MI350X nodes, 1000 W).
 
 What this round changed and what each did:
@@ -187,7 +192,7 @@ Draft attention dropped to 40 µs per layer. The Triton unified attention tests 
 
 Together that is +6.6 % decode steps per second at 128K context and one request. The same experts are selected, and weights match within 1e-7.
 
-### INT4 QuickReduce for prefill-size all-reduces (flags only)
+### INT4 QuickReduce for prefill-size all-reduces (flags only; dropped from the recipe in round 9, not allowed for official results)
 
 `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16`.
 

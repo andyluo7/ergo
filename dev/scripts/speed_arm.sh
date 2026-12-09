@@ -4,7 +4,7 @@
 # usage: MONO=1 TAG=x [CONCS="1 2"] [ISL=4096] [OSL=1024] speed_arm.sh
 cd /scratch/work/ergo-repo
 export DATA=/scratch/work/models RESULTS=/scratch/work/ergo-results IMG=${IMG:-vllm-rocm-ergo:mono} NAME=ergo-best RUST_FRONTEND=1 \
-  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 -e VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4 -e VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB=16"
+  DOCKER_ENV="-e HSA_DISABLE_COREDUMP_ON_EXCEPTION=1 -e VLLM_ROCM_ERGO_FUSED_AR_NORM=1 -e VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1"
 EXTRA=""; [ "${MONO:-1}" = 1 ] && EXTRA="--monokernel"
 docker ps --format "{{.Names}}" | grep "^ergo-" | xargs -r docker rm -f >/dev/null
 export ADAPTIVE=0 SPEC_EXTRA="\"rejection_sample_method\":\"synthetic\",\"synthetic_acceptance_length\":${SYNTH_AL:-3.96}"
