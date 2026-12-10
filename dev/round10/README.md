@@ -23,7 +23,6 @@ TP4 + EP4, two 4-GPU servers a run (`tp4_pair2.sh`), image `main4`:
 | 8K batched tokens a step | 9,852 @ 148.2 | 13,173 @ 97.9 |
 | DBO + 8K batched tokens | | 13,154 @ 97.0 |
 | DBO, split >= 1,024 tokens | | 13,312 @ 99.6 |
-
 | AITER custom all-reduce up to 512 MiB (FP32 accumulation, in place of RCCL) | 9,937 @ 144.7 | 13,435 @ 101.9 |
 | the same + DBO | 9,865 @ 143.8 | 13,197 @ 105.9 |
 
