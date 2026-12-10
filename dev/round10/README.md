@@ -115,8 +115,8 @@ golden AL, psi 96; TP8: DBO from c16, 16K batched tokens below c32 and 32K from 
 The TP8 c64 point with DBO lost its server during warm-up; a rerun with the server log, and without DBO, is queued
 (`n2_r16.sh`).
 
-Against the SGLang B200 points of `agentx/README.md` (measured with INT4-free comms? unknown; same client and
-corpus), the compliant MI350X points: B200 c1 2,879 @ 270.2 vs TP8 c1 2,832 @ 308.8; B200 c8 6,092 @ 207.8 vs TP8 c8
+Against the SGLang B200 points of `agentx/README.md` (same client and
+corpus; their precision settings were not audited), the compliant MI350X points: B200 c1 2,879 @ 270.2 vs TP8 c1 2,832 @ 308.8; B200 c8 6,092 @ 207.8 vs TP8 c8
 6,027 @ 227.4; B200 c16 9,068 @ 152.8 vs TP4 c8 9,870 @ 149.6; B200 c24 11,950 @ 129.0 vs TP4 c10 13,207 @ 125.4;
 B200 c32 14,751 @ 111.0 vs TP4 c14 14,060 @ 98.5; B200 c32 (default) 15,191 @ 54.2 vs TP8 c32 16,918 @ 80.5. Without
 INT4 QuickReduce MI350X still leads on throughput at matched interactivity up to ~125 tok/s/user and at the
