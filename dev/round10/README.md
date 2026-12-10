@@ -57,3 +57,15 @@ play here). So most of main's interactivity gap comes from how the throttle play
 psi 96 buys +65 % P90 interactivity on both (TTFT p50 0.2 -> 1.0 s), but less on main. The throttle code is the same
 in both trees (`_should_throttle_prefills` on executed steps); main schedules differently around it (prefill hold,
 adaptive long-prefill threshold, DP state sync hooks). Next: retune psi for main (64 / 128) in the compliant sweep.
+
+## Monokernel v2 beyond 8 rows
+
+TP8 + EP8 c8, image `mono-r9b`, tok/s/GPU @ P90 (round 9 runs with INT4 QuickReduce; the 16-row run without it):
+
+| stock | monokernel <= 8 rows | monokernel <= 16 rows |
+|---|---|---|
+| 6,001 @ 240.9 | 6,070 @ 246.0 (+1.1 % / +2.1 %) | 6,156 @ 259.9 (+2.6 % / +7.9 %) |
+
+With the front v2 and the KV insert, the 9-16-row widths win too (the first front lost at 14 rows), so the default
+cap is back at 16 rows (`MAX_ROWS`, dev worktree `6d777c2b67`, `ergo/monokernel-wip-v2` `62b4feeb6c`). c4 / c16 at
+16 rows against stock without INT4 QuickReduce: queued (`n2_r15.sh`).
