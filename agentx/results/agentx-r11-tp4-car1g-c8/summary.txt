@@ -1,0 +1,1 @@
+agentx-r11-tp4-car1g-c8                    total/GPU=   9937 P90intvty= 144.7 out=  286 TTFT p50/p90=898/2578 req=355 err=0.0%

@@ -1,0 +1,1 @@
+agentx-r13-tp8-c1                          total/GPU=   2832 P90intvty= 308.8 out=  150 TTFT p50/p90=201/1396 req=157 err=0.0%

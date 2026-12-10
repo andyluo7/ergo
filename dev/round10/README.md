@@ -89,3 +89,35 @@ route, 8K batched tokens a rank, AgentX c64 (`n2_r12.sh`):
 
 Conclusion: affinity routing fixes the cache placement, but DP8 cannot keep up with AgentX's long uncached prefills;
 TP8 / TP4 + EP stay the layouts for this workload.
+
+## Compliant AgentX points (no INT4 QuickReduce)
+
+Image `main4` (vLLM main + `ergo/rocm-all` + DBO), FP8 KV on the global layers, BF16 elsewhere, DSpark K = 6 at the
+golden AL, psi 96; TP8: DBO from c16, 16K batched tokens below c32 and 32K from c32; TP4: one 4-GPU server a point,
+16K batched tokens (`n2_r13.sh`).
+
+| Server | c | tok/s/GPU @ P90 tok/s/user | TTFT p50 / p90 |
+|---|---:|---|---|
+| TP8 + EP8 | 1 | 2,832 @ 308.8 | 201 / 1,396 ms |
+| TP8 + EP8 | 2 | 2,335 @ 305.2 | 230 / 1,460 ms |
+| TP8 + EP8 | 4 | 3,493 @ 270.6 | 314 / 1,172 ms |
+| TP8 + EP8 | 8 | 6,027 @ 227.4 | 605 / 1,644 ms |
+| TP8 + EP8 | 16 | 8,514 @ 139.9 | 1,214 / 3,415 ms |
+| TP8 + EP8 | 24 | 11,351 @ 100.1 | 1,849 / 4,049 ms |
+| TP8 + EP8 | 32 | 16,918 @ 80.5 | 2,356 / 4,806 ms |
+| TP4 + EP4 | 6 | 7,168 @ 164.8 | 687 / 2,150 ms |
+| TP4 + EP4 | 8 | 9,870 @ 149.6 (round 9) | |
+| TP4 + EP4 | 10 | 13,207 @ 125.4 | 1,696 / 3,899 ms |
+| TP4 + EP4 | 12 | 13,384 @ 103.4 (round 9) | |
+| TP4 + EP4 | 14 | 14,060 @ 98.5 | 1,845 / 4,711 ms |
+| TP4 + EP4 | 16 | 15,200 @ 76.1 | 2,263 / 5,768 ms |
+
+The TP8 c64 point with DBO lost its server during warm-up; a rerun with the server log, and without DBO, is queued
+(`n2_r16.sh`).
+
+Against the SGLang B200 points of `agentx/README.md` (measured with INT4-free comms? unknown; same client and
+corpus), the compliant MI350X points: B200 c1 2,879 @ 270.2 vs TP8 c1 2,832 @ 308.8; B200 c8 6,092 @ 207.8 vs TP8 c8
+6,027 @ 227.4; B200 c16 9,068 @ 152.8 vs TP4 c8 9,870 @ 149.6; B200 c24 11,950 @ 129.0 vs TP4 c10 13,207 @ 125.4;
+B200 c32 14,751 @ 111.0 vs TP4 c14 14,060 @ 98.5; B200 c32 (default) 15,191 @ 54.2 vs TP8 c32 16,918 @ 80.5. Without
+INT4 QuickReduce MI350X still leads on throughput at matched interactivity up to ~125 tok/s/user and at the
+high-throughput end, but no longer dominates B200's 110-150 tok/s/user points (2-11 % lower interactivity there).

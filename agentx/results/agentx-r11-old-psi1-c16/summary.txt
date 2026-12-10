@@ -1,0 +1,1 @@
+agentx-r11-old-psi1-c16                    total/GPU=   8686 P90intvty=  87.1 out=  517 TTFT p50/p90=193/1716 req=584 err=0.0%
