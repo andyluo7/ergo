@@ -27,3 +27,17 @@ TP4 + EP4, two 4-GPU servers a run (`tp4_pair2.sh`), image `main4`:
 None recovers the INT4 gain (c12 was 13,720 @ 115.8 with INT4): at TP4 the prefill all-reduces go to RCCL (above the
 64 MiB AITER custom all-reduce cap) and DBO's overlap does not hide them on these short agentic prefills. Next:
 AITER custom all-reduce up to 512 MiB (`mk_car.sh`, round 11b).
+
+## FP8 vs BF16 attention math on the FP8-KV layers
+
+The AgentX rules allow an FP8 KV cache on the global-attention layers but do not say whether the attention math may
+run on FP8 queries, which vLLM does by default on gfx950 (`Attention.query_quant`) and our long-prefill path does
+through AITER's FP8 flash attention. Image `main4-bf16q` (`mk_bf16q.sh`) keeps the queries in BF16 and turns the FP8
+flash-attention long prefill off:
+
+| TP8 + EP8, DBO, c16 | GSM8K (400) | tok/s/GPU @ P90 | TTFT p90 |
+|---|---:|---|---:|
+| FP8 queries (default) | 97.75-98.00 % | 8,690 @ 141.4 | 3,134 ms |
+| BF16 queries | 97.25 % | 8,291 @ 135.2 (-4.6 % / -4.4 %) | 3,758 ms |
+
+Accuracy is the same within the 400-question noise; BF16 attention math costs ~4.5 % if the rules require it.
