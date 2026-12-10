@@ -41,3 +41,19 @@ flash-attention long prefill off:
 | BF16 queries | 97.25 % | 8,291 @ 135.2 (-4.6 % / -4.4 %) | 3,758 ms |
 
 Accuracy is the same within the 400-question noise; BF16 attention math costs ~4.5 % if the rules require it.
+
+## The main-branch gap and the prefill throttle
+
+TP8 + EP8 c16, prefill throttle (`--prefill-schedule-interval`) at 96 (the recipe) vs off (1):
+
+| image | psi 96 (round 9, INT4 QR) | psi 1 (no INT4 QR) |
+|---|---|---|
+| main (`main3`) | 8,727 @ 142.9 | 8,553 @ 86.2, TTFT p50 211 ms |
+| round-7 base (`tp4ar`) | 8,901 @ 150.7 | 8,686 @ 87.1, TTFT p50 193 ms |
+| main vs base | -2.0 % / -5.2 % | -1.5 % / -1.0 % |
+
+With the throttle off the two branches are within 1-1.5 %, the engine-speed part (main's QuickReduce path is not in
+play here). So most of main's interactivity gap comes from how the throttle plays out on main, not from GPU work:
+psi 96 buys +65 % P90 interactivity on both (TTFT p50 0.2 -> 1.0 s), but less on main. The throttle code is the same
+in both trees (`_should_throttle_prefills` on executed steps); main schedules differently around it (prefill hold,
+adaptive long-prefill threshold, DP state sync hooks). Next: retune psi for main (64 / 128) in the compliant sweep.
