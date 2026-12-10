@@ -1,0 +1,1 @@
+agentx-r15-stock-c16                       total/GPU=   8492 P90intvty= 130.8 out=  507 TTFT p50/p90=1257/3836 req=570 err=0.0%

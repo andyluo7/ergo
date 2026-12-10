@@ -72,7 +72,15 @@ TP8 + EP8 c8, image `mono-r9b`, tok/s/GPU @ P90 (round 9 runs with INT4 QuickRed
 
 With the front v2 and the KV insert, the 9-16-row widths win too (the first front lost at 14 rows), so the default
 cap is back at 16 rows (`MAX_ROWS`, dev worktree `6d777c2b67`, `ergo/monokernel-wip-v2` `62b4feeb6c`). c4 / c16 at
-16 rows against stock without INT4 QuickReduce: queued (`n2_r15.sh`).
+16 rows against stock without INT4 QuickReduce, same image (`n2_r15.sh`):
+
+| c | stock | monokernel <= 16 rows | TTFT p90 stock -> mono |
+|---:|---|---|---|
+| 4 | 3,557 @ 277.7 | 3,690 @ 317.7 (+3.7 % / +14.4 %) | 1,622 -> 1,204 ms |
+| 16 | 8,492 @ 130.8 | 8,633 @ 134.3 (+1.7 % / +2.7 %) | 3,836 -> 4,339 ms |
+
+The launch now gains at every concurrency we run it at: most at c4 (one or two requests' verify steps fill its
+widths), still +2-3 % at c16 where larger mixed steps take the stock path.
 
 ## DP8 + EP8 with session-affine routing
 

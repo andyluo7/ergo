@@ -1,0 +1,1 @@
+agentx-r15-mono16-c4                       total/GPU=   3690 P90intvty= 317.7 out=  224 TTFT p50/p90=246/1204 req=223 err=0.0%
