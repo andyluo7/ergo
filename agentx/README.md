@@ -2,7 +2,24 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on one 8x MI350X node, TP8 + EP8.
 
-## Against SGLang on 8x B200 (December 2026)
+## Against SGLang on 8x B200, precision-compliant recipe (round 10, 2026-12-11)
+
+![Pareto, compliant](pareto_mi350x_vs_b200_compliant.png)
+
+MI350X points without INT4 QuickReduce (all-reduces with BF16 inputs and FP32 accumulation), from
+`dev/round10/README.md` and `dev/round9/README.md` (`pareto_mi350x_vs_b200_compliant.csv`): TP8 + EP8 c1-c64 and
+one TP4 + EP4 server on 4 GPUs at c6-c16; faded dots are off-frontier runs (psi 64/128/192, earlier reruns). Hollow
+circles: the MoE-layer monokernel (up to 16 rows), not in the recipe. B200 points as below.
+
+MI350X leads at c1-c8 (interactivity at equal or higher throughput) and at the throughput end (TP8 c32 16,918 @ 80.5
+and c64 23,579 @ 33.3 vs B200's best 15,191 @ 54.2). Between 110 and 155 tok/s/user the two frontiers cross: TP4 c8
+9,870 @ 149.6 vs B200 c16 9,068 @ 152.8, TP4 c10 13,207 @ 125.4 vs B200 c24 11,950 @ 129.0, TP4 c14 14,060 @ 98.5 vs
+B200 c32 14,751 @ 111.0 (2-11 % lower interactivity at those B200 points).
+
+## Against SGLang on 8x B200 (December 2026, rounds 6-7, superseded: INT4 QuickReduce)
+
+The chart and table below used `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4` for prefill-size all-reduces; the
+compliant recipe drops it (see above).
 
 ![Pareto](pareto_mi350x_vs_b200.png)
 

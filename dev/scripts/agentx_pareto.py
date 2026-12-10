@@ -1,5 +1,6 @@
 """Ergo AgentX Pareto: MI350X (vLLM) measured points vs SGLang B200 measured points.
-usage: python3 pareto.py points.csv out.png   (csv: system,label,conc,tput_per_gpu,p90_intvty)"""
+usage: python3 pareto.py points.csv out.png [title]   (csv: system,label,conc,tput_per_gpu,p90_intvty)
+System "MI350X mono" (optional) is drawn as unconnected hollow markers: monokernel points, not part of the recipe."""
 import csv
 import sys
 
@@ -30,11 +31,19 @@ for system in ("MI350X", "B200"):
     ax.plot([p[0] for p in fr], [p[1] for p in fr], "-o", color=COLORS[system], ms=6, lw=2,
             label=f"{system} ({'vLLM, Ergo MXFP4, 8x MI350X' if system == 'MI350X' else 'SGLang, Ergo, 8x B200'})")
     for x, y, lab in fr:
-        ax.annotate(lab, (x, y), textcoords="offset points", xytext=(5, 5 if system == "MI350X" else -12),
-                    fontsize=7.5, color=COLORS[system])
+        mi = system == "MI350X"  # MI350X labels up-left, B200 down-right, so the two frontiers' labels don't collide
+        ax.annotate(lab, (x, y), textcoords="offset points", xytext=(-5, 6) if mi else (6, -12),
+                    ha="right" if mi else "left", fontsize=7.5, color=COLORS[system])
 ax.set_xlabel("P90 interactivity (tok/s/user)")
 ax.set_ylabel("Total throughput per GPU (tok/s)")
-ax.set_title("Ergo AgentX (cc-traces-weka, golden AL k6 3.96): MI350X vLLM vs B200 SGLang, measured")
+mono = [(float(r["p90_intvty"]), float(r["tput_per_gpu"]), r["label"]) for r in rows if r["system"] == "MI350X mono"]
+if mono:
+    ax.scatter([p[0] for p in mono], [p[1] for p in mono], s=60, facecolors="none", edgecolors=COLORS["MI350X"], lw=1.5,
+               label="MI350X + MoE-layer monokernel (WIP, not in the recipe)")
+    for x, y, lab in mono:
+        ax.annotate(lab, (x, y), textcoords="offset points", xytext=(5, -12), fontsize=7.5, color=COLORS["MI350X"])
+ax.set_title(sys.argv[3] if len(sys.argv) > 3 else
+             "Ergo AgentX (cc-traces-weka, golden AL k6 3.96): MI350X vLLM vs B200 SGLang, measured")
 ax.grid(alpha=0.3)
 ax.legend(loc="upper right")
 fig.tight_layout()
