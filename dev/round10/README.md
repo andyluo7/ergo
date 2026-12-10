@@ -73,3 +73,19 @@ TP8 + EP8 c8, image `mono-r9b`, tok/s/GPU @ P90 (round 9 runs with INT4 QuickRed
 With the front v2 and the KV insert, the 9-16-row widths win too (the first front lost at 14 rows), so the default
 cap is back at 16 rows (`MAX_ROWS`, dev worktree `6d777c2b67`, `ergo/monokernel-wip-v2` `62b4feeb6c`). c4 / c16 at
 16 rows against stock without INT4 QuickReduce: queued (`n2_r15.sh`).
+
+## DP8 + EP8 with session-affine routing
+
+`dev/scripts/dp_affinity_proxy.py` pins every turn of a conversation to one DP rank (`X-data-parallel-rank` from a
+hash of its first two messages), so the per-rank prefix caches see whole sessions. DP8 + EP8 with the fused EP
+route, 8K batched tokens a rank, AgentX c64 (`n2_r12.sh`):
+
+- The prefill throttle must be off for DP: at psi 96 each lightly loaded rank held new prefills for up to 96 steps
+  (1 request running and 3-9 waiting a rank) and the warm-up did not finish in 15 minutes.
+- With psi 1 the router spread the sessions over all ranks (6-24 requests a rank), but the 131 warm-up requests took
+  27 minutes (TP8 + EP8 runs the whole 20-minute replay, ~1,800 requests, at c64). Each session's first, uncached
+  prompt (tens of thousands of tokens) is prefilled by one GPU's attention instead of eight.
+- Stopped after the warm-up (`agentx/results/agentx-r12-dep8-affinity-c64-partial/`).
+
+Conclusion: affinity routing fixes the cache placement, but DP8 cannot keep up with AgentX's long uncached prefills;
+TP8 / TP4 + EP stay the layouts for this workload.

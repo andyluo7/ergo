@@ -1,6 +1,6 @@
 #!/bin/bash
 # Item 8: DP8 + EP8 with fused EP behind a session-affine router (X-data-parallel-rank by conversation hash), AgentX c64
-while ps -eo args | grep -q "^bash /scratch/anluo/ergo-mono/n2_r11b.sh"; do sleep 30; done
+true
 cd /scratch/anluo/ergo-repo
 export DATA=/scratch/anluo/models RESULTS=/scratch/anluo/ergo-results NAME=ergo-best RUST_FRONTEND=1 HF_HOME=/scratch/anluo/hf
 export K=6 ADAPTIVE=0 MAX_LEN=1048576 MBT=8192 LAYOUT=dep8 IMG=vllm-rocm-ergo:rtB
@@ -10,7 +10,7 @@ AG=/scratch/anluo/agentx-1014
 for c in 64; do
   OUT=$RESULTS/agentx-r12-dep8-affinity-c$c; mkdir -p $OUT
   docker ps -aq --filter name=ergo- | xargs -r docker rm -f >/dev/null
-  MAX_SEQS=$((c / 8 * 2)) scripts/serve_recommended.sh --prefill-schedule-interval 96 >/dev/null
+  MAX_SEQS=$((c / 8 * 2)) scripts/serve_recommended.sh --prefill-schedule-interval 1 >/dev/null
   scripts/wait_ready.sh ergo-best 8000 || { echo "=== serve failed"; continue; }
   $AG/bin/python /scratch/anluo/ergo-mono/scripts/dp_affinity_proxy.py --listen 8001 --backend http://localhost:8000 --ranks 8 > $OUT/proxy.log 2>&1 &
   PX=$!; sleep 5
