@@ -121,3 +121,18 @@ corpus; their precision settings were not audited), the compliant MI350X points:
 B200 c32 14,751 @ 111.0 vs TP4 c14 14,060 @ 98.5; B200 c32 (default) 15,191 @ 54.2 vs TP8 c32 16,918 @ 80.5. Without
 INT4 QuickReduce MI350X still leads on throughput at matched interactivity up to ~125 tok/s/user and at the
 high-throughput end, but no longer dominates B200's 110-150 tok/s/user points (2-11 % lower interactivity there).
+
+## Prefill throttle retuned for main
+
+TP8 + EP8 c16 with DBO, compliant, image `main4` (`n2_r14.sh`; psi 96 from the sweep):
+
+| psi | tok/s/GPU @ P90 | TTFT p50 / p90 |
+|---:|---|---|
+| 64 | 8,641 @ 120.6 | 945 / 2,775 ms |
+| 96 | 8,514 @ 139.9 | 1,214 / 3,415 ms |
+| 128 | 8,405 @ 145.4 | 1,625 / 3,960 ms |
+| 192 | 8,409 @ 146.4 | 1,859 / 4,812 ms |
+
+On main the throttle needs a longer interval for the same effect: psi 128 brings P90 interactivity to 145 (the round-7
+base reached 150.7 at psi 96) for 1.3 % throughput and +0.4 s TTFT p50; past 128 only TTFT grows. For the
+high-interactivity points on main, psi 128 replaces 96; the main-branch gap that remains after it is ~3 %.
