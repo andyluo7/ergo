@@ -24,9 +24,14 @@ TP4 + EP4, two 4-GPU servers a run (`tp4_pair2.sh`), image `main4`:
 | DBO + 8K batched tokens | | 13,154 @ 97.0 |
 | DBO, split >= 1,024 tokens | | 13,312 @ 99.6 |
 
-None recovers the INT4 gain (c12 was 13,720 @ 115.8 with INT4): at TP4 the prefill all-reduces go to RCCL (above the
-64 MiB AITER custom all-reduce cap) and DBO's overlap does not hide them on these short agentic prefills. Next:
-AITER custom all-reduce up to 512 MiB (`mk_car.sh`, round 11b).
+| AITER custom all-reduce up to 512 MiB (FP32 accumulation, in place of RCCL) | 9,937 @ 144.7 | 13,435 @ 101.9 |
+| the same + DBO | 9,865 @ 143.8 | 13,197 @ 105.9 |
+
+None recovers the INT4 gain (c12 was 13,720 @ 115.8 with INT4). Prefill-size all-reduces through AITER's custom
+all-reduce instead of RCCL (`mk_car.sh`; the kernel upcasts to FP32 to add, so it stays compliant) change nothing
+beyond noise, and DBO's overlap does not hide them on these short agentic prefills. At TP4 the compliant recipe keeps
+the round-9 settings and its c12 point loses ~11 % P90 interactivity to INT4; TP8 (-2-3 %) is where the official
+high-throughput points should come from.
 
 ## FP8 vs BF16 attention math on the FP8-KV layers
 
