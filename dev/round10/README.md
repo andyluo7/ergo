@@ -1,5 +1,17 @@
 # Round 10: precision-compliant follow-ups (2026-12-10)
 
+Summary (details below):
+- Compliant recipe: no INT4 QuickReduce (QuickReduce FP mode is not a substitute either); draft KV is BF16; the
+  golden AL 3.96 at K = 6 matches the SemiAnalysis curve. Compliant AgentX points: TP8 c1-c64 and TP4 c6-c16 below.
+- FP8 attention math on the FP8-KV layers is the one open rules question: BF16 queries cost ~4.5 % (same accuracy).
+- TP4 without INT4: no compliant knob tried (DBO, 8K batched tokens, AITER all-reduce up to 512 MiB) recovers the
+  ~11 % c12 interactivity INT4 gave; DBO matters at TP8 (+21.5 % / +45 % at c64).
+- Main-branch gap: the prefill throttle; psi 128 on main recovers most of it (145 vs 150.7 P90 at c16).
+- Monokernel v2 up to 16 rows: +3.7 % / +14.4 % at c4, +1.7 % / +2.7 % at c16 (throughput / P90 interactivity).
+- DP8 + EP8: session-affine routing fixes cache placement but DP8 cannot keep up with the long uncached prefills.
+- Against SGLang on B200: ahead at c1-c8 (interactivity) and at the throughput end; 2-11 % lower interactivity at
+  B200's 110-150 tok/s/user points.
+
 All points without INT4 QuickReduce (native BF16 reductions). AgentX FAST, K = 6, acceptance fixed at 3.96 (the
 SemiAnalysis golden curve, InferenceX#5344, K = 6 thinking-on), psi 96; tok/s/GPU @ P90 tok/s/user. Results:
 `agentx/results/agentx-r1[0-3]-*`; queue scripts in this directory.
@@ -113,6 +125,7 @@ golden AL, psi 96; TP8: DBO from c16, 16K batched tokens below c32 and 32K from 
 | TP8 + EP8 | 16 | 8,514 @ 139.9 | 1,214 / 3,415 ms |
 | TP8 + EP8 | 24 | 11,351 @ 100.1 | 1,849 / 4,049 ms |
 | TP8 + EP8 | 32 | 16,918 @ 80.5 | 2,356 / 4,806 ms |
+| TP8 + EP8 | 64 | 23,579 @ 33.3 | 4,148 / 8,339 ms |
 | TP4 + EP4 | 6 | 7,168 @ 164.8 | 687 / 2,150 ms |
 | TP4 + EP4 | 8 | 9,870 @ 149.6 (round 9) | |
 | TP4 + EP4 | 10 | 13,207 @ 125.4 | 1,696 / 3,899 ms |
@@ -120,8 +133,10 @@ golden AL, psi 96; TP8: DBO from c16, 16K batched tokens below c32 and 32K from 
 | TP4 + EP4 | 14 | 14,060 @ 98.5 | 1,845 / 4,711 ms |
 | TP4 + EP4 | 16 | 15,200 @ 76.1 | 2,263 / 5,768 ms |
 
-The TP8 c64 point with DBO lost its server during warm-up; a rerun with the server log, and without DBO, is queued
-(`n2_r16.sh`).
+TP8 c64 (`n2_r16.sh`; the sweep's first c64 run lost its server to a broken pipe during warm-up, the rerun with
+the same flags completed cleanly): with DBO 23,579 @ 33.3 (TTFT p50 / p90 4,148 / 8,339 ms); without DBO
+19,404 @ 23.0 (6,787 / 11,544 ms). Without INT4 QuickReduce, DBO is worth +21.5 % throughput and +45 % P90
+interactivity at c64 and brings the point back to the round-9 INT4 level (23,681 @ 34.0).
 
 Against the SGLang B200 points of `agentx/README.md` (same client and
 corpus; their precision settings were not audited), the compliant MI350X points: B200 c1 2,879 @ 270.2 vs TP8 c1 2,832 @ 308.8; B200 c8 6,092 @ 207.8 vs TP8 c8

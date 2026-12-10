@@ -465,6 +465,14 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
   overlaps vllm#49170, the ROCm MoE stack is being upstreamed by vllm#71245 / #71955 / #71956 / #71957 (from
   amd-kernels #30 / #31), and DBO overlaps vllm#72854. Plan, bodies and commands: `dev/upstream/`.
 
+### Tenth round: precision-compliant points (`dev/round10/`)
+
+- Compliant recipe (no INT4 QuickReduce, BF16 draft KV, golden AL 3.96 at K = 6) and its AgentX points: TP8 c1
+  2,832 @ 308.8, c8 6,027 @ 227.4, c16 8,514 @ 139.9, c32 16,918 @ 80.5, c64 23,579 @ 33.3; TP4 c8 9,870 @ 149.6,
+  c10 13,207 @ 125.4, c14 14,060 @ 98.5 (tok/s/GPU @ P90 tok/s/user).
+- Main's interactivity gap is the prefill throttle: psi 128 recovers most of it. Monokernel v2 up to 16 rows:
+  +14.4 % P90 interactivity at c4. DP8 + EP8 with session-affine routing: not viable (prefill).
+
 ### Ninth round: AgentX follow-ups (`dev/round9/`)
 
 - DBO (all-reduce overlap with EP on one DP rank, vllm#73156): TP8 AgentX +4-6 % P90 interactivity, TTFT p90 -13-15 %;
