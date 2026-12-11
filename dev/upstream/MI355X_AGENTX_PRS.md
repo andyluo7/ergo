@@ -58,6 +58,11 @@ All code is implemented, verified (`check_layer.py` + GSM8K `98.0–98.5%`), and
 
 ## 5. Docker Image & AgentX Submission Recipes
 
+Prebuilt image (ready to retag for SemiAnalysis AgentX submission while upstream PRs finish merging):
+- **Image:** `docker.io/aigmkt/ergo-vllm-261211:latest`
+- **Digest:** `sha256:b0aa564310a9810fb13da4e9adbd4028be7e45713d93dcf0e98d0d9b926efd9d`
+- **Contents:** vLLM ROCm nightly `899943466f2da961fc8b31da38a951547966b749` + `andyluo7/vllm` `ergo/tp4-opt` Wave 3 (`2573ec592e`, `MAX_ROWS=16` default) + `amd-kernels` (`#30/#31/#42`) + `vllm-rs 0.1.0` + `ROCm/aiter#9621` Ergo BF16 GEMMs (`Entrypoint: ["vllm", "serve"]`).
+
 Once the PRs above merge and the upstream vLLM ROCm Docker image pins the merged `amd-kernels` & `aiter` commits (and
 includes the `vllm-rs` Rust frontend binary):
 
