@@ -48,11 +48,11 @@ All code is implemented, verified (`check_layer.py` + GSM8K `98.0–98.5%`), and
 
 ---
 
-## 4. `ROCm/aiter` — Tuned BF16 GEMM Configs (can open immediately)
+## 4. `ROCm/aiter` — Tuned BF16 GEMM Configs
 
-| # | Proposed PR | Source files (`andyluo7/ergo`) | Role & Measured Impact |
-|---|---|---|---|
-| **A-1** | **Add Ergo MI350X + MI355X TP4/TP8 BF16 tuned GEMM configs** | [`configs/ergo_bf16_tuned_gemm_mi350x.csv`](../../configs/ergo_bf16_tuned_gemm_mi350x.csv) + [`configs/ergo_bf16_tuned_gemm_mi355x_tp4.csv`](../../configs/ergo_bf16_tuned_gemm_mi355x_tp4.csv) | Adds FlyDSL rows for `shared_up (2048, 8192)` (`1.21–1.40x`), `router (256, 8192)` (`1.18–1.71x`), `wqkv (2560, 8192)` (`1.28–1.38x`), `wo/sh_dn (8192, 2048)` small-`M` (`1.10–1.71x`), and overrides slow `llama70B` `wo/sh_dn` `M=512..4096` rows to `torch` (`6–19%` faster) |
+| # | PR | Status | Owner | Role & Measured Impact |
+|---|---|---|---|---|
+| **A-1** | [ROCm/aiter#9621](https://github.com/ROCm/aiter/pull/9621) — Add Ergo TP4/TP8 BF16 GEMM configs for gfx950 (87 rows in `ergo_bf16_tuned_gemm.csv` + 6 MI355X updates in `llama70B_bf16_tuned_gemm.csv`) | **OPEN** | `andyluo7` | Adds FlyDSL rows for `shared_up (2048, 8192)` (`1.21–1.51x`), `router (256, 8192)` (`1.18–1.71x`), `wqkv (2560, 8192)` (`1.28–1.38x`), `wo/sh_dn (8192, 2048)` small-`M` (`1.25–1.62x`), and overrides slow `llama70B` `wo/sh_dn` `M=512..4096` rows to `torch` (`6–19%` faster) |
 
 ---
 
@@ -99,7 +99,7 @@ COMMON_FLAGS="\
 ---
 
 ## 6. Recommended Execution Order
-1. **Unblock open PRs:** drive review/merge on `Inferact/amd-kernels#30, #42` and `vllm#71245, #71955, #73156, #61760, #49170`.
-2. **Open unblocked PRs immediately:** **A-1** (`ROCm/aiter` BF16 tuned GEMM CSVs) and **V-9** (`vllm` FP8 FA long-prefill + 6,144 TP4 threshold).
+1. **Unblock open PRs:** drive review/merge on `Inferact/amd-kernels#30, #42`, `ROCm/aiter#9621`, and `vllm#71245, #71955, #73156, #61760, #49170`.
+2. **Open remaining unblocked PR immediately:** **V-9** (`vllm` FP8 FA long-prefill + 6,144 TP4 threshold).
 3. **Follow-ups once `vllm#71245` + `amd-kernels#42` land:** open **V-6**, **V-7**, and **V-11** (monokernel).
 4. **Follow-ups once `vllm#71955` and `#61760` land:** open **V-8** and **V-10**.
