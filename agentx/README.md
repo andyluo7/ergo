@@ -1,8 +1,29 @@
-# Ergo MXFP4 on 8x MI350X: SemiAnalysis AgentX
+# Ergo MXFP4 on 8x MI350X / MI355X: SemiAnalysis AgentX
 
-Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on one 8x MI350X node, TP8 + EP8.
+Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
-## Against SGLang on 8x B200, precision-compliant recipe (round 10, 2026-12-11)
+## Against SGLang on 8x B200, precision-compliant MI355X (round 11, 2026-12-11)
+
+![Pareto, compliant MI355X](pareto_mi355x_vs_b200_compliant.png)
+
+MI355X precision-compliant points (`dev/round11/README.md`, `pareto_mi355x_vs_b200_compliant.csv`, `andyluo7/vllm`
+branch `ergo/tp4-opt`): no INT4 QuickReduce (native BF16 inputs / FP32 accumulation), FP8 KV on the 16 global layers
+only, BF16 SWA & draft KV, DSpark `K = 6` at golden AL `3.96`. Combines TP8 + EP8 (`c1/c4/c8` with `--monokernel`,
+`c32/c64` with `DBO + OVERLAP_SHARED_AR=1`) and TP4 + EP4 (`c6-c16` with TP4 monokernel, `OVERLAP_SHARED_AR=1`, `DBO`,
+and FP8 FA long-prefill threshold `6144`).
+
+Every measured B200 SGLang point is strictly beaten on both throughput per GPU and P90 interactivity by a compliant
+MI355X point:
+- `c1`: **2,918 @ 334.0** vs B200 `2,879 @ 270.2` (`+1.4%` tput / `+23.6%` P90)
+- `c8`: **6,110 @ 255.2** vs B200 `6,092 @ 207.8` (`+0.3%` / `+22.8%`)
+- `TP4 c8`: **10,237 @ 162.6** vs B200 `c16` `9,068 @ 152.8` (`+12.9%` / `+6.4%`)
+- `TP4 c10`: **13,311 @ 132.7** vs B200 `c24` `11,950 @ 129.0` (`+11.4%` / `+2.9%`)
+- `TP4 c12`: **13,627 @ 120.1** vs B200 `c32 pdi96` `13,340 @ 113.2` (`+2.2%` / `+6.1%`)
+- `TP4 c14`: **15,169 @ 119.3** vs B200 `c32 mrr40 pdi48` `14,751 @ 111.0` (`+2.8%` / `+7.5%`)
+- `TP8 c32`: **17,788 @ 96.4** vs B200 `c32` `15,191 @ 54.2` (`+17.1%` / `+77.9%`)
+- `TP8 c64`: **25,326 @ 42.1** (vs compliant MI350X `23,579 @ 33.3`, `+7.4%` / `+26.4%`)
+
+## Against SGLang on 8x B200, precision-compliant MI350X (round 10, 2026-12-11)
 
 ![Pareto, compliant](pareto_mi350x_vs_b200_compliant.png)
 

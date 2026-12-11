@@ -1,0 +1,1 @@
+agentx-mi355x-tp8-dbo-c64      out=1422 tok/s in=201182 tok/s req=1897 err=0.0% TTFT p50/p90/p99=3640/7292/17653 ms ITL p50/p99=15.15/138.9 ms intvty p50=66 e2e p50/p99=8.7/96.8 s prefix_hit=0.956 (theory 0.968) AL=3.96 preempt=0

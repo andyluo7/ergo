@@ -1,0 +1,1 @@
+agentx-mi355x-base-tp4-c8      out=292 tok/s in=39677 tok/s req=357 err=0.0% TTFT p50/p90/p99=812/2122/6456 ms ITL p50/p99=4.22/27.2 ms intvty p50=237 e2e p50/p99=2.2/26.2 s prefix_hit=0.924 (theory 0.977) AL=3.96 preempt=0

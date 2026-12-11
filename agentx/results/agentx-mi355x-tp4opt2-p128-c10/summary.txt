@@ -1,0 +1,1 @@
+agentx-mi355x-tp4opt2-p128-c10 out=403 tok/s in=52841 tok/s req=590 err=0.0% TTFT p50/p90/p99=1731/4113/7139 ms ITL p50/p99=5.30/20.5 ms intvty p50=189 e2e p50/p99=3.7/30.6 s prefix_hit=0.919 (theory 0.965) AL=3.96 preempt=0
