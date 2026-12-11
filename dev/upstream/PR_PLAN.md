@@ -1,5 +1,7 @@
 # PR plan: upstreaming the Ergo MI350X optimizations (2026-12-09)
 
+> **Updated MI355X AgentX submission tracker (Round 11 / Wave 3):** see [`MI355X_AGENTX_PRS.md`](MI355X_AGENTX_PRS.md).
+
 Ordered by when they can go. "Ours" = we open it; "haic0" = goes through haic0's Ergo ROCm stack.
 
 | # | PR | Repo | Owner | Gain | Status | Next step / trigger |
