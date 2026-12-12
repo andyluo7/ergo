@@ -1,0 +1,89 @@
+# SemiAnalysis InferenceX / AgentX Proxy Submission Package (MI355X vLLM Ergo)
+
+This directory mirrors the exact file structure of [`SemiAnalysisAI/InferenceX`](https://github.com/SemiAnalysisAI/InferenceX)
+(building on top of [#5547](https://github.com/SemiAnalysisAI/InferenceX/pull/5547)) so a team member can retag the
+Docker image and drop these recipes straight into an InferenceX PR for the MI355X Ergo AgentX submission.
+
+## 1. Prebuilt Docker Image (Retag for Submission)
+
+- **Source image:** `docker.io/aigmkt/ergo-vllm-261211:latest` (also tagged `:w4-bf16q`)
+- **Digest:** `sha256:8e703c7f166dd3f929671fb9e511181d2217e563c15ff2f5a70d622e35835f9c`
+- **Entrypoint / WorkDir:** `["vllm", "serve"]` / `/app` (identical to `vllm/vllm-openai-rocm`)
+- **Enroot / Pyxis compatibility (`vllm#73556`):** verified `0/60` layer `mediaType` vs payload magic mismatches
+  (`31× zstd → zstd`, `26× gzip → gzip`).
+- **What's inside:**
+  - Base: `vllm/vllm-openai-rocm:nightly-899943466f2da961fc8b31da38a951547966b749`
+  - vLLM: `andyluo7/vllm` branch `ergo/tp4-opt` @ `dc25463431` (Wave 4b: strict BF16-Q compliance honoring
+    `--attention-config '{"disable_flashinfer_q_quantization":true}'`, native BF16 `flash_attn_varlen_func` long-prefill
+    at `>= 8,192` tokens + BF16-Q warmup, fused `ergo_relu2_inplace`, maskless `_residual_norm_kernel`,
+    `_SHARED_STREAM_MAX_TOKENS=512`, Wave 3 FlyDSL monokernel with `MAX_ROWS=16` default, non-yielding DBO `comm_stream`
+    `AR(shared)` overlap, `torch.compile`, `gfx950` DSpark split-K)
+  - AITER: `ROCm/aiter#9621` (87 Ergo MI350X/MI355X BF16 GEMM rows + 6 MI355X `(8192, 2048)` updates) +
+    `dev/round12/aiter_w4_bf16q.patch` (`gfx950` Gluon `split_rebalance`, BF16 Q + FP8 KV Gluon enablement, SWA BF16
+    `DEFAULT.json` full-CU occupancy fix)
+  - Kernels: `Inferact/amd-kernels` (`#30` ReLU² MXFP4 experts + `#31` fused EP + `#42` 4/8-rank fused AR boundary)
+  - Rust frontend: `vllm-rs 0.1.0` (with Ergo renderer/parsers compiled in)
+
+To retag under `vllm/vllm-openai-rocm` (or your target registry) without modifying layers:
+```bash
+docker pull aigmkt/ergo-vllm-261211@sha256:8e703c7f166dd3f929671fb9e511181d2217e563c15ff2f5a70d622e35835f9c
+docker tag aigmkt/ergo-vllm-261211@sha256:8e703c7f166dd3f929671fb9e511181d2217e563c15ff2f5a70d622e35835f9c \
+  vllm/vllm-openai-rocm:<your-tag>
+docker push vllm/vllm-openai-rocm:<your-tag>
+```
+Then replace the `image:` field in `amd-master-ergo-snippet.yaml` with the pushed digest.
+
+## 2. Files to Copy into `SemiAnalysisAI/InferenceX`
+
+| File here | Target in `SemiAnalysisAI/InferenceX` | Action |
+|---|---|---|
+| `inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/ergo/vllm/mi355x-fp4-mtp/agentic.yaml` | Same path | Replace `#5547`'s `agentic.yaml` |
+| `inferencex-e2e/configs/amd-master-ergo-snippet.yaml` | `inferencex-e2e/configs/amd-master.yaml` | Replace the `ergo-fp4-mi355x-vllm-agentic-dspark:` block |
+| `inferencex-e2e/perf-changelog-snippet.yaml` | `inferencex-e2e/perf-changelog.yaml` | Append to the end (update `pr-link`) |
+
+## 3. Precision Policy Compliance (100% Compliant with Amazon's Updated Policy)
+
+Per [`inferencex-e2e/docs/MODELS.md`](https://github.com/SemiAnalysisAI/InferenceX/blob/main/inferencex-e2e/docs/MODELS.md#amazon-ergo-precision-policy)
+(including `#5467`, `#5555`, `#5558`, and `#5547#discussion_r4896123562`):
+- **Attention queries (`Q`) — STRICT BF16 ON ALL 64 LAYERS:** `agentic.yaml` sets
+  `--attention-config '{"disable_flashinfer_q_quantization":true}'`. In Wave 4b (`dc25463431` + `aiter_w4_bf16q.patch`),
+  `ROCM_AITER_UNIFIED_ATTN` honors this flag natively: `layer.query_quant` is disabled, `gfx950` Gluon decode runs native
+  **BF16 Q + FP8 KV** with `split_rebalance`, and long prefill (`>= 8,192` tokens) dispatches native **BF16**
+  `aiter.flash_attn_varlen_func`. Zero FP8 query quantization anywhere.
+- **Weights:** native `Amazon-FMR/Ergo` MXFP4 routed experts, BF16/FP32 elsewhere.
+- **MoE activations:** `amd-kernels#30` runs **MXFP8 activations up to 32,767 tokens/call**, lifting `#5547`'s
+  `max-num-batched-tokens: 2032` cap to `16384` / `32768` while staying 100% MXFP8 compliant.
+- **KV cache:** FP8 on the 16 global layers only (`--kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window`);
+  48 sliding-window layers and 5 DSpark draft layers stay BF16.
+- **Reductions:** `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: NONE` (native BF16 inputs, FP32 accumulation).
+- **EPLB:** off (no static EPLB).
+
+## 4. Measured MI355X Frontier (`aigmkt/ergo-vllm-261211:w4-bf16q`)
+
+### FAST `1200s` (`K=6, AL=3.96`)
+GSM8K 400q greedy (`K=8` live block rejection, BF16-Q): **`390/400 = 97.50%`** (`98.24%` non-truncated).
+
+| Override | Layout | c | tok/s/GPU @ P90 tok/s/user | TTFT p50 / p90 (ms) | Notes |
+|---|---|---:|---:|---:|---|
+| `override_tp8_c1` | TP8+EP8, mono, psi 128, 16K | 1 | **2,918 @ 334.0** | 174 / 1,541 | Wave 3 |
+| `override_tp8_c4` | TP8+EP8, mono, psi 128, 16K | 4 | **3,759 @ 278.3** | 261 / 1,292 | Wave 3 |
+| `override_tp8_c8` | TP8+EP8, mono, psi 128, 16K | 8 | **6,110 @ 255.2** | 575 / 2,018 | Wave 3 |
+| `override_tp4_c6` | TP4+EP4, mono, DBO, psi 128, 32K | 6 | **7,502 @ 192.7** | 624 / 2,268 | Wave 3 |
+| `override_tp4_c8` | TP4+EP4, mono, DBO, psi 128, 32K | 8 | **10,568 @ 156.7** | 1,024 / 2,602 | Wave 3 |
+| `override_tp4_c10` | TP4+EP4, mono, DBO, psi 128, 32K | 10 | **13,528 @ 135.5** | 1,620 / 3,486 | Wave 3 |
+| `override_tp4_c12` | TP4+EP4, mono, DBO, psi 96, 16K | 12 | **13,627 @ 120.1** | 1,458 / 3,775 | Wave 3 |
+| `override_tp4_c14` | TP4+EP4, mono, DBO, psi 128, 32K | 14 | **15,437 @ 116.3** | 1,832 / 4,085 | Wave 3 |
+| `override_tp8_c32` | TP8+EP8, DBO, psi 96, 32K | 32 | **18,497 @ 114.5** | 1,813 / 3,897 | **Wave 4b BF16-Q** (`+4.0%` / `+18.8%` vs W3) |
+| `override_tp8_c48` | TP8+EP8, DBO, psi 96, 32K | 48 | **24,442 @ 85.7** | 2,520 / 5,204 | **Wave 4b BF16-Q** |
+| `override_tp8_c64` | TP8+EP8, DBO, psi 96, 32K | 64 | **27,525 @ 51.1** | 3,319 / 6,938 | **Wave 4b BF16-Q** (`+8.7%` / `+21.4%` vs W3) |
+| `override_tp8_c80` | TP8+EP8, DBO, psi 96, 32K | 80 | **27,899 @ 28.4** | 4,619 / 9,742 | **Wave 4b BF16-Q** |
+
+### Exact B300-parity `3600s` (`seed=42, warmup=10, thinking=true, K=8` live block rejection, BF16-Q)
+
+| Override | c | tok/s/GPU @ Full-resp P90 | Output tok/s | Live AL | TTFT p50 / p90 (ms) | Prefix Hit |
+|---|---:|---:|---:|---:|---:|---:|
+| `override_tp8_c32` | 32 | **23,013 @ 70.9** | 1,142.8 | 4.16 *(B300: 4.14)* | 2,607 / 6,421 | 95.86% |
+| `override_tp8_c64` | 64 | **26,115 @ 22.6** | 1,653.3 | 4.06 *(B300: 4.05)* | 6,372 / 13,455 | 93.75% |
+
+See [`dev/round12/README.md`](../dev/round12/README.md) and [`dev/upstream/MI355X_AGENTX_PRS.md`](../dev/upstream/MI355X_AGENTX_PRS.md)
+for full details and the upstream PR list.

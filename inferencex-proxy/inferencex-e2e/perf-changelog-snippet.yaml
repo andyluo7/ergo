@@ -1,0 +1,11 @@
+# Append to SemiAnalysisAI/InferenceX `inferencex-e2e/perf-changelog.yaml`
+# (replace `pr-link` and `image` tag once retagged and submitted).
+
+- config-keys:
+    - ergo-fp4-mi355x-vllm-agentic-dspark
+  scenario-type:
+    - agentic-coding
+  description:
+    - "Upgrade Amazon Ergo (Amazon-FMR/Ergo, native MXFP4 routed experts) on MI355X vLLM AgentX to aigmkt/ergo-vllm-261211:w4-bf16q (sha256:8e703c7f166dd3f929671fb9e511181d2217e563c15ff2f5a70d622e35835f9c; vLLM nightly + ergo/tp4-opt Wave 4b dc25463431 + amd-kernels #30/#42 + vllm-rs + ROCm/aiter#9621 Ergo BF16 GEMMs + gfx950 Gluon split_rebalance/BF16-Q/SWA-occupancy patch): TP8+EP8 at c1, c4, c8 (--monokernel, psi 128, 16K batched tokens) and c32, c48, c64, c80 (DBO, psi 96, 32K batched tokens, AITER_GFX950_UA_SPLIT_REBALANCE=1), plus TP4+EP4 at c6, c8, c10, c12, c14 (--monokernel, 2-yield DBO comm_stream AR(shared), psi 128, 32K batched tokens, 6144 long-prefill FA threshold)."
+    - "100% Amazon Ergo precision compliance (#5547/#5555/#5558): strict BF16 attention queries (Q) on all 64 layers (--attention-config '{\"disable_flashinfer_q_quantization\":true}'), native MXFP4 routed experts with MXFP8 activations up to 32,767 tokens per MoE call via amd-kernels #30, FP8 KV on the 16 global-attention layers only (--kv-cache-dtype-skip-layers sliding_window), BF16 on sliding-window and DSpark draft layers, native BF16/FP32 reductions (VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE), no static EPLB, Rust frontend enabled (vllm-rs with Ergo parser), and DSpark K=6 on TRITON_ATTN with golden AL 3.96 (#5344)."
+  pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/<TBD>
