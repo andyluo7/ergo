@@ -5,7 +5,7 @@
 # `vllm/vllm-openai-rocm:<tag>` and update the `image:` field with the pushed digest.
 
 ergo-fp4-mi355x-vllm-agentic-dspark:
-  image: docker.io/aigmkt/ergo-vllm-261211@sha256:b0aa564310a9810fb13da4e9adbd4028be7e45713d93dcf0e98d0d9b926efd9d
+  image: docker.io/aigmkt/ergo-vllm-261211@sha256:8e703c7f166dd3f929671fb9e511181d2217e563c15ff2f5a70d622e35835f9c
   model: Amazon-FMR/Ergo
   model-prefix: ergo
   runner: cluster:mi355x-amds
@@ -25,4 +25,6 @@ ergo-fp4-mi355x-vllm-agentic-dspark:
       - { gpus-per-worker: 4, tp: 4, ep: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [12], srt-recipe: 'agentic.yaml:override_tp4_c12' }
       - { gpus-per-worker: 4, tp: 4, ep: 4, spec-decoding: mtp, kv-offloading: none, conc-list: [14], srt-recipe: 'agentic.yaml:override_tp4_c14' }
       - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [32], srt-recipe: 'agentic.yaml:override_tp8_c32' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [48], srt-recipe: 'agentic.yaml:override_tp8_c48' }
       - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [64], srt-recipe: 'agentic.yaml:override_tp8_c64' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [80], srt-recipe: 'agentic.yaml:override_tp8_c80' }

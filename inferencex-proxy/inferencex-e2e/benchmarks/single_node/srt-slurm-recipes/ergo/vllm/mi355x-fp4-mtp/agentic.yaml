@@ -27,9 +27,12 @@ base:
         enable-expert-parallel: true
         moe-backend: aiter
         attention-backend: ROCM_AITER_UNIFIED_ATTN
+        # Strict BF16 attention queries (Q) on all 64 layers (Amazon Ergo precision policy #5547/#5555/#5558).
+        attention-config: '{"disable_flashinfer_q_quantization":true}'
         # FP8 KV on the 16 global layers; sliding-window KV and draft KV stay BF16.
         kv-cache-dtype: fp8
         kv-cache-dtype-skip-layers: sliding_window
+        enable-batch-sharded-sampling: true
         enable-prefix-caching: true
         async-scheduling: true
         max-model-len: 1048576
@@ -51,6 +54,8 @@ base:
         VLLM_ROCM_ERGO_FUSED_AR_NORM: '1'
         VLLM_ROCM_ERGO_OVERLAP_SHARED_AR: '1'
         VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM: '1'
+        # gfx950 Gluon split_rebalance for mixed-context global FP8-KV decode.
+        AITER_GFX950_UA_SPLIT_REBALANCE: '1'
         VLLM_ERGO_MONO_MAX_ROWS: '16'
         HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
         VLLM_ENGINE_READY_TIMEOUT_S: '7200'
@@ -209,6 +214,20 @@ override_tp8_c32:
     env:
       CONC: '32'
 
+override_tp8_c48:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 96
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '48'
+
 override_tp8_c64:
   roles:
     agg:
@@ -222,3 +241,17 @@ override_tp8_c64:
   benchmark:
     env:
       CONC: '64'
+
+override_tp8_c80:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 160
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '80'
