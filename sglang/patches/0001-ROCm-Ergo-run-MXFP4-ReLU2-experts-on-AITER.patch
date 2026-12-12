@@ -1,0 +1,265 @@
+From e78d6df8066f45fdd293e17592dbe9efdefe1dcd Mon Sep 17 00:00:00 2001
+From: Chang Liu <cliu1004@amd.com>
+Date: Tue, 1 Dec 2026 23:19:01 +0000
+Subject: [PATCH] [ROCm] Ergo: run MXFP4 ReLU2 experts on AITER
+
+Ergo normalizes every route before the top-k sum, so it needs unweighted
+per-route expert outputs; on ROCm no MoE runner provided them, and the model
+overrides rejected MXFP4 off Blackwell.
+
+- Ergo overrides: on ROCm default to --moe-runner-backend aiter and keep
+  all-reduce EP (--moe-a2a-backend none; no DeepEP v2 there).
+- Mxfp4MoEMethod (AITER): gate-only W1 gets AITER's non-gate/up A16W4
+  shuffle, like W2. With no_combine on non-gated experts, every (token, k)
+  route runs as its own top-1 row with weight 1 through AITER's CK-Tile
+  gate-only ReLU2 stage 1 (gfx950, bf16 activations), leaving one
+  unweighted row per route for Ergo's finalizer.
+- AITER runner: map relu2 to ActivationType.Relu2 (it fell back to Gelu).
+- Ergo: the AITER runner keeps global expert ids (0/1 expert mask), so map
+  them to local ids for the per-expert norm scales under EP.
+- ergo_norm_residual: cap num_warps at 16 on ROCm (64-wide wavefronts).
+---
+ .../ops/layernorm/ergo_norm_residual.py       | 13 +++-
+ .../srt/arg_groups/model_overrides/ergo.py    | 28 ++++++--
+ .../sglang/srt/layers/moe/moe_runner/aiter.py |  2 +
+ .../sglang/srt/layers/quantization/mxfp4.py   | 64 ++++++++++++++++++-
+ python/sglang/srt/models/ergo.py              |  9 +--
+ 5 files changed, 104 insertions(+), 12 deletions(-)
+
+diff --git a/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py b/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py
+index e8d4f13de3..519c982c72 100644
+--- a/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py
++++ b/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py
+@@ -6,6 +6,11 @@ import torch
+ import triton
+ import triton.language as tl
+ 
++from sglang.srt.utils import is_hip
++
++# 64-wide wavefronts on ROCm: 16 warps already fill the 1024-thread block limit.
++_MAX_WARPS = 16 if is_hip() else 32
++
+ 
+ # x * rsqrt(mean(x^2) + eps) * weight, the order F.rms_norm rounds in.
+ @triton.jit
+@@ -108,7 +113,9 @@ def ergo_norm_residual_norm(
+         eps=eps,
+         hidden_dim=hidden_dim,
+         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
+-        num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
++        num_warps=max(
++            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), _MAX_WARPS), 4
++        ),
+     )
+     return residual_output, next_input
+ 
+@@ -210,6 +217,8 @@ def ergo_moe_out_norm_residual_norm(
+         eps=eps,
+         hidden_dim=hidden_dim,
+         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
+-        num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
++        num_warps=max(
++            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), _MAX_WARPS), 4
++        ),
+     )
+     return residual_output, next_input
+diff --git a/python/sglang/srt/arg_groups/model_overrides/ergo.py b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+index e61ab428f3..6733458d1f 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/ergo.py
++++ b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+@@ -115,6 +115,9 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+     prims_ts_experts = quantization == "mxfp8" or (
+         quantization == "mxfp4" and checkpoint_quantization == "mxfp4"
+     )
++    # ROCm runs MXFP4 experts on AITER's gate-only ReLU2 MoE under all-reduce EP
++    # (no DeepEP v2 there).
++    on_hip = get_platform().is_hip
+     # The a2a backend the expert-parallel rules below settle on: an implicit
+     # "none" becomes DeepEP v2.
+     effective_a2a_backend = (
+@@ -122,11 +125,14 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+         if cfg.ep_size > 1
+         and cfg.moe_a2a_backend == "none"
+         and not cfg._moe_a2a_backend_explicitly_set
++        and not on_hip
+         else cfg.moe_a2a_backend
+     )
+     if cfg.moe_runner_backend == "auto":
+         overrides["moe_runner_backend"] = (
+-            "flashinfer_prims_ts"
++            "aiter"
++            if on_hip
++            else "flashinfer_prims_ts"
+             if prims_ts_experts
+             and cfg.ep_size > 1
+             # DeepEP v2 runs deep_gemm only; MegaMoE runs the experts itself and
+@@ -138,8 +144,22 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+             else "deep_gemm"
+         )
+     # DeepGEMM's packed-FP4 GEMM exists for Blackwell only.
+-    if quantization == "mxfp4" and not get_platform().is_sm100:
+-        raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
++    if quantization == "mxfp4" and not (get_platform().is_sm100 or on_hip):
++        raise ValueError(
++            "Ergo with --quantization mxfp4 requires a Blackwell or ROCm GPU."
++        )
++    if on_hip:
++        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
++        if quantization != "mxfp4" or runner != "aiter":
++            raise ValueError(
++                "Ergo on ROCm requires MXFP4 experts on --moe-runner-backend "
++                f"aiter; got quantization={quantization!r}, runner={runner!r}."
++            )
++        if cfg.ep_size > 1 and cfg.moe_a2a_backend != "none":
++            raise ValueError(
++                "Ergo on ROCm with --ep-size > 1 requires --moe-a2a-backend none "
++                f"(all-reduce EP); got {cfg.moe_a2a_backend!r}."
++            )
+     if cfg.moe_a2a_backend == "megamoe":
+         if not get_platform().is_sm100:
+             raise ValueError(
+@@ -152,7 +172,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+             )
+     if cfg.ep_size > 1:
+         if cfg.moe_a2a_backend == "none":
+-            if not cfg._moe_a2a_backend_explicitly_set:
++            if not cfg._moe_a2a_backend_explicitly_set and not on_hip:
+                 overrides["moe_a2a_backend"] = "deepep_v2"
+         elif cfg.moe_a2a_backend not in ("deepep_v2", "megamoe"):
+             # megamoe runs dispatch, experts, per-expert norm, and combine in one kernel.
+diff --git a/python/sglang/srt/layers/moe/moe_runner/aiter.py b/python/sglang/srt/layers/moe/moe_runner/aiter.py
+index 53fd93c2c7..c3ebd3111b 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/aiter.py
++++ b/python/sglang/srt/layers/moe/moe_runner/aiter.py
+@@ -110,6 +110,8 @@ _AITER_ACTIVATIONS = {
+     "silu": "Silu",
+     "swiglu": "Swiglu",
+     "situ": "Situv2",
++    # Gate-only (non-gated) ReLU2: CK-Tile stage 1, bf16 activations, gfx950.
++    "relu2": "Relu2",
+ }
+ 
+ 
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+index 34151137a7..462db694e4 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -1081,6 +1081,35 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             if getattr(layer, "w2_weight_bias", None) is not None:
+                 layer.w2_weight_bias.data = layer.w2_weight_bias.data.to(torch.float32)
+ 
++            if not layer.moe_runner_config.is_gated:
++                # Gate-only W1 has no gate/up halves: both GEMMs take AITER's
++                # non-gate/up A16W4 layout, as its CK-Tile ReLU2 stage 1 expects.
++                layer.w13_weight.data = shuffle_weight_a16w4(
++                    layer.w13_weight, 16, False
++                )
++                layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
++                layer.w13_weight.is_shuffled = True
++                layer.w2_weight.is_shuffled = True
++                layer.w13_weight_scale = torch.nn.Parameter(
++                    shuffle_scale_a16w4(
++                        layer.w13_weight_scale.view(
++                            -1, layer.w13_weight_scale.shape[-1]
++                        ),
++                        self.num_experts,
++                        False,
++                    ),
++                    requires_grad=False,
++                )
++                layer.w2_weight_scale = torch.nn.Parameter(
++                    shuffle_scale_a16w4(
++                        layer.w2_weight_scale.view(-1, layer.w2_weight_scale.shape[-1]),
++                        self.num_experts,
++                        False,
++                    ),
++                    requires_grad=False,
++                )
++                return
++
+             e, n, k = layer.w13_weight.shape
+             gate_up_interleaved = getattr(
+                 layer.moe_runner_config, "gate_up_interleaved", True
+@@ -1589,7 +1618,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             # checkpoint's "silu" has to be translated. K3's SiTU is the one
+             # activation the kernel selects on its own -- leave it alone.
+             aiter_config = moe_runner_config
+-            if aiter_config.activation != "situ":
++            if not aiter_config.is_gated:
++                # AITER's stage 2 always sums a token's routes; _apply_aiter
++                # runs each route as its own top-1 row instead.
++                aiter_config = replace(
++                    aiter_config, no_combine=False, no_combine_rows=False
++                )
++            elif aiter_config.activation != "situ":
+                 aiter_config = replace(aiter_config, activation="swiglu")
+             self.runner = MoeRunner(moe_runner_backend, aiter_config)
+         elif (
+@@ -1930,6 +1965,25 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             x_padded = torch.nn.functional.pad(
+                 x, (0, self.hidden_pad), mode="constant", value=0.0
+             )
++        # Unweighted per-route rows (no_combine on non-gated experts): every
++        # (token, k) route runs as a top-1 row with weight 1, so AITER's stage 2
++        # leaves one row per route; routes to other ranks' experts stay zero.
++        route_rows = (
++            self.moe_runner_config.no_combine and not self.moe_runner_config.is_gated
++        )
++        if route_rows:
++            topk_output = dispatch_output.topk_output
++            num_tokens, top_k = topk_output.topk_ids.shape
++            route_ids = topk_output.topk_ids.reshape(-1, 1)
++            dispatch_output = dispatch_output._replace(
++                topk_output=topk_output._replace(
++                    topk_weights=torch.ones(
++                        route_ids.shape, dtype=torch.float32, device=x.device
++                    ),
++                    topk_ids=route_ids,
++                )
++            )
++            x_padded = x_padded.repeat_interleave(top_k, dim=0)
+         fused_moe_kwargs = None
+         if getattr(layer, "situ_gate_up_interleaved", False):
+             from aiter.ops.flydsl.moe_common import GateMode
+@@ -1961,9 +2015,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 )
+             ),
+         )
+-        return self.runner.run(
++        combine_input = self.runner.run(
+             dispatch_output._replace(hidden_states=x_padded), quant_info
+         )
++        if route_rows:
++            rows = combine_input.hidden_states
++            return combine_input._replace(
++                hidden_states=rows.view(num_tokens, top_k, rows.shape[-1])
++            )
++        return combine_input
+ 
+ 
+ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
+diff --git a/python/sglang/srt/models/ergo.py b/python/sglang/srt/models/ergo.py
+index 9b1f5c5ad3..cb772dc39d 100644
+--- a/python/sglang/srt/models/ergo.py
++++ b/python/sglang/srt/models/ergo.py
+@@ -1001,12 +1001,13 @@ class ErgoMoEFeedForward(nn.Module):
+         num_local_experts = num_experts // get_parallel().moe_ep_size
+         self.first_local_expert_id = get_parallel().moe_ep_rank * num_local_experts
+         self.end_local_expert_id = self.first_local_expert_id + num_local_experts
+-        # flashinfer_mxfp4 keeps the dispatcher's global expert ids (its kernel
+-        # takes the local offset); the route finalizer indexes local experts.
++        # flashinfer_mxfp4 and aiter keep the dispatcher's global expert ids (the
++        # kernel takes the local offset or a 0/1 expert mask); the route
++        # finalizer indexes local experts.
+         self.global_topk_ids = (
+             get_moe_runner_backend().is_flashinfer_mxfp4()
+-            and get_parallel().moe_ep_size > 1
+-        )
++            or get_moe_runner_backend().is_aiter()
++        ) and get_parallel().moe_ep_size > 1
+ 
+         # The trainer routes in fp32 with bf16-rounded router weights. Held in
+         # bf16 (lossless for bf16-rounded values): bf16 x bf16 products are exact
+-- 
+2.34.1
+
