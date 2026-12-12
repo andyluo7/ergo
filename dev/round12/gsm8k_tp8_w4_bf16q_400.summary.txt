@@ -1,0 +1,1 @@
+GSM8K: 390/400 = 0.9750  truncated=3  mean_completion_toks=361  wall=32s

@@ -1,0 +1,1 @@
+B300_PARITY c64 valid=True | 26115.1 tok/s/GPU @ 22.6 full_resp P90 (22.8 ITL P90) | out=1653.26 tok/s | ok/err=5995/9 | TTFT p50/p95=6372.2/13454.8ms | TPOT p50/p95=22.81/56.52ms | AL=4.06 | prefix_hit=93.75%

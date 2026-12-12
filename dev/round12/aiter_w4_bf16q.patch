@@ -1,0 +1,205 @@
+--- a/aiter/ops/triton/_triton_kernels/attention/unified_attention.py
++++ b/aiter/ops/triton/_triton_kernels/attention/unified_attention.py
+@@ -1267,6 +1267,7 @@
+     MIN_TILES: tl.constexpr,
+     MAX_TILES: tl.constexpr,
+     BLOCK: tl.constexpr,
++    NUM_SEGMENTS: tl.constexpr = 0,
+ ):
+     """The gfx1250 split rebalance's tiles per segment, in one program.
+ 
+@@ -1280,13 +1281,19 @@
+     promotes.
+     """
+     acc = tl.zeros([BLOCK], dtype=tl.int64)
++    max_t = tl.zeros([BLOCK], dtype=tl.int64)
+     for start in range(0, num_seqs, BLOCK):
+         offs = start + tl.arange(0, BLOCK)
+         s = tl.load(
+             seqused_k_ptr + offs * stride_seqused_k, mask=offs < num_seqs, other=0
+         )
+-        acc += _floor_div_pos(s + (TILE_SIZE - 1), TILE_SIZE).to(tl.int64)
++        t = _floor_div_pos(s + (TILE_SIZE - 1), TILE_SIZE).to(tl.int64)
++        acc += t
++        max_t = tl.maximum(max_t, t)
+     want = tl.sum(acc, axis=0) * num_kv_heads
+     want = _floor_div_pos(want + (PROGRAMS - 1), PROGRAMS)
+     want = tl.minimum(tl.maximum(want, MIN_TILES), MAX_TILES)
++    if NUM_SEGMENTS > 0:
++        min_safe = _floor_div_pos(tl.max(max_t, axis=0) + (NUM_SEGMENTS - 1), NUM_SEGMENTS)
++        want = tl.maximum(want, min_safe)
+     tl.store(segm_tiles_ptr, want.to(tl.int32))
+--- a/aiter/ops/triton/_gluon_kernels/gfx950/attention/unified_attention.py
++++ b/aiter/ops/triton/_gluon_kernels/gfx950/attention/unified_attention.py
+@@ -1314,6 +1314,7 @@
+         output_stride_1,
+         split_idx=0,
+         NUM_SPLITS: gl.constexpr = 1,
++        segm_tiles_ptr=None,
+     ):
+         num_tiles = (max_seq_prefix_len + cfg.TILE_SIZE - 1) // cfg.TILE_SIZE
+         tile_start = 0
+@@ -1358,7 +1359,10 @@
+         # block of a sequence agrees on the split boundaries
+         if NUM_SPLITS > 1:
+             seq_len = context_len + cur_batch_query_len
+-            if cfg.SLIDING_WINDOW > 0:
++            if segm_tiles_ptr is not None:
++                tiles_per_split = gl.load(segm_tiles_ptr)
++                split_start = split_idx * tiles_per_split
++            elif cfg.SLIDING_WINDOW > 0:
+                 # only the window's tiles: no row sees a key before row 0's first
+                 kv_lo = gl.maximum(context_len - cfg.SLIDING_WINDOW + 1, 0)
+                 tile_lo = kv_lo // cfg.TILE_SIZE
+@@ -1932,6 +1936,7 @@
+     partial_m_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS]
+     partial_l_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS]
+     partial_acc_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS, head_size]
++    segm_tiles_ptr=None,
+     PRELOAD_PAGES: gl.constexpr = 0,
+     PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
+     USE_EXPLICIT_FMA: gl.constexpr = False,
+@@ -2082,6 +2087,7 @@
+         output_stride_1,
+         split_idx,
+         NUM_SPLITS,
++        segm_tiles_ptr,
+     )
+ 
+     if NUM_SPLITS > 1 and pgm.tile_start >= pgm.tile_end:
+--- a/aiter/ops/triton/attention/unified_attention.py
++++ b/aiter/ops/triton/attention/unified_attention.py
+@@ -272,7 +272,10 @@
+         and triton.next_power_of_2(head_size) == head_size
+         and head_size_v == head_size
+         and q_dtype in (e4m3_dtype, torch.bfloat16)
+-        and q_dtype == kv_cache_dtype
++        and (
++            q_dtype == kv_cache_dtype
++            or (q_dtype == torch.bfloat16 and kv_cache_dtype == e4m3_dtype)
++        )
+     )
+ 
+ 
+@@ -340,6 +343,38 @@
+     return segm_tiles
+ 
+ 
++_GFX950_UA_SPLIT_REBALANCE_ENABLED = (
++    os.environ.get("AITER_GFX950_UA_SPLIT_REBALANCE", "1") == "1"
++)
++_GFX950_UA_SPLIT_REBALANCE_PROGRAMS = int(
++    os.environ.get("AITER_GFX950_UA_SPLIT_REBALANCE_PROGRAMS", "1024")
++)
++_GFX950_UA_SPLIT_REBALANCE_MIN_TILES = 16
++_GFX950_UA_SPLIT_REBALANCE_MAX_TILES = 256
++_GFX950_UA_SPLIT_REBALANCE_NUM_SEGMENTS = 128
++
++
++def _gfx950_split_rebalance(params: _UAParams, tile_size: int):
++    num_segments = _GFX950_UA_SPLIT_REBALANCE_NUM_SEGMENTS
++    segm_tiles = torch.empty(1, dtype=torch.int32, device=params.seqused_k.device)
++    num_seqs = params.seqused_k.shape[0]
++    unified_attention_3d_split_rebalance_kernel[(1,)](
++        params.seqused_k,
++        segm_tiles,
++        num_seqs,
++        params.seqused_k.stride(0),
++        params.num_kv_heads,
++        TILE_SIZE=tile_size,
++        PROGRAMS=_GFX950_UA_SPLIT_REBALANCE_PROGRAMS,
++        MIN_TILES=_GFX950_UA_SPLIT_REBALANCE_MIN_TILES,
++        MAX_TILES=_GFX950_UA_SPLIT_REBALANCE_MAX_TILES,
++        BLOCK=min(1024, max(64, triton.next_power_of_2(num_seqs))),
++        NUM_SEGMENTS=num_segments,
++        num_warps=4,
++    )
++    return num_segments, segm_tiles
++
++
+ def _gfx12_split_rebalance(params: _UAParams, tile_size: int):
+     """The split rebalance's grid width (NUM_SEGMENTS) and its tiles per segment.
+ 
+@@ -748,6 +783,15 @@
+         segm_tiles = None
+         if use_gluon_3d and DEVICE_ARCH == "gfx1250":
+             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, CONFIG_TILE_SIZE)
++        elif (
++            use_gluon_3d
++            and DEVICE_ARCH == "gfx950"
++            and _GFX950_UA_SPLIT_REBALANCE_ENABLED
++            and params.sliding_window <= 0
++            and params.max_seqlen_q <= 16
++            and params.num_seqs >= 4
++        ):
++            NUM_SEGMENTS, segm_tiles = _gfx950_split_rebalance(params, CONFIG_TILE_SIZE)
+         # The triton kernels read a shuffled tile as one contiguous page, so
+         # there the tile is the page. The gfx950 gluon loader gathers per token
+         # and keeps its tuned tile.
+@@ -803,6 +847,7 @@
+                     segm_expsum,
+                     NUM_SEGMENTS,
+                     TILE_SIZE,
++                    segm_tiles=segm_tiles,
+                 )
+             else:
+                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
+@@ -1654,6 +1699,7 @@
+     partial_acc=None,
+     partial_m=None,
+     partial_l=None,
++    segm_tiles=None,
+ ):
+     """Single launch site for the gfx950 gluon kernel.
+ 
+@@ -1763,6 +1809,7 @@
+         partial_m_ptr=partial_m,
+         partial_l_ptr=partial_l,
+         partial_acc_ptr=partial_acc,
++        segm_tiles_ptr=segm_tiles,
+         enable_fp_fusion=True,
+     )
+ 
+@@ -1788,6 +1835,7 @@
+     segm_expsum,
+     NUM_SEGMENTS,
+     TILE_SIZE,
++    segm_tiles=None,
+ ):
+     """Decode and split batches: one program per (query block, kv head[, KV split]).
+ 
+@@ -1818,4 +1866,5 @@
+         partial_acc=segm_output if split else None,
+         partial_m=segm_max if split else None,
+         partial_l=segm_expsum if split else None,
++        segm_tiles=segm_tiles if split else None,
+     )
+--- a/aiter/ops/triton/configs/gfx950/gluon/attention/unified_attention/DEFAULT.json
++++ b/aiter/ops/triton/configs/gfx950/gluon/attention/unified_attention/DEFAULT.json
+@@ -297,15 +297,16 @@
+   },
+   "kv_split": {
+     "SW_GEQ_256.Q_GEQ_2": {
+-      "SEGMENTS_PER_CU": 1,
+-      "SPLIT_FIT_BUDGET": true,
++      "SEGMENTS_PER_CU": 4,
++      "SPLIT_FIT_BUDGET": false,
+       "SPLIT_SEQS_PER_TILE": 1.5,
+       "MFMA_DIM": 16,
+       "SPLIT_MIN_TILES": 4,
+       "SEGMENT_TILE_MIN": 64,
+       "SEGMENT_TILE_MAX": 64,
+       "TILE_SIZE_MIN": 64,
+-      "TILE_SIZE_MAX": 64
++      "TILE_SIZE_MAX": 64,
++      "MAX_SEGMENTS": 16
+     },
+     "SW": {
+       "SEGMENTS_PER_CU": 2,
+@@ -461,4 +462,4 @@
+       "MAX_SEGMENTS": 64
+     }
+   }
+-}
++}
+\ No newline at end of file

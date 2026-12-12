@@ -2,7 +2,51 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
-## Against SGLang on 8x B200, precision-compliant MI355X (round 11, 2026-12-11)
+## Against vLLM on 8x B300 & SGLang on 8x B200, 100% BF16-Q precision-compliant MI355X (round 12, Wave 4b, 2026-12-12)
+
+![Pareto, compliant MI355X vs B300](pareto_mi355x_vs_b300_compliant.png)
+![Pareto, compliant MI355X vs B200](pareto_mi355x_vs_b200_compliant.png)
+
+MI355X Wave 4b (`dev/round12/README.md`, `andyluo7/vllm` branch `ergo/tp4-opt` @ `dc25463431` + `dev/round12/aiter_w4_bf16q.patch`,
+Docker Hub `aigmkt/ergo-vllm-261211:latest` @ `sha256:8e703c7f166dd3f929671fb9e511181d2217e563c15ff2f5a70d622e35835f9c`)
+is **100% compliant with Amazon's updated Ergo precision policy** (`SemiAnalysisAI/InferenceX#5547#discussion_r4896123562`):
+strict **BF16 attention queries (`Q`) on all 64 layers** via `--attention-config '{"disable_flashinfer_q_quantization":true}'`
+(no FP8 Q quantization), FP8 KV cache on the 16 global layers only, BF16 SWA & draft KV, MXFP4 routed weights + MXFP8
+activations, native BF16→FP32 all-reduces (no INT4 QuickReduce), and no static EPLB.
+
+Key Wave 4b optimizations (`AITER_GFX950_UA_SPLIT_REBALANCE=1` + `VLLM_ROCM_ERGO_OVERLAP_SHARED_AR=1`):
+- **`gfx950` Gluon `split_rebalance` + BF16-Q + FP8-KV support (`dev/round12/aiter_w4_bf16q.patch`):** eliminates 3–5× mixed-context
+  decode load imbalance across `8K–690K` sequences and runs BF16 Q natively in Gluon (`16L` Global decode `2.08×` faster at `c32`,
+  `2.56×` faster at `c64` vs stock FP8-Q).
+- **SWA BF16 occupancy fix (`DEFAULT.json`):** raises `SW_GEQ_256.Q_GEQ_2` from half-GPU (`128` programs) to full `256`-CU saturation
+  (`48L` SWA decode `1.50×` at `c32`, `1.75×` at `c64`, reaching `4.69 TB/s`).
+- **Native BF16 long-prefill FlashAttention (`_LONG_PREFILL_QUERY_LEN=8192`):** dispatches `aiter.flash_attn_varlen_func` over
+  dequantized BF16 K/V (`1.28×` at `16K/128K`).
+- **Fused `ergo_relu2_inplace` + maskless `_residual_norm_kernel` + `_SHARED_STREAM_MAX_TOKENS=512`** (`vllm/models/ergo/nvidia/`).
+- **Accuracy (400q GSM8K greedy, `K=8` live block rejection, BF16-Q):** **`390/400 = 97.50%`** (`98.24%` non-truncated;
+  `dev/round12/gsm8k_tp8_w4_bf16q_400.summary.txt`).
+
+### FAST `1200s` (`K=6, AL=3.96, MBT=32K, psi=96`, 100% BF16-Q compliant)
+
+| Point | Total tok/s/GPU | P90 Interactivity (`tok/s/user`) | Full-resp P90 | Output tok/s | vs Round 11 (FP8-Q) |
+|---|---:|---:|---:|---:|---|
+| **TP8 `c32`** | **18,497** | **114.5** | 108.7 | 1,077 | **+4.0% tput / +18.8% P90** (vs `17,788 @ 96.4`) |
+| **TP8 `c48`** | **24,442** | **85.7** | 82.5 | 1,308 | New frontier point |
+| **TP8 `c64`** | **27,525** | **51.1** | 48.3 | 1,538 | **+8.7% tput / +21.4% P90** (vs `25,326 @ 42.1`) |
+| **TP8 `c80`** | **27,899** | **28.4** | 26.6 | 1,715 | New high-throughput point |
+
+### Exact B300-parity `3600s` (`seed=42, warmup=10, thinking=true, K=8` live block rejection, BF16-Q, `MBT=32K, psi=96`)
+
+| Point | Total tok/s/GPU | Full-resp P90 (`tok/s/user`) | Output tok/s | Live `AL` | TTFT p50 / p90 (ms) | TPOT p50 / p90 (ms) | Prefix Hit | OK / Err |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **TP8 `c32`** | **23,013** | **70.9** | 1,142.8 | 4.16 *(B300: 4.14)* | 2,607 / 6,421 | 7.60 / 17.88 | 95.86% | 4,010 / 6 (`valid=True`) |
+| **TP8 `c64`** | **26,115** | **22.6** | 1,653.3 | 4.06 *(B300: 4.05)* | 6,372 / 13,455 | 22.81 / 56.52 | 93.75% | 5,995 / 9 (`valid=True`) |
+
+*(Note: Round 12's `3600s` runs kept `psi=96, MBT=32K`, which introduced `2.6–6.4 s` artificial TTFT wait on `94–96%` warm-cache
+turns compared to B300's `psi=1, MBT=8192`; tuning `psi=1..16`, `MBT=8K/16K`, `MAX_SEQS=64`, and MXFP8 shared experts are the
+primary Round 13 targets.)*
+
+## Against SGLang on 8x B200, precision-compliant MI355X (round 11, 2026-12-11, superseded by BF16-Q policy)
 
 ![Pareto, compliant MI355X](pareto_mi355x_vs_b200_compliant.png)
 
