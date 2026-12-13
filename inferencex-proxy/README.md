@@ -60,20 +60,20 @@ Per [`inferencex-e2e/docs/MODELS.md`](https://github.com/SemiAnalysisAI/Inferenc
 
 ## 4. Measured MI355X Frontier (`aigmkt/ergo-vllm-261211:w4-bf16q`)
 
-### FAST `1200s` (`K=6, AL=3.96`)
+### FAST `1200s` (`K=6, AL=3.96`) — Every Point Measured 100% BF16-Q Compliant
 GSM8K 400q greedy (`K=8` live block rejection, BF16-Q): **`390/400 = 97.50%`** (`98.24%` non-truncated).
 
 | Override | Layout | c | tok/s/GPU @ P90 tok/s/user | TTFT p50 / p90 (ms) | Notes |
 |---|---|---:|---:|---:|---|
-| `override_tp8_c1` | TP8+EP8, mono, psi 128, 16K | 1 | **2,918 @ 334.0** | 174 / 1,541 | Wave 3 |
-| `override_tp8_c4` | TP8+EP8, mono, psi 128, 16K | 4 | **3,759 @ 278.3** | 261 / 1,292 | Wave 3 |
-| `override_tp8_c8` | TP8+EP8, mono, psi 128, 16K | 8 | **6,110 @ 255.2** | 575 / 2,018 | Wave 3 |
-| `override_tp4_c6` | TP4+EP4, mono, DBO, psi 128, 32K | 6 | **7,502 @ 192.7** | 624 / 2,268 | Wave 3 |
-| `override_tp4_c8` | TP4+EP4, mono, DBO, psi 128, 32K | 8 | **10,568 @ 156.7** | 1,024 / 2,602 | Wave 3 |
-| `override_tp4_c10` | TP4+EP4, mono, DBO, psi 128, 32K | 10 | **13,528 @ 135.5** | 1,620 / 3,486 | Wave 3 |
-| `override_tp4_c12` | TP4+EP4, mono, DBO, psi 96, 16K | 12 | **13,627 @ 120.1** | 1,458 / 3,775 | Wave 3 |
-| `override_tp4_c14` | TP4+EP4, mono, DBO, psi 128, 32K | 14 | **15,437 @ 116.3** | 1,832 / 4,085 | Wave 3 |
-| `override_tp8_c32` | TP8+EP8, DBO, psi 96, 32K | 32 | **18,497 @ 114.5** | 1,813 / 3,897 | **Wave 4b BF16-Q** (`+4.0%` / `+18.8%` vs W3) |
+| `override_tp8_c1` | TP8+EP8, mono, psi 128, 16K | 1 | **2,920 @ 325.7** | 175 / 1,550 | **Wave 4b BF16-Q** (`0.0%` err) |
+| `override_tp8_c4` | TP8+EP8, mono, psi 128, 16K | 4 | **3,635 @ 283.9** | 221 / 1,425 | **Wave 4b BF16-Q** (`+2.0%` P90 vs W3) |
+| `override_tp8_c8` | TP8+EP8, mono, psi 128, 16K | 8 | **6,075 @ 257.5** | 588 / 1,952 | **Wave 4b BF16-Q** (`+0.9%` P90 vs W3) |
+| `override_tp4_c6` | TP4+EP4, mono, DBO, psi 128, 32K | 6 | **7,294 @ 187.5** | 633 / 1,972 | **Wave 4b BF16-Q** (`0.0%` err) |
+| `override_tp4_c8` | TP4+EP4, mono, DBO, psi 128, 32K | 8 | **10,208 @ 175.7** | 846 / 2,572 | **Wave 4b BF16-Q** (`+12.1%` P90 vs W3) |
+| `override_tp4_c10` | TP4+EP4, mono, DBO, psi 128, 32K | 10 | **13,204 @ 145.2** | 1,867 / 4,164 | **Wave 4b BF16-Q** (`+7.2%` P90 vs W3) |
+| `override_tp4_c12` | TP4+EP4, mono, DBO, psi 96, 16K | 12 | **14,047 @ 136.1** | 1,474 / 3,428 | **Wave 4b BF16-Q** (`+3.1%` / `+13.3%` vs W3) |
+| `override_tp4_c14` | TP4+EP4, mono, DBO, psi 128, 32K | 14 | **15,358 @ 134.9** | 1,909 / 4,119 | **Wave 4b BF16-Q** (`+16.0%` P90 vs W3) |
+| `override_tp8_c32` | TP8+EP8, DBO, psi 96, 32K | 32 | **18,497 @ 114.5** | 2,157 / 4,255 | **Wave 4b BF16-Q** (`+4.0%` / `+18.8%` vs W3) |
 | `override_tp8_c48` | TP8+EP8, DBO, psi 96, 32K | 48 | **24,442 @ 85.7** | 2,520 / 5,204 | **Wave 4b BF16-Q** |
 | `override_tp8_c64` | TP8+EP8, DBO, psi 96, 32K | 64 | **27,525 @ 51.1** | 3,319 / 6,938 | **Wave 4b BF16-Q** (`+8.7%` / `+21.4%` vs W3) |
 | `override_tp8_c80` | TP8+EP8, DBO, psi 96, 32K | 80 | **27,899 @ 28.4** | 4,619 / 9,742 | **Wave 4b BF16-Q** |
