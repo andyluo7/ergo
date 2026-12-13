@@ -26,14 +26,27 @@ Key Wave 4b optimizations (`AITER_GFX950_UA_SPLIT_REBALANCE=1` + `VLLM_ROCM_ERGO
 - **Accuracy (400q GSM8K greedy, `K=8` live block rejection, BF16-Q):** **`390/400 = 97.50%`** (`98.24%` non-truncated;
   `dev/round12/gsm8k_tp8_w4_bf16q_400.summary.txt`).
 
-### FAST `1200s` (`K=6, AL=3.96, MBT=32K, psi=96`, 100% BF16-Q compliant)
+### Full 100% BF16-Q Compliant Frontier — FAST `1200s` (`K=6, AL=3.96`, all points measured on `aigmkt/ergo-vllm-261211:latest`)
 
-| Point | Total tok/s/GPU | P90 Interactivity (`tok/s/user`) | Full-resp P90 | Output tok/s | vs Round 11 (FP8-Q) |
-|---|---:|---:|---:|---:|---|
-| **TP8 `c32`** | **18,497** | **114.5** | 108.7 | 1,077 | **+4.0% tput / +18.8% P90** (vs `17,788 @ 96.4`) |
-| **TP8 `c48`** | **24,442** | **85.7** | 82.5 | 1,308 | New frontier point |
-| **TP8 `c64`** | **27,525** | **51.1** | 48.3 | 1,538 | **+8.7% tput / +21.4% P90** (vs `25,326 @ 42.1`) |
-| **TP8 `c80`** | **27,899** | **28.4** | 26.6 | 1,715 | New high-throughput point |
+Every single point on the green curve (`c1` through `c80`) runs with `--attention-config '{"disable_flashinfer_q_quantization":true}'`
+(strict BF16 queries on all 64 layers), native BF16→FP32 reductions, and `AITER_GFX950_UA_SPLIT_REBALANCE=1` (`0.0%` errors
+and `0` preemptions on `c1`–`c14`; `<= 0.1%` err on `c32`–`c80`):
+
+| Point | Layout | Total tok/s/GPU | P90 Interactivity (`tok/s/user`) | Full-resp P90 | Output tok/s | TTFT p50 / p90 (ms) | vs Round 11 (FP8-Q) |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`TP8 mono c1`** | TP8+EP8, mono, psi 128, 16K | **2,920** | **325.7** | 325.7 | 159 | 175 / 1,550 | `2,918 @ 334.0` |
+| **`TP8 mono c4`** | TP8+EP8, mono, psi 128, 16K | **3,635** | **283.9** | 282.2 | 217 | 221 / 1,425 | `+2.0%` P90 (`3,759 @ 278.3`) |
+| **`TP8 mono c8`** | TP8+EP8, mono, psi 128, 16K | **6,075** | **257.5** | 253.0 | 376 | 588 / 1,952 | `+0.9%` P90 (`6,110 @ 255.2`) |
+| **`TP4 c6`** | TP4+EP4, mono, DBO, psi 128, 32K | **7,294** | **187.5** | 181.0 | 262 | 633 / 1,972 | `7,502 @ 192.7` |
+| **`TP4 c8`** | TP4+EP4, mono, DBO, psi 128, 32K | **10,208** | **175.7** | 174.0 | 303 | 846 / 2,572 | **`+12.1%` P90** (`10,568 @ 156.7`) |
+| **`TP4 c8 psi96`** | TP4+EP4, mono, DBO, psi 96, 16K | **10,235** | **171.7** | 168.1 | 303 | 802 / 2,032 | **`+5.6%` P90** (`10,237 @ 162.6`) |
+| **`TP4 c10`** | TP4+EP4, mono, DBO, psi 128, 32K | **13,204** | **145.2** | 142.8 | 400 | 1,867 / 4,164 | **`+7.2%` P90** (`13,528 @ 135.5`) |
+| **`TP4 c12`** | TP4+EP4, mono, DBO, psi 96, 16K | **14,047** | **136.1** | 132.9 | 355 | 1,474 / 3,428 | **`+3.1%` tput / `+13.3%` P90** (`13,627 @ 120.1`) |
+| **`TP4 c14`** | TP4+EP4, mono, DBO, psi 128, 32K | **15,358** | **134.9** | 128.9 | 458 | 1,909 / 4,119 | **`+16.0%` P90** (`15,437 @ 116.3`) |
+| **`TP8 c32`** | TP8+EP8, DBO, psi 96, 32K | **18,497** | **114.5** | 108.7 | 1,077 | 2,157 / 4,255 | **`+4.0%` tput / `+18.8%` P90** (`17,788 @ 96.4`) |
+| **`TP8 c48`** | TP8+EP8, DBO, psi 96, 32K | **24,442** | **85.7** | 82.5 | 1,308 | 2,520 / 5,204 | New frontier point |
+| **`TP8 c64`** | TP8+EP8, DBO, psi 96, 32K | **27,525** | **51.1** | 48.3 | 1,538 | 3,319 / 6,938 | **`+8.7%` tput / `+21.4%` P90** (`25,326 @ 42.1`) |
+| **`TP8 c80`** | TP8+EP8, DBO, psi 96, 32K | **27,899** | **28.4** | 26.6 | 1,715 | 4,619 / 9,742 | New high-throughput point |
 
 ### Exact B300-parity `3600s` (`seed=42, warmup=10, thinking=true, K=8` live block rejection, BF16-Q, `MBT=32K, psi=96`)
 

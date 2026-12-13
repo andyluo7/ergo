@@ -96,16 +96,16 @@ COMMON_FLAGS="\
   --speculative-config '{\"method\":\"dspark\",\"model\":\"Ergo-dspark\",\"num_speculative_tokens\":6,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"synthetic\",\"synthetic_acceptance_length\":3.96,\"attention_backend\":\"TRITON_ATTN\"}'"
 ```
 
-### Three Operating Regimes on the MI355X Frontier
-1. **High interactivity (`c1–c8`, TP8 + EP8):**
-   - Env: `VLLM_ERGO_MONO_MAX_ROWS=16 VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1`
+### Three Operating Regimes on the 100% BF16-Q Compliant MI355X Frontier
+1. **High interactivity (`c1–c8`, TP8 + EP8, Wave 4b BF16-Q):**
+   - Env: `VLLM_ERGO_MONO_MAX_ROWS=16 VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 AITER_GFX950_UA_SPLIT_REBALANCE=1`
    - Flags: `--tensor-parallel-size 8 --max-num-batched-tokens 16384 --prefill-schedule-interval 128 --monokernel`
-   - Measured (Round 11): `c1` `2,918 @ 334.0`, `c4` `3,759 @ 278.3`, `c8` `6,110 @ 255.2`.
-2. **Mid-interactivity (`c6–c14`, TP4 + EP4, 2× 4-GPU servers/node):**
-   - Env: `VLLM_ERGO_MONO_MAX_ROWS=16 VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN=6144`
+   - Measured (BF16-Q): `c1` **`2,920 @ 325.7`**, `c4` **`3,635 @ 283.9`**, `c8` **`6,075 @ 257.5`**.
+2. **Mid-interactivity (`c6–c14`, TP4 + EP4, 2× 4-GPU servers/node, Wave 4b BF16-Q):**
+   - Env: `VLLM_ERGO_MONO_MAX_ROWS=16 VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN=6144 AITER_GFX950_UA_SPLIT_REBALANCE=1`
    - Flags: `--tensor-parallel-size 4 --max-num-batched-tokens 32768 --prefill-schedule-interval 128 --monokernel --enable-dbo --dbo-prefill-token-threshold 2048 --dbo-decode-token-threshold 65536`
-   - Measured (Round 11): `c6` `7,502 @ 192.7`, `c8` `10,568 @ 156.7` (`10,237 @ 162.6` at `psi 96`), `c10` `13,528 @ 135.5`, `c12` `13,627 @ 120.1`, `c14` `15,437 @ 116.3` (`15,169 @ 119.3`).
-3. **Peak throughput (`c32–c80`, TP8 + EP8, Wave 4b 100% BF16-Q compliant):**
+   - Measured (BF16-Q): `c6` **`7,294 @ 187.5`**, `c8` **`10,208 @ 175.7`** (`10,235 @ 171.7` at `psi 96`), `c10` **`13,204 @ 145.2`**, `c12` **`14,047 @ 136.1`**, `c14` **`15,358 @ 134.9`**.
+3. **Peak throughput (`c32–c80`, TP8 + EP8, Wave 4b BF16-Q):**
    - Env: `VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM=1 AITER_GFX950_UA_SPLIT_REBALANCE=1`
    - Flags: `--tensor-parallel-size 8 --max-num-batched-tokens 32768 --prefill-schedule-interval 96 --enable-dbo --dbo-prefill-token-threshold 2048 --dbo-decode-token-threshold 65536`
    - Measured (Round 12 FAST 1200s, BF16-Q): `c32` **`18,497 @ 114.5`**, `c48` **`24,442 @ 85.7`**, `c64` **`27,525 @ 51.1`**, `c80` **`27,899 @ 28.4`**.

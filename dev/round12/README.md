@@ -12,10 +12,21 @@
 
 Round 12 closed the high-concurrency (`c32`–`c64`) gap on MI355X while bringing the entire stack into **100% compliance with Amazon's updated Ergo precision policy** (strict **BF16 attention queries (`Q`)** on all 64 layers, no FP8 query quantization, FP8 KV on the 16 global layers only, BF16 KV on the 48 SWA + 5 draft layers, native BF16→FP32 reductions).
 
-### Headline Compliant FAST `1200s` (`K=6`, Golden `AL=3.96`) Improvements
+### Full 100% BF16-Q Compliant FAST `1200s` (`K=6`, Golden `AL=3.96`) Frontier (`c1`–`c80`)
 
-| Concurrency | Previous MI355X *(Round 11, FP8-Q)* | **Wave 4b MI355X (`100% BF16-Q Compliant`)** | Delta |
+Every single point on the MI355X green curve (`agentx/pareto_mi355x_vs_b300_compliant.png`, `agentx/pareto_mi355x_vs_b200_compliant.png`) was measured on `docker.io/aigmkt/ergo-vllm-261211:latest` with `--attention-config '{"disable_flashinfer_q_quantization":true}'` and `AITER_GFX950_UA_SPLIT_REBALANCE=1`:
+
+| Point | Previous MI355X *(Round 11, FP8-Q)* | **Wave 4b MI355X (`100% BF16-Q Compliant`)** | Delta |
 |---|---|---|---|
+| **`TP8 mono c1`** | `2,918 @ 334.0` (`ITL = 2.40 / 2.99 / 3.5 ms`) | **`2,920 @ 325.7`** (`out=159/s`, `ITL = 2.40 / 3.07 / 3.5 ms`) | Flat (`+1.4% / +20.5%` vs B200 `c1`) |
+| **`TP8 mono c4`** | `3,759 @ 278.3` (`ITL = 2.39 / 3.59 / 4.4 ms`) | **`3,635 @ 283.9`** (`out=217/s`, `ITL = 2.38 / 3.52 / 4.0 ms`) | **`+2.0%` P90**, lower TTFT (`221 ms`) |
+| **`TP8 mono c8`** | `6,110 @ 255.2` (`ITL = 2.93 / 3.92 / 11.5 ms`) | **`6,075 @ 257.5`** (`out=376/s`, `ITL = 2.83 / 3.88 / 10.6 ms`) | **`+0.9%` P90**, lower P99 ITL |
+| **`TP4 c6`** | `7,502 @ 192.7` (`ITL = 3.41 / 5.19 / 13.6 ms`) | **`7,294 @ 187.5`** (`out=262/s`, `ITL = 3.33 / 5.33 / 11.2 ms`) | Lower P50/P99 ITL & TTFT (`1,972 ms` p90) |
+| **`TP4 c8`** | `10,568 @ 156.7` (`ITL = 4.01 / 6.38 / 20.6 ms`) | **`10,208 @ 175.7`** (`out=303/s`, `ITL = 3.90 / 5.69 / 17.8 ms`) | **`+12.1%` P90** (`+12.6% / +15.0%` vs B200 `c16`) |
+| **`TP4 c8 psi96`** | `10,237 @ 162.6` (`ITL = 4.25 / 6.15 / 20.6 ms`) | **`10,235 @ 171.7`** (`out=303/s`, `ITL = 4.13 / 5.83 / 19.2 ms`) | **`+5.6%` P90** |
+| **`TP4 c10`** | `13,528 @ 135.5` (`ITL = 5.17 / 7.38 / 22.3 ms`) | **`13,204 @ 145.2`** (`out=400/s`, `ITL = 5.36 / 6.89 / 19.8 ms`) | **`+7.2%` P90** (`+10.5% / +12.6%` vs B200 `c24`) |
+| **`TP4 c12`** | `13,627 @ 120.1` (`ITL = 5.16 / 8.32 / 22.3 ms`) | **`14,047 @ 136.1`** (`out=355/s`, `ITL = 5.34 / 7.35 / 30.4 ms`) | **`+3.1%` tput / `+13.3%` P90** |
+| **`TP4 c14`** | `15,437 @ 116.3` (`ITL = 5.39 / 8.60 / 28.6 ms`) | **`15,358 @ 134.9`** (`out=458/s`, `ITL = 5.29 / 7.41 / 27.8 ms`) | **`+16.0%` P90** (`+12.9% / +6.6%` vs B300 `c16`) |
 | **`TP8 c32`** | `17,788 @ 96.4` (`ITL = 6.85 / 10.37 / 62.7 ms`) | **`18,497 @ 114.5`** (`fr=108.7`, `out=1,077/s`, `ITL = 5.79 / 8.73 / 28.7 ms`) | **`+4.0%` tput / `+18.8%` P90 / `2.2×` better P99 ITL** |
 | **`TP8 c48`** | *(unmeasured)* | **`24,442 @ 85.7`** (`fr=82.5`, `out=1,308/s`, `ITL = 7.02 / 11.66 / 50.6 ms`) | **New frontier point (`+2.3%` output tok/s over B300 `c32`)** |
 | **`TP8 c64`** | `25,326 @ 42.1` (`ITL = 15.15 / 23.74 / 138.9 ms`) | **`27,525 @ 51.1`** (`fr=48.3`, `out=1,538/s`, `ITL = 9.93 / 19.57 / 83.9 ms`) | **`+8.7%` tput / `+21.4%` P90 / `1.66×` better P99 ITL** |
