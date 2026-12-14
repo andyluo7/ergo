@@ -2,9 +2,29 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
+## Official `3600s` AgentX vs Official B300 (`#48714534532`) — 100% BF16-Q Compliant MI355X Wave 5 (round 13, 2026-12-14)
+
+![Pareto, compliant MI355X Wave 5 vs Official B300](pareto_mi355x_vs_b300_compliant.png)
+
+MI355X Wave 5 ([`dev/round13/README.md`](../dev/round13/README.md), `andyluo7/vllm` branch `ergo/tp4-opt` @ `16c070af8a`,
+Docker Hub `docker.io/aigmkt/ergo-vllm-261211:latest` @ `sha256:212fb4e1876591e71a781b52df78d57b1337f59fd14de58445cc38cb1361fb91`,
+OCI manifest verified `vllm#73556` Enroot/Pyxis clean) clears **`>= 91.3%` to `107.2%` of official InferenceX B300 (`#48714534532`)
+across all 12 metrics at `c16`, `c32`, and `c64`** under the exact official `3600s` CI protocol (`w=10`, `seed=42`, `K=8, AL=4.28`,
+**100% Amazon Ergo BF16-Q compliant**, `0` errors, `0` preemptions):
+
+| Conc | Recipe (TP8+EP8, BF16-Q) | Total tok/s/GPU (`% B300`) | Out tok/s/GPU (`% B300`) | P90 Interactivity (`% B300`) | Full-Resp P90 (`% B300`) | ITL p50 (ms) | OK / Err |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **`c16`** | `ms=6, mbt=4096, psi=64` | **13,377** (`98.3%`) | **85.2** (`99.0%`) | **189.06** (**`107.2%`**) | **184.35** (**`106.1%`**) | 3.98 | 2,519 / 0 |
+| **`c32`** | `ms=16, mbt=8192, psi=32, DBO=6144` | **25,530** (`92.4%`) | **152.2** (`94.5%`) | **111.70** (`99.0%`) | **104.78** (`94.8%`) | 5.50 | 4,286 / 0 |
+| **`c64`** | `ms=48, mbt=8192, psi=22, DBO=6144` | **38,287** (`91.3%`) | **286.1** (`93.6%`) | **49.96** (`95.1%`) | **47.52** (`92.4%`) | 10.98 | 8,451 / 0 |
+
+- **vs Official MI355X Baseline (`#48932976657`):** `+26.4%` tput / `+49.2%` P90 at `c32` (`20,201 @ 74.9 -> 25,530 @ 111.7`); **`2.40×` tput / `4.55×` P90** at `c64` (`15,940 @ 11.0 -> 38,287 @ 50.0`).
+- **Wave 5 additions over Wave 4b:** FlyDSL length-balanced `gqa_verify_hd128` (16L global verify `-3.0` to `-4.3 ms/step`), FlyDSL causal/non-causal `gqa_dspark_hd128` (5L DSpark draft `-0.9` to `-1.3 ms/step`), zero-alloc `OVERLAP_SHARED_AR=1` in both prefill and `145..640` decode CUDA graphs (`-1.35 ms/step` at `B=48`), and split decode CUDA graph capture (`max_decode_cudagraph_capture_requests: 72, max_decode_cudagraph_capture_tokens: 1024`).
+- **Accuracy (400q GSM8K greedy, `K=8` live block rejection, BF16-Q):** **`392 / 400 = 98.00%`** (`truncated=0`, live `AL=5.36`; [`dev/round13/gsm8k_tp8_w11_bf16q_400.summary.txt`](../dev/round13/gsm8k_tp8_w11_bf16q_400.summary.txt)).
+- **Raw sanitized summary:** [`agentx/results/wave5-official-3600s/summary.json`](results/wave5-official-3600s/summary.json), [`agentx/pareto_mi355x_vs_b300_official_3600s.csv`](pareto_mi355x_vs_b300_official_3600s.csv).
+
 ## Against vLLM on 8x B300 & SGLang on 8x B200, 100% BF16-Q precision-compliant MI355X (round 12, Wave 4b, 2026-12-12)
 
-![Pareto, compliant MI355X vs B300](pareto_mi355x_vs_b300_compliant.png)
 ![Pareto, compliant MI355X vs B200](pareto_mi355x_vs_b200_compliant.png)
 
 MI355X Wave 4b (`dev/round12/README.md`, `andyluo7/vllm` branch `ergo/tp4-opt` @ `dc25463431` + `dev/round12/aiter_w4_bf16q.patch`,
