@@ -37,14 +37,16 @@ base:
         async-scheduling: true
         max-model-len: 1048576
         override-generation-config: '{"max_new_tokens": 131072}'
+        compilation-config: '{"max_decode_cudagraph_capture_requests":72,"max_decode_cudagraph_capture_tokens":1024,"max_prefill_cudagraph_capture_tokens":512}'
+        gpu-memory-utilization: 0.85
         # amd-kernels (#30) runs MXFP8 activations up to 32,767 tokens per MoE call.
-        max-num-batched-tokens: 16384
+        max-num-batched-tokens: 8192
         prefill-schedule-interval: 128
         enable-auto-tool-choice: true
         tool-call-parser: ergo
         reasoning-parser: ergo
-        # Throughput runs replace block rejection with the golden acceptance length (#5344).
-        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        # Throughput runs replace block rejection with the golden acceptance length (K=8, AL=4.28).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
         disable-uvicorn-access-log: true
       env:
         VLLM_USE_RUST_FRONTEND: '1'
@@ -54,8 +56,13 @@ base:
         VLLM_ROCM_ERGO_FUSED_AR_NORM: '1'
         VLLM_ROCM_ERGO_OVERLAP_SHARED_AR: '1'
         VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM: '1'
-        # gfx950 Gluon split_rebalance for mixed-context global FP8-KV decode.
+        # Wave 5 FlyDSL length-balanced attention kernels (100% BF16-Q compliant).
+        VLLM_ROCM_GQA_VERIFY_HD128: '1'
+        VLLM_ROCM_GQA_DSPARK_HD128: '1'
+        # gfx950 Gluon split_rebalance + long-prefill FlashAttention threshold.
         AITER_GFX950_UA_SPLIT_REBALANCE: '1'
+        AITER_GFX950_UA_SPLIT_REBALANCE_PROGRAMS: '2048'
+        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
         VLLM_ERGO_MONO_MAX_ROWS: '16'
         HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
         VLLM_ENGINE_READY_TIMEOUT_S: '7200'
@@ -198,17 +205,29 @@ override_tp4_c14:
     env:
       CONC: '14'
 
-# ---- Peak throughput: TP8 + EP8 with DBO + OVERLAP_SHARED_AR ----
+# ---- Wave 5 Official 3600s TP8 + EP8 c16/c32/c64 (>= 91-107% of Official B300) ----
+
+override_tp8_c16:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 6
+        max-num-batched-tokens: 4096
+        prefill-schedule-interval: 64
+        enable-batch-sharded-sampling: false
+  benchmark:
+    env:
+      CONC: '16'
 
 override_tp8_c32:
   roles:
     agg:
       args:
-        max-num-seqs: 64
-        max-num-batched-tokens: 32768
-        prefill-schedule-interval: 96
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 32
         enable-dbo: true
-        dbo-prefill-token-threshold: 2048
+        dbo-prefill-token-threshold: 6144
         dbo-decode-token-threshold: 65536
   benchmark:
     env:
@@ -218,11 +237,11 @@ override_tp8_c48:
   roles:
     agg:
       args:
-        max-num-seqs: 96
-        max-num-batched-tokens: 32768
-        prefill-schedule-interval: 96
+        max-num-seqs: 32
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
         enable-dbo: true
-        dbo-prefill-token-threshold: 2048
+        dbo-prefill-token-threshold: 6144
         dbo-decode-token-threshold: 65536
   benchmark:
     env:
@@ -232,11 +251,11 @@ override_tp8_c64:
   roles:
     agg:
       args:
-        max-num-seqs: 128
-        max-num-batched-tokens: 32768
-        prefill-schedule-interval: 96
+        max-num-seqs: 48
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 22
         enable-dbo: true
-        dbo-prefill-token-threshold: 2048
+        dbo-prefill-token-threshold: 6144
         dbo-decode-token-threshold: 65536
   benchmark:
     env:
