@@ -251,9 +251,9 @@ override_tp8_c64:
   roles:
     agg:
       args:
-        max-num-seqs: 48
+        max-num-seqs: 64
         max-num-batched-tokens: 8192
-        prefill-schedule-interval: 22
+        prefill-schedule-interval: 16
         enable-dbo: true
         dbo-prefill-token-threshold: 6144
         dbo-decode-token-threshold: 65536
