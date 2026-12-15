@@ -18,6 +18,37 @@ Duplicate check (vLLM AGENTS.md: no duplicate PRs) changed the plan:
 `rocm-all`) and `patches/amd-kernels/<branch>.diff` (vs Inferact/amd-kernels main), so the work does not depend on the
 fork branches. Apply with `git am patches/vllm/<branch>/*.patch` on `f656ef94f`.
 
+### Optional Wave 5 ROCm allocator patch
+
+[PR #74527](https://github.com/vllm-project/vllm/pull/74527) through
+[`77f89941`](https://github.com/vllm-project/vllm/commit/77f8994123efd1e8ac06a35652c41ca4753e1806)
+targets a newer vLLM. The [Wave 5 backport](patches/vllm/rocm-capped-allocator/)
+applies to [`andyluo7/vllm` at `16c070af8a`](https://github.com/andyluo7/vllm/commit/16c070af8aa6e9ca0f8b5e051a1eb7cdbfe6f02b).
+Start in the Ergo repository root with `VLLM_SRC` pointing to a clean checkout
+of that revision.
+
+```bash
+patch="$PWD/dev/upstream/patches/vllm/rocm-capped-allocator/0001-ROCm-allow-larger-segments-after-KV-cache-sizing.patch"
+cd "${VLLM_SRC:?Set VLLM_SRC to the Wave 5 source directory}" &&
+  git apply --check "$patch" &&
+  git am "$patch"
+```
+
+Build or reinstall vLLM from the patched source. In the ROCm test environment, run
+
+```bash
+uv run --no-sync pytest -q tests/device_allocator/test_alloc_conf.py \
+  tests/v1/worker/test_extensible_kv_cache.py \
+  -k 'alloc_conf or large_segment_size or capped_torch or freeing_the_cache'
+```
+
+For a 64 MiB trial, set `VLLM_ROCM_LARGE_SEGMENT_SIZE_MB=64` before starting
+the server. Leave it unset for the baseline. The override applies only when
+vLLM enables expandable segments on the native ROCm allocator after KV cache
+sizing. Explicit PyTorch segment and split settings take precedence. Releasing
+the cap restores the previous policy. The published image and launch recipes
+are unchanged.
+
 ## Remaining
 
 - haic0's answer: routes in #71956 or our follow-up; then rebase `rocm-moe`'s deltas onto #71245's `common/` layout.

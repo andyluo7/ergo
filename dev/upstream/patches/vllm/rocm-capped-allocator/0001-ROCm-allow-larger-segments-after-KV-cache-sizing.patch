@@ -1,0 +1,506 @@
+From 04b15f5f00d28b10234bc4bac2af75f7547b5ab4 Mon Sep 17 00:00:00 2001
+From: haic0 <haichzha@amd.com>
+Date: Tue, 15 Dec 2026 11:21:39 -0800
+Subject: [PATCH] [ROCm] Allow larger PyTorch segments after KV cache sizing
+
+Backport vllm-project/vllm#74527 through
+77f8994123efd1e8ac06a35652c41ca4753e1806 to Wave 5 at 16c070af8a.
+Keep its existing non-ROCm memory cap path and GPU test fixtures.
+
+Let ROCm workers opt into larger expandable segments while capped.
+Respect explicit allocator settings and restore the prior state on
+release or failure. Leave the override unset by default.
+
+Co-authored-by: OpenAI Codex <noreply@openai.com>
+Signed-off-by: haic0 <haichzha@amd.com>
+---
+ tests/v1/worker/test_extensible_kv_cache.py | 184 +++++++++++++++++++-
+ vllm/device_allocator/alloc_conf.py         |  92 +++++++++-
+ vllm/envs.py                                |   8 +
+ vllm/v1/worker/extensible_kv_cache.py       |  41 ++---
+ 4 files changed, 295 insertions(+), 30 deletions(-)
+
+diff --git a/tests/v1/worker/test_extensible_kv_cache.py b/tests/v1/worker/test_extensible_kv_cache.py
+index d41b0db..e85f373 100644
+--- a/tests/v1/worker/test_extensible_kv_cache.py
++++ b/tests/v1/worker/test_extensible_kv_cache.py
+@@ -7,14 +7,20 @@ from types import SimpleNamespace
+
+ import pytest
+ import torch
+
+ from tests.v1.core.utils import full_layer, new_kv_cache_group
++from vllm import envs
+ from vllm.config import ModelConfig, VllmConfig
+-from vllm.device_allocator.alloc_conf import expandable_segments_enabled
++from vllm.device_allocator.alloc_conf import (
++    ALLOC_CONF_ENV_VARS,
++    current_alloc_conf,
++    expandable_segments_enabled,
++    set_alloc_conf,
++)
+ from vllm.platforms import current_platform
+-from vllm.platforms.interface import Platform
++from vllm.platforms.interface import Platform, UnspecifiedPlatform
+ from vllm.utils.vmm_driver import vmm_unavailable_reason
+ from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     KVCacheGroup,
+@@ -506,10 +512,184 @@ def test_capped_torch_serves_a_tensor_whose_cached_block_was_split(vmm):
+     finally:
+         kv_cache.free()
+     assert expandable_segments_enabled() == expandable
+
+
++@requires_cuda
++@pytest.mark.parametrize("value", ["64", "64MiB"])
++def test_large_segment_size_ignored_on_non_rocm(vmm, monkeypatch, value):
++    """A ROCm-only option must not break env caching or affect other allocators."""
++    config, _ = _make_config(KVCacheLayout.LBNHC)
++    cache = ExtensibleKVCache(config, torch.device("cuda"), KVCacheLayout.LBNHC)
++    if current_platform.is_rocm():
++        monkeypatch.setattr(
++            extensible_kv_cache, "current_platform", UnspecifiedPlatform()
++        )
++    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", value)
++    original = current_alloc_conf()
++    try:
++        envs.enable_envs_cache()
++        cache.set_torch_memory_limit(torch.accelerator.get_memory_info()[1])
++        assert current_alloc_conf() == original
++    finally:
++        envs.disable_envs_cache()
++        cache.free()
++
++
++@pytest.fixture
++def clean_segment_settings(vmm, monkeypatch):
++    """Isolate both the startup policy and PyTorch's sticky live settings."""
++    original = current_alloc_conf()
++    expandable = expandable_segments_enabled()
++    fraction = torch.cuda.memory.get_per_process_memory_fraction()
++    for key in ALLOC_CONF_ENV_VARS:
++        monkeypatch.delenv(key, raising=False)
++    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", "64")
++    try:
++        set_alloc_conf("expandable_segments:False,large_segment_size_mb:20")
++        set_alloc_conf("")
++        yield
++    finally:
++        set_alloc_conf(f"expandable_segments:{expandable},large_segment_size_mb:20")
++        set_alloc_conf(original)
++        torch.cuda.set_per_process_memory_fraction(fraction)
++
++
++@pytest.fixture
++def segment_cache(clean_segment_settings):
++    config, _ = _make_config(KVCacheLayout.LBNHC)
++    cache = ExtensibleKVCache(config, torch.device("cuda"), KVCacheLayout.LBNHC)
++    try:
++        yield cache
++    finally:
++        cache.free()
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
++@pytest.mark.parametrize("value", ["10", "64MiB"])
++def test_invalid_large_segment_size_preserves_cap(segment_cache, monkeypatch, value):
++    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", value)
++    fraction = torch.cuda.memory.get_per_process_memory_fraction()
++    limit = torch.accelerator.get_memory_info()[1] // 2
++    with pytest.raises(ValueError, match="VLLM_ROCM_LARGE_SEGMENT_SIZE_MB"):
++        segment_cache.set_torch_memory_limit(limit)
++    assert segment_cache.torch_memory_limit is None
++    assert torch.cuda.memory.get_per_process_memory_fraction() == fraction
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
++@pytest.mark.parametrize("releasing", [False, True], ids=["enable", "release"])
++@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt, SystemExit])
++def test_large_segment_size_failed_write_is_retryable(
++    segment_cache, monkeypatch, releasing, error
++):
++    """Fail after PyTorch mutates its settings, including the final restore write."""
++    limit = torch.accelerator.get_memory_info()[1] // 2
++    setter = torch._C._accelerator_setAllocatorSettings
++
++    def fail_after_write(conf):
++        setter(conf)
++        if (releasing and "large_segment_size_mb" not in conf) or (
++            not releasing and "large_segment_size_mb:64" in conf
++        ):
++            raise error("allocator write failed")
++
++    if releasing:
++        segment_cache.set_torch_memory_limit(limit)
++    original = current_alloc_conf()
++    expandable = expandable_segments_enabled()
++    fraction = torch.cuda.memory.get_per_process_memory_fraction()
++    with monkeypatch.context() as patch:
++        patch.setattr(torch._C, "_accelerator_setAllocatorSettings", fail_after_write)
++        with pytest.raises(error, match="allocator write failed"):
++            segment_cache.set_torch_memory_limit(None if releasing else limit)
++    assert current_alloc_conf() == original
++    assert expandable_segments_enabled() is expandable
++    assert torch.cuda.memory.get_per_process_memory_fraction() == fraction
++    assert segment_cache.torch_memory_limit == (limit if releasing else None)
++    segment_cache.free()
++    assert "large_segment_size_mb" not in current_alloc_conf()
++    set_alloc_conf("max_split_size_mb:21")
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
++def test_large_segment_size_interrupted_cap(segment_cache, monkeypatch):
++    fraction = torch.cuda.memory.get_per_process_memory_fraction()
++    setter = torch.cuda.set_per_process_memory_fraction
++    limit = torch.accelerator.get_memory_info()[1] // 2
++
++    def interrupt(value, device):
++        setter(value, device)
++        if value != fraction:
++            raise KeyboardInterrupt
++
++    with monkeypatch.context() as patch:
++        patch.setattr(torch.cuda, "set_per_process_memory_fraction", interrupt)
++        with pytest.raises(KeyboardInterrupt):
++            segment_cache.set_torch_memory_limit(limit)
++    assert torch.cuda.memory.get_per_process_memory_fraction() == fraction
++    assert segment_cache.torch_memory_limit is None
++    assert expandable_segments_enabled() is False
++    assert current_alloc_conf() == ""
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
++@pytest.mark.parametrize(
++    "conf",
++    [
++        "expandable_segments:False",
++        "expandable_segments:True",
++        "large_segment_size_mb:32",
++        "max_split_size_mb:128",
++        "max_non_split_rounding_mb:128",
++    ],
++)
++def test_large_segment_size_respects_explicit_settings(
++    segment_cache, monkeypatch, conf
++):
++    monkeypatch.setenv("PYTORCH_ALLOC_CONF", conf)
++    set_alloc_conf(conf)
++    segment_cache.set_torch_memory_limit(torch.accelerator.get_memory_info()[1])
++    assert conf in current_alloc_conf()
++    assert "large_segment_size_mb:64" not in current_alloc_conf()
++    segment_cache.free()
++    assert conf in current_alloc_conf()
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
++def test_large_segment_size_preserves_runtime_change(
++    clean_segment_settings, vllm_runner, monkeypatch
++):
++    """Engine shutdown must not remove a later process-wide segment setting."""
++    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
++    with vllm_runner(
++        "Qwen/Qwen3-0.6B",
++        enforce_eager=True,
++        max_model_len=256,
++        enable_extensible_kv_cache=True,
++    ):
++        assert "large_segment_size_mb:64" in current_alloc_conf()
++        set_alloc_conf("expandable_segments:True,large_segment_size_mb:32")
++    assert "large_segment_size_mb:32" in current_alloc_conf()
++    assert expandable_segments_enabled() is False
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
++def test_large_segment_size_follows_kv_cache_cap(segment_cache):
++    """Releasing the cap must allow the next worker's 21 MiB split limit."""
++    segment_cache.commit(NUM_BLOCKS)
++    segment_cache.set_torch_memory_limit(torch.accelerator.get_memory_info()[1])
++    assert "large_segment_size_mb:64" in current_alloc_conf()
++    segment_cache.release_physical()
++    assert "large_segment_size_mb" not in current_alloc_conf()
++    segment_cache.recommit()
++    assert "large_segment_size_mb:64" in current_alloc_conf()
++    segment_cache.free()
++    set_alloc_conf("max_split_size_mb:21")
++    assert "max_split_size_mb:21" in current_alloc_conf()
++
++
+ def _make_mixed_config(num_blocks: int = NUM_BLOCKS):
+     """One group whose layers differ in head size, so their block strides differ."""
+     specs = {
+         f"layer.{i}": AttentionSpec(
+             block_size=16,
+diff --git a/vllm/device_allocator/alloc_conf.py b/vllm/device_allocator/alloc_conf.py
+index 2980337..d5a32d9 100644
+--- a/vllm/device_allocator/alloc_conf.py
++++ b/vllm/device_allocator/alloc_conf.py
+@@ -1,11 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Helpers for reading and editing PyTorch's allocator configuration.
+
+-Torch's allocator config is parsed as a whole: `parseArgs` resets every
+-option that is not explicitly present in the string it is handed. Writing a
++Torch's allocator config is parsed as a whole: `parseArgs` resets several
++options that are not explicitly present in the string it is handed. Writing a
+ single field therefore silently drops the rest of the user's configuration,
+ for the remainder of the process:
+
+     >>> # PYTORCH_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
+     >>> torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+@@ -29,10 +29,11 @@ ALLOC_CONF_ENV_VARS = (
+     "PYTORCH_CUDA_ALLOC_CONF",
+     "PYTORCH_HIP_ALLOC_CONF",
+ )
+
+ EXPANDABLE_SEGMENTS = "expandable_segments"
++LARGE_SEGMENT_SIZE = "large_segment_size_mb"
+
+
+ def alloc_conf_from_env(
+     environ: "os._Environ[str] | dict[str, str] | None" = None,
+ ) -> str:
+@@ -88,10 +89,97 @@ def with_conf_flag(conf: str, key: str, enabled: bool) -> str:
+             return ",".join(fields)
+     fields.append(want)
+     return ",".join(fields)
+
+
++def _large_segment_size(conf: str) -> int | None:
++    from vllm import envs
++
++    value = envs.VLLM_ROCM_LARGE_SEGMENT_SIZE_MB
++    protected = (LARGE_SEGMENT_SIZE, "max_split_size_mb", "max_non_split_rounding_mb")
++    if (
++        value is None
++        or torch.cuda.memory.get_allocator_backend() != "native"
++        or any(key in conf for key in protected)
++    ):
++        return None
++    try:
++        size = int(value)
++    except ValueError:
++        raise ValueError("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB must be an integer") from None
++    if size <= 10:
++        raise ValueError("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB must exceed 10")
++    return size
++
++
++def _write_segment_settings(
++    conf: str, *, enabled: bool, size_if_missing: int | None
++) -> None:
++    # PyTorch retains both settings when omitted. Restore their live values
++    # before restoring the original settings string.
++    explicit = conf
++    if EXPANDABLE_SEGMENTS not in conf:
++        explicit = with_conf_flag(conf, EXPANDABLE_SEGMENTS, enabled)
++    if size_if_missing is not None and LARGE_SEGMENT_SIZE not in conf:
++        explicit = f"{explicit},{LARGE_SEGMENT_SIZE}:{size_if_missing}"
++    if explicit != conf:
++        set_alloc_conf(explicit)
++    set_alloc_conf(conf)
++
++
++def set_rocm_memory_fraction(
++    device: torch.device, fraction: float, *, capped: bool, owned_size_mb: int | None
++) -> int | None:
++    """Apply the cap and return the segment size still owned by this cache."""
++    restoring = not capped and owned_size_mb is not None
++    previous = expandable_segments_enabled()
++    if not restoring and (
++        EXPANDABLE_SEGMENTS in alloc_conf_from_env() or previous in (None, capped)
++    ):
++        torch.cuda.set_per_process_memory_fraction(fraction, device)
++        return owned_size_mb
++
++    original = current_alloc_conf()
++    conf = with_conf_flag(original, EXPANDABLE_SEGMENTS, capped)
++    size = _large_segment_size(conf) if capped else None
++    if size is not None:
++        conf = f"{conf},{LARGE_SEGMENT_SIZE}:{size}"
++    if not capped:
++        # Torch does not reuse cached expandable blocks once it is off.
++        torch.accelerator.empty_cache()
++    if restoring:
++        # Another component may have replaced our process-wide setting.
++        owned = f"{LARGE_SEGMENT_SIZE}:{owned_size_mb}"
++        conf = ",".join(
++            field for field in conf.split(",") if field.replace(" ", "") != owned
++        )
++    previous_fraction = (
++        torch.cuda.memory.get_per_process_memory_fraction(device.index)
++        if restoring or size is not None
++        else None
++    )
++    try:
++        _write_segment_settings(
++            conf, enabled=capped, size_if_missing=20 if restoring else None
++        )
++        torch.cuda.set_per_process_memory_fraction(fraction, device)
++    except BaseException:
++        _write_segment_settings(
++            original,
++            enabled=previous if previous is not None else not capped,
++            size_if_missing=20 if size is not None else owned_size_mb,
++        )
++        if (
++            previous_fraction is not None
++            and torch.cuda.memory.get_per_process_memory_fraction(device.index)
++            != previous_fraction
++        ):
++            torch.cuda.set_per_process_memory_fraction(previous_fraction, device)
++        raise
++    return size
++
++
+ def expandable_segments_enabled_from_env(
+     environ: "os._Environ[str] | dict[str, str] | None" = None,
+ ) -> bool:
+     return conf_flag_enabled(alloc_conf_from_env(environ), EXPANDABLE_SEGMENTS)
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index aa087c9..24c0dd2 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -145,10 +145,11 @@ if TYPE_CHECKING:
+     VLLM_DISABLE_PYNCCL: bool = False
+     VLLM_USE_OINK_OPS: bool = False
+     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
+     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
++    VLLM_ROCM_LARGE_SEGMENT_SIZE_MB: str | None = None
+     VLLM_ROCM_USE_AITER: bool = False
+     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
+     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
+     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
+     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
+@@ -1345,10 +1346,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # Minimum tokens per forward for residual sequence parallelism in supported
+     # models Default: 1024;
+     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
+         os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
+     ),
++    # Override PyTorch's large segment size in MiB (e.g. 64, must exceed 10)
++    # only while vLLM enables expandable segments after KV cache sizing on
++    # ROCm. Unset by default. Explicit PyTorch segment and split settings win.
++    "VLLM_ROCM_LARGE_SEGMENT_SIZE_MB": lambda: os.getenv(
++        "VLLM_ROCM_LARGE_SEGMENT_SIZE_MB"
++    ),
+     # Disable aiter ops unless specifically enabled.
+     # Acts as a parent switch to enable the rest of the other operations.
+     "VLLM_ROCM_USE_AITER": lambda: (
+         os.getenv("VLLM_ROCM_USE_AITER", "False").lower() in ("true", "1")
+     ),
+@@ -2681,10 +2688,11 @@ def compile_factors() -> dict[str, object]:
+         "VLLM_RUST_FRONTEND_PATH",
+         "FORCE_COLOR",
+         "VLLM_REQUEST_BODY_LOG_LEVEL",
+         # Where Engram host tables live; the GPU views and graphs are the same.
+         "VLLM_ROCM_ENGRAM_HIP_VMM",
++        "VLLM_ROCM_LARGE_SEGMENT_SIZE_MB",
+     }
+
+     from vllm.config.utils import normalize_value
+
+     factors: dict[str, object] = {}
+diff --git a/vllm/v1/worker/extensible_kv_cache.py b/vllm/v1/worker/extensible_kv_cache.py
+index a15a0e6..8f846ab 100644
+--- a/vllm/v1/worker/extensible_kv_cache.py
++++ b/vllm/v1/worker/extensible_kv_cache.py
+@@ -12,18 +12,11 @@ from itertools import pairwise
+ from typing import TYPE_CHECKING, Any
+
+ import torch
+
+ from vllm.config.kv_transfer import KVCacheAccess
+-from vllm.device_allocator.alloc_conf import (
+-    EXPANDABLE_SEGMENTS,
+-    alloc_conf_from_env,
+-    current_alloc_conf,
+-    expandable_segments_enabled,
+-    set_alloc_conf,
+-    with_conf_flag,
+-)
++from vllm.device_allocator.alloc_conf import set_rocm_memory_fraction
+ from vllm.distributed.kv_transfer import (
+     ensure_kv_transfer_initialized,
+     get_kv_transfer_group,
+     has_kv_transfer_group,
+ )
+@@ -92,10 +85,12 @@ class ExtensibleKVCache:
+     layer for block-compact layer-outermost layouts (sized by that layer's
+     block stride, possibly padded apart by `pad_kv_cache_segments`), one
+     overall for block-outermost. Host-resident tensors live outside it.
+     """
+
++    _owned_segment_size_mb: int | None = None
++
+     def __init__(
+         self,
+         kv_cache_config: KVCacheConfig,
+         device: torch.device,
+         layout: KVCacheLayout,
+@@ -386,49 +381,43 @@ class ExtensibleKVCache:
+         restore any allocator cap lifted by `release_physical`."""
+         num_blocks = self.num_committed_blocks
+         self.num_committed_blocks = 0
+         self.commit(num_blocks)
+         if (limit := self._released_torch_memory_limit) is not None:
+-            self._released_torch_memory_limit = None
+             self.set_torch_memory_limit(limit)
++            self._released_torch_memory_limit = None
+
+     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
+         """Cap what torch's caching allocator reserves on this device, or lift
+         the cap (None). At the cap it releases cached segments before growing,
+         rather than taking memory other allocations need.
+
+         On ROCm, torch allocates from expandable segments while capped, whose
+-        free memory it can release in 20 MiB chunks. Otherwise a small tensor
+-        placed in a cached block keeps the rest of the block reserved, and a
++        free memory it can release in chunks (20 MiB by default). Otherwise a
++        small tensor in a cached block keeps the rest of the block reserved, and a
+         larger request fails at the cap with that memory free. An
+         `expandable_segments` setting in the environment is left alone.
+         """
+-        self.torch_memory_limit = num_bytes
+         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
+         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
+         # torch.accelerator has no per-process memory fraction.
+-        torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+         if current_platform.is_rocm():
+-            self._set_expandable_segments(num_bytes is not None)
+-
+-    @staticmethod
+-    def _set_expandable_segments(enabled: bool) -> None:
+-        if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
+-            return
+-        if expandable_segments_enabled() is (not enabled):
+-            if not enabled:
+-                # Torch does not reuse cached expandable blocks once it is off.
+-                torch.accelerator.empty_cache()
+-            set_alloc_conf(
+-                with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
++            self._owned_segment_size_mb = set_rocm_memory_fraction(
++                self.buffer.device,
++                fraction,
++                capped=num_bytes is not None,
++                owned_size_mb=self._owned_segment_size_mb,
+             )
++        else:
++            torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
++        self.torch_memory_limit = num_bytes
+
+     def free(self) -> None:
+         # The process may start another engine, which must not inherit the cap.
+-        self._released_torch_memory_limit = None
+         if self.torch_memory_limit is not None:
+             self.set_torch_memory_limit(None)
++        self._released_torch_memory_limit = None
+         self.buffer.free()
+         self.num_committed_blocks = 0
+
+
+ def registers_kv_cache_memory(vllm_config: "VllmConfig") -> bool:
