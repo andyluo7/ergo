@@ -1,0 +1,1 @@
+agentx-mi355x-tp8-w4b-bf16q-mono-c1 out=159 tok/s in=23201 tok/s req=158 err=0.0% TTFT p50/p90/p99=175/1550/3833 ms ITL p50/p99=2.40/3.5 ms intvty p50=416 e2e p50/p99=1.6/31.5 s prefix_hit=0.935 (theory 0.962) AL=3.96 preempt=0
