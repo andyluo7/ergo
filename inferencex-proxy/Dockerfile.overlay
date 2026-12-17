@@ -1,13 +1,14 @@
-FROM vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895
+FROM docker.io/vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f
 
-# Python-only overlay of:
-#   - https://github.com/vllm-project/vllm/pull/75090 (commit 21c4e60733, adapted without the post-36a9c105 validate_weight_reload hunk)
-#   - https://github.com/vllm-project/vllm/pull/74677 (column-parallel DFlash/DSpark model.fc on ROCm)
-COPY patches/pr75090_36a9c105.patch /tmp/pr75090_36a9c105.patch
+# Clean Python-only overlay on today's upstream vLLM ROCm nightly
+# (already includes vllm#71245, vllm#74450, vllm#74493, and amd-kernels 20261215.1+4e5d7fd):
+#   - https://github.com/vllm-project/vllm/pull/75090 (commit 21c4e60733, unmodified)
+#   - https://github.com/vllm-project/vllm/pull/74677 (unmodified)
+COPY patches/pr75090.patch /tmp/pr75090.patch
 COPY patches/pr74677.patch /tmp/pr74677.patch
 
 RUN cd /usr/local/lib/python3.14/dist-packages \
- && patch -p1 --fuzz=0 < /tmp/pr75090_36a9c105.patch \
+ && patch -p1 --fuzz=0 < /tmp/pr75090.patch \
  && patch -p1 --fuzz=0 < /tmp/pr74677.patch \
  && python3 -m py_compile \
       vllm/config/kernel.py \
@@ -20,4 +21,4 @@ RUN cd /usr/local/lib/python3.14/dist-packages \
       vllm/models/ergo/amd/akr_attention.py \
       vllm/model_executor/models/qwen3_dflash.py \
       vllm/model_executor/models/gemma4_dspark.py \
- && rm -f /tmp/pr75090_36a9c105.patch /tmp/pr74677.patch
+ && rm -f /tmp/pr75090.patch /tmp/pr74677.patch

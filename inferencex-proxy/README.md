@@ -4,20 +4,21 @@
 
 This directory mirrors the exact file structure of [`SemiAnalysisAI/InferenceX`](https://github.com/SemiAnalysisAI/InferenceX)
 (building directly on top of merged [`#5655`](https://github.com/SemiAnalysisAI/InferenceX/pull/5655), `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels`)
-so an AMD / InferenceX maintainer can publish the OCI image digest and drop these exact recipes straight into an upstream
-`SemiAnalysisAI/InferenceX` PR.
+so an AMD / InferenceX maintainer can reference (or retag) the published OCI image digest and drop these exact recipes straight
+into an upstream `SemiAnalysisAI/InferenceX` PR.
 
 **Headline result (Official `3600s` AgentX, 8× MI355X TP8/EP8):**
 Strictly beats Official B300 ([`#48714534532`](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48714534532/attempts/1)) across **all 6 concurrencies (`c1`–`c64`)** on every primary dashboard metric (`+4.1%` to `+35.9%` total tok/s/chip, `+3.5%` to `+17.6%` output tok/s/chip, `+19.5%` to `+72.1%` P90 full-response interactivity `FR90`, `-34%` to `-61%` P90 E2EL), setting a new MI355X `c64` record of **`44,671.5 tot/g` @ `61.45 FR90`** (`+13.7%` tput / `+25.6%` `FR90` over MI355X CI [`#49660526613`](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/49660526613)).
 
 ---
 
-## 1. Upstream Code & Reproducible Overlay Image
+## 1. Published Docker Hub Image (OCI / Enroot-Pyxis Verified)
 
-- **Base image (already published & Enroot/Pyxis OCI-verified in `#5655`):**
-  `vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895`
-  (vLLM nightly `44d15cc` + `#71245`, `#74450`, `#74493` + `Inferact/amd-kernels` `v20261215.01+4e5d7fd` — **no `amd-kernels` PR required**).
-- **Upstream vLLM PRs overlaid (Python-only, zero CUDA impact):**
+- **Published image:** `docker.io/aigmkt/ergo-vllm-261211:nightly-124544149-pr75090` (also tagged `docker.io/aigmkt/ergo-vllm-261211:latest`)
+- **Digest:** `sha256:54ce5de47931038e8c1fb253a657099d75261358e0e9753d4fe67679ce2e238d`
+- **Enroot / Pyxis compatibility (`vllm#73556`):** verified **`0 / 36`** layer `mediaType` vs blob magic mismatches (`33× zstd→zstd`, `3× gzip→gzip`, OCI `application/vnd.oci.image.manifest.v1+json`).
+- **Base upstream nightly:** `docker.io/vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f` (`vllm 0.36.0rc1.dev217+g124544149`, `torch 2.14.0+rocm10.1.0`, `triton 3.8.0+git669b31ac.rocm10.1.0`, `amd-kernels 20261215.1+4e5d7fd`, `vllm-rs`, already includes merged `#71245`, `#74450`, and `#74493` — **no `amd-kernels` PR required**).
+- **Unmodified upstream vLLM PRs overlaid (`inferencex-proxy/Dockerfile.overlay`, `patch -p1 --fuzz=0`, Python-only, zero CUDA impact):**
   1. **[`vllm-project/vllm#75090`](https://github.com/vllm-project/vllm/pull/75090)** (`21c4e60733`, aligned with [`#74613`](https://github.com/vllm-project/vllm/pull/74613) and [`#74744`](https://github.com/vllm-project/vllm/pull/74744)):
      - Token-sharded prefill residual stream (`VLLM_RESIDUAL_SP_MIN_TOKENS=2048`) + Ulysses prefill attention (`additional_config={"ulysses_prefill":"full"}`, `1.99×–2.15×` faster prefill attention).
      - `amd_kernels` `moe_fused_ep` prefill MoE (`kernel_config.amd_kernels.ergo_fused_ep_prefill=true`, generic `prepare_relu2_norm_expert_parallel`, strict BF16 combine `fp8_return=False`).
@@ -25,15 +26,15 @@ Strictly beats Official B300 ([`#48714534532`](https://github.com/SemiAnalysisAI
      - Configurable `fp8kv_prefill` max query length (`ergo_prefill_fp8kv_max_query_len=8192`) covering full `MBT=8192` chunks without gather/dequant fallback.
   2. **[`vllm-project/vllm#74677`](https://github.com/vllm-project/vllm/pull/74677)**:
      - Column-parallel DFlash/DSpark `model.fc` (`dflash_context_fc`) on ROCm at `TP > 1` (`2.1×–4.1×` faster).
+- **Live 8× MI355X smoke test on published image (`nightly-124544149-pr75090`):** passed full `c64` server startup (`READY after 218s`, `GPU KV cache size: 35,277,376 tokens`), confirmed all hooks active (`Ergo Ulysses prefill: 18.00 GiB`, `Ergo moe_fused_ep: ON (BF16 combine)`, `replicated shared expert: MXFP8`), and served both short `K=8` block-rejection decode and `5,664`-token long prefill with `0` errors.
 
-To build and publish the overlay OCI image (takes ~5 seconds on top of the cached `#5655` base):
+To retag under `vllm/vllm-openai-rocm` without modifying layers:
 ```bash
-docker build -f inferencex-proxy/Dockerfile.overlay \
-  -t vllm/vllm-openai-rocm:amazon-fmr-ergo-pr75090 \
-  inferencex-proxy
-docker push vllm/vllm-openai-rocm:amazon-fmr-ergo-pr75090
+docker pull aigmkt/ergo-vllm-261211@sha256:54ce5de47931038e8c1fb253a657099d75261358e0e9753d4fe67679ce2e238d
+docker tag aigmkt/ergo-vllm-261211@sha256:54ce5de47931038e8c1fb253a657099d75261358e0e9753d4fe67679ce2e238d \
+  vllm/vllm-openai-rocm:<your-tag>
+docker push vllm/vllm-openai-rocm:<your-tag>
 ```
-*(Once `#75090` and `#74677` merge into `vllm-project/vllm` `main`, use the standard nightly/release `vllm/vllm-openai-rocm` digest directly without the overlay.)*
 
 ---
 
@@ -42,7 +43,7 @@ docker push vllm/vllm-openai-rocm:amazon-fmr-ergo-pr75090
 | File here | Target in `SemiAnalysisAI/InferenceX` | Action |
 |---|---|---|
 | `inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/ergo/vllm/mi355x-fp4-mtp/agentic.yaml` | Same path | Drop-in replacement (preserves `base`, `override_tp8_c*`, `override_tp4_c*`; updates `override_tp8_amdk_c{1,4,8,16,32,64}`) |
-| `inferencex-e2e/configs/amd-master-ergo-snippet.yaml` | `inferencex-e2e/configs/amd-master.yaml` | Update `image:` on `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:` once OCI digest is published |
+| `inferencex-e2e/configs/amd-master-ergo-snippet.yaml` | `inferencex-e2e/configs/amd-master.yaml` | Replace `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:` block (already points to verified digest `sha256:54ce5de4...`) |
 | `inferencex-e2e/perf-changelog-snippet.yaml` | `inferencex-e2e/perf-changelog.yaml` | Append entry (fill in `pr-link`) |
 
 ---

@@ -375,6 +375,19 @@ index 7ea0bae6dd..2b20194a61 100644
          self.overlap_shared = False
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -429,7 +449,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+ 
+     def validate_weight_reload(self) -> None:
+         # The routes' weight copies are made once, and captured graphs hold them.
+-        if self.akr_experts is not None or self.akr_shared is not None:
++        if (
++            self.akr_experts is not None
++            or self.akr_shared is not None
++            or self.akr_fused_ep is not None
++        ):
+             raise RuntimeError(
+                 "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
+                 'disable them with {"amd_kernels": {"enabled": false}}'
 @@ -464,7 +488,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
              self.akr_shared = AkrRelu2Mlp.prepare(
                  "shared_ffn", self.shared_up_proj, self.shared_down_proj
