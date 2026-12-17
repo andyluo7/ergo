@@ -1,11 +1,11 @@
 # Append to SemiAnalysisAI/InferenceX `inferencex-e2e/perf-changelog.yaml`
-# (replace `pr-link` and `image` tag once retagged and submitted).
+# (update `pr-link` and image digest when opening the upstream InferenceX PR).
 
 - config-keys:
-    - ergo-fp4-mi355x-vllm-agentic-dspark
+    - ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels
   scenario-type:
     - agentic-coding
   description:
-    - "Upgrade Amazon Ergo (Amazon-FMR/Ergo, native MXFP4 routed experts) on MI355X vLLM AgentX to Wave 5 (aigmkt/ergo-vllm-261211:latest @ sha256:212fb4e1876591e71a781b52df78d57b1337f59fd14de58445cc38cb1361fb91; vLLM nightly + ergo/tp4-opt 16c070af8a: FlyDSL length-balanced gqa_verify_hd128 & causal/non-causal gqa_dspark_hd128, zero-alloc OVERLAP_SHARED_AR in prefill & 145..640 decode CUDA graphs, split decode CUDA graph capture + amd-kernels #30/#42 + vllm-rs + ROCm/aiter#9621 Ergo BF16 GEMMs + gfx950 Gluon split_rebalance/BF16-Q/SWA-occupancy). Reaches 91.3%-107.2% of Official B300 (#48714534532) at c16 (13,377 @ 189.06), c32 (25,530 @ 111.70), and c64 (38,287 @ 49.96) in official 3600s runs (0 errors)."
-    - "100% Amazon Ergo precision compliance (#5547/#5555/#5558): strict BF16 attention queries (Q) on all 64 layers (--attention-config '{\"disable_flashinfer_q_quantization\":true}'), native MXFP4 routed experts with MXFP8 activations up to 32,767 tokens per MoE call via amd-kernels #30, FP8 KV on the 16 global-attention layers only (--kv-cache-dtype-skip-layers sliding_window), BF16 on sliding-window and DSpark draft layers, native BF16/FP32 reductions (VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE), no static EPLB, Rust frontend enabled, and DSpark K=8 on TRITON_ATTN with golden AL 4.28. Verified 400q GSM8K greedy (K=8 live block rejection): 392/400 = 98.0%."
+    - "Add vllm-project/vllm#75090 (token-sharded residual stream, Ulysses prefill attention, amd_kernels moe_fused_ep prefill MoE with BF16 combine, preshuffled MXFP8 replicated shared expert freeing +7.63 GiB HBM, configurable fp8kv_prefill max query len up to 8192) and vllm-project/vllm#74677 (column-parallel DSpark model.fc on ROCm) on top of amazon-fmr-ergo-36a9c105, paired with batch-sharded sampling + full c64 CUDA graphs (max_cudagraph_capture_size=576) + MBT=8192 + per-concurrency prefill-schedule-interval tuning across c1-c64."
+    - "Official 3600s AgentX sweep on 8x MI355X beats Official B300 (#48714534532) at every concurrency c1-c64 (+4.1% to +35.9% total tok/s/chip, +19.5% to +72.1% P90 full-response interactivity FR90): c1 3,568 @ 505.2 FR90, c4 4,612 @ 389.9, c8 7,882 @ 310.7, c16 14,311 @ 246.5, c32 28,745 @ 143.6 (+19.9% FR90 vs MI355X CI #49660526613), and c64 44,672 @ 61.45 (+13.7% tput / +25.6% FR90 vs MI355X CI; +6.5% tput / +19.5% FR90 vs B300). 100% Amazon Ergo Precision Policy compliant (BF16 queries, FP8 KV on 16 global layers only, MXFP4 routed experts, BF16 combine, VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE, no static EPLB). Full 1,319-question GSM8K (real K=8 block rejection, VLLM_RESIDUAL_SP_MIN_TOKENS=256): 1,283/1,319 = 97.27% (live AL 5.21-5.28)."
   pr-link: https://github.com/SemiAnalysisAI/InferenceX/pull/<TBD>

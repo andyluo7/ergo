@@ -26,27 +26,21 @@ base:
         tensor-parallel-size: 8
         enable-expert-parallel: true
         moe-backend: aiter
-        attention-backend: ROCM_AITER_UNIFIED_ATTN
-        # Strict BF16 attention queries (Q) on all 64 layers (Amazon Ergo precision policy #5547/#5555/#5558).
-        attention-config: '{"disable_flashinfer_q_quantization":true}'
+        # The serving image must preserve BF16 queries in prefill and decode.
+        attention-backend: ROCM_AITER_FA
         # FP8 KV on the 16 global layers; sliding-window KV and draft KV stay BF16.
         kv-cache-dtype: fp8
         kv-cache-dtype-skip-layers: sliding_window
-        enable-batch-sharded-sampling: true
         enable-prefix-caching: true
         async-scheduling: true
-        max-model-len: 1048576
         override-generation-config: '{"max_new_tokens": 131072}'
-        compilation-config: '{"max_decode_cudagraph_capture_requests":72,"max_decode_cudagraph_capture_tokens":1024,"max_prefill_cudagraph_capture_tokens":512}'
-        gpu-memory-utilization: 0.85
-        # amd-kernels (#30) runs MXFP8 activations up to 32,767 tokens per MoE call.
-        max-num-batched-tokens: 8192
+        max-num-batched-tokens: 16384
         prefill-schedule-interval: 128
         enable-auto-tool-choice: true
         tool-call-parser: ergo
         reasoning-parser: ergo
-        # Throughput runs replace block rejection with the golden acceptance length (K=8, AL=4.28).
-        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        # Throughput runs replace block rejection with the golden acceptance length (#5344).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
         disable-uvicorn-access-log: true
       env:
         VLLM_USE_RUST_FRONTEND: '1'
@@ -56,13 +50,6 @@ base:
         VLLM_ROCM_ERGO_FUSED_AR_NORM: '1'
         VLLM_ROCM_ERGO_OVERLAP_SHARED_AR: '1'
         VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM: '1'
-        # Wave 5 FlyDSL length-balanced attention kernels (100% BF16-Q compliant).
-        VLLM_ROCM_GQA_VERIFY_HD128: '1'
-        VLLM_ROCM_GQA_DSPARK_HD128: '1'
-        # gfx950 Gluon split_rebalance + long-prefill FlashAttention threshold.
-        AITER_GFX950_UA_SPLIT_REBALANCE: '1'
-        AITER_GFX950_UA_SPLIT_REBALANCE_PROGRAMS: '2048'
-        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
         VLLM_ERGO_MONO_MAX_ROWS: '16'
         HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
         VLLM_ENGINE_READY_TIMEOUT_S: '7200'
@@ -70,8 +57,6 @@ base:
   benchmark:
     env:
       AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'vllm:'
-
-# ---- High interactivity: TP8 + EP8 with FlyDSL MoE monokernel (s <= 16) ----
 
 override_tp8_c1:
   roles:
@@ -103,8 +88,6 @@ override_tp8_c8:
     env:
       CONC: '8'
 
-# ---- Mid-interactivity: TP4 + EP4 (one 4-GPU server) with monokernel + 2-yield DBO ----
-
 override_tp4_c6:
   resources:
     gpus_per_node: 4
@@ -119,8 +102,6 @@ override_tp4_c6:
         enable-dbo: true
         dbo-prefill-token-threshold: 2048
         dbo-decode-token-threshold: 65536
-      env:
-        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
   benchmark:
     env:
       CONC: '6'
@@ -139,8 +120,6 @@ override_tp4_c8:
         enable-dbo: true
         dbo-prefill-token-threshold: 2048
         dbo-decode-token-threshold: 65536
-      env:
-        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
   benchmark:
     env:
       CONC: '8'
@@ -159,8 +138,6 @@ override_tp4_c10:
         enable-dbo: true
         dbo-prefill-token-threshold: 2048
         dbo-decode-token-threshold: 65536
-      env:
-        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
   benchmark:
     env:
       CONC: '10'
@@ -179,8 +156,6 @@ override_tp4_c12:
         enable-dbo: true
         dbo-prefill-token-threshold: 2048
         dbo-decode-token-threshold: 65536
-      env:
-        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
   benchmark:
     env:
       CONC: '12'
@@ -199,73 +174,15 @@ override_tp4_c14:
         enable-dbo: true
         dbo-prefill-token-threshold: 2048
         dbo-decode-token-threshold: 65536
-      env:
-        VLLM_ROCM_AITER_LONG_PREFILL_Q_LEN: '6144'
   benchmark:
     env:
       CONC: '14'
-
-# ---- Wave 5 Official 3600s TP8 + EP8 c16/c32/c64 (>= 91-107% of Official B300) ----
-
-override_tp8_c16:
-  roles:
-    agg:
-      args:
-        max-num-seqs: 6
-        max-num-batched-tokens: 4096
-        prefill-schedule-interval: 64
-        enable-batch-sharded-sampling: false
-  benchmark:
-    env:
-      CONC: '16'
 
 override_tp8_c32:
   roles:
     agg:
       args:
-        max-num-seqs: 16
-        max-num-batched-tokens: 8192
-        prefill-schedule-interval: 32
-        enable-dbo: true
-        dbo-prefill-token-threshold: 6144
-        dbo-decode-token-threshold: 65536
-  benchmark:
-    env:
-      CONC: '32'
-
-override_tp8_c48:
-  roles:
-    agg:
-      args:
-        max-num-seqs: 32
-        max-num-batched-tokens: 8192
-        prefill-schedule-interval: 24
-        enable-dbo: true
-        dbo-prefill-token-threshold: 6144
-        dbo-decode-token-threshold: 65536
-  benchmark:
-    env:
-      CONC: '48'
-
-override_tp8_c64:
-  roles:
-    agg:
-      args:
-        max-num-seqs: 48
-        max-num-batched-tokens: 8192
-        prefill-schedule-interval: 22
-        enable-dbo: true
-        dbo-prefill-token-threshold: 6144
-        dbo-decode-token-threshold: 65536
-  benchmark:
-    env:
-      CONC: '64'
-
-override_tp8_c80:
-  roles:
-    agg:
-      args:
-        max-num-seqs: 160
+        max-num-seqs: 64
         max-num-batched-tokens: 32768
         prefill-schedule-interval: 96
         enable-dbo: true
@@ -273,4 +190,139 @@ override_tp8_c80:
         dbo-decode-token-threshold: 65536
   benchmark:
     env:
-      CONC: '80'
+      CONC: '32'
+
+override_tp8_c64:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 128
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '64'
+
+# amd_kernels Ergo routes + token-sharded Ulysses prefill + fused-EP prefill MoE
+# (BF16 combine) + MXFP8 replicated shared expert + configurable FP8-KV prefill
+# query limit (vllm#75090) + column-parallel DSpark model.fc (vllm#74677).
+# Beats Official B300 (#48714534532) across all 6 concurrencies (c1-c64) in 3600s runs.
+override_tp8_amdk_c1:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 96
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true}}'
+      env:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '1'
+
+override_tp8_amdk_c4:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true}}'
+      env:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '4'
+
+override_tp8_amdk_c8:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 32
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true}}'
+      env:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp8_amdk_c16:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 24
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 64
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '16'
+
+override_tp8_amdk_c32:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 24
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '32'
+
+override_tp8_amdk_c64:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 64
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 8
+        additional-config: '{"ulysses_prefill":"full"}'
+        # Reclaims +10.25 GiB HBM for KV cache (35.36M tokens) alongside MXFP8 replicated shared expert (+7.63 GiB).
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '64'

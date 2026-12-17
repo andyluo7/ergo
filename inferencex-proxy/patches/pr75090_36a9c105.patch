@@ -1,0 +1,942 @@
+diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
+index 7976fd696f..714c24dbad 100644
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -382,6 +382,24 @@ class AmdKernelsConfig:
+     the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
+     Off: no copy, both routes stay on the stock linears."""
+ 
++    ergo_fused_ep_prefill: bool = False
++    """Ergo `moe_fused_ep` route: on token-sharded prefill steps
++    (`VLLM_RESIDUAL_SP_MIN_TOKENS`), run `amd_kernels` fused expert-parallel
++    MoE (`moe.relu2_norm_expert_parallel`, BF16 combine) together with
++    replicated shared-expert weights so the MoE block needs no TP all-gather
++    or reduce-scatter. Requires expert parallelism without EPLB."""
++
++    ergo_fused_ep_shared_mxfp8: bool = True
++    """When `ergo_fused_ep_prefill` is enabled on MX-capable ROCm hardware
++    (CDNA4+), quantize the replicated prefill shared-expert weights to
++    preshuffled MXFP8 instead of keeping full BF16 copies (~8.1 GiB vs
++    ~15.8 GiB per GPU at TP8). Falls back to BF16 when MXFP8 is unavailable."""
++
++    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
++    """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
++    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
++    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
++
+     @field_validator("disabled_routes", mode="before")
+     @classmethod
+     def _split_disabled_routes(cls, value: Any) -> Any:
+diff --git a/vllm/models/ergo/amd/akr_attention.py b/vllm/models/ergo/amd/akr_attention.py
+index bc2088cb97..e1905f34a2 100644
+--- a/vllm/models/ergo/amd/akr_attention.py
++++ b/vllm/models/ergo/amd/akr_attention.py
+@@ -80,6 +80,11 @@ class ErgoAttentionKernels:
+         cfg = get_current_vllm_config_or_none()
+         akr = None if cfg is None else cfg.kernel_config.amd_kernels
+         self.dual = akr is not None and akr.ergo_attn_proj_dual_weights
++        self.prefill_max_query_len = (
++            PREFILL_MAX_QUERY_LEN
++            if akr is None
++            else akr.ergo_prefill_fp8kv_max_query_len
++        )
+         self.is_local = is_local
+         self.qkv = ROUTES.on("attn_qkv_fused")
+         self.wo = ROUTES.on("attn_wo_skinny")
+@@ -355,7 +360,7 @@ class ErgoAttentionKernels:
+     ) -> bool:
+         """Causal attention of new tokens over the paged FP8 cache (prefix)
+         and their own BF16 K/V; False: not served."""
+-        if max_seqlen_q > PREFILL_MAX_QUERY_LEN or key is None:
++        if max_seqlen_q > self.prefill_max_query_len or key is None:
+             return False
+         from amd_kernels.attention import fp8kv_prefill, fp8kv_prefill_blocker
+ 
+diff --git a/vllm/models/ergo/amd/akr_glue.py b/vllm/models/ergo/amd/akr_glue.py
+index cd2ad3745b..c04d60743b 100644
+--- a/vllm/models/ergo/amd/akr_glue.py
++++ b/vllm/models/ergo/amd/akr_glue.py
+@@ -113,6 +113,7 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+         ("moe", ("relu2_norm_experts_blocker",)),
+     ),
+     "moe_router": (("moe", ("prepare_expert_routing",)),),
++    "moe_fused_ep": (("moe", ("prepare_relu2_norm_expert_parallel",)),),
+     "shared_ffn": (
+         (_MLP, ("Relu2MlpWorkspace", "pack_mxfp8_weight", "pack_weight")),
+         (_MLP, ("relu2_mlp",)),
+diff --git a/vllm/models/ergo/amd/attention.py b/vllm/models/ergo/amd/attention.py
+index a46313bd86..0f192f686b 100644
+--- a/vllm/models/ergo/amd/attention.py
++++ b/vllm/models/ergo/amd/attention.py
+@@ -8,6 +8,7 @@ from torch import nn
+ 
+ from vllm import _custom_ops as ops
+ from vllm.config import CacheConfig, get_current_vllm_config
++from vllm.distributed import tensor_model_parallel_all_gather
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import (
+@@ -19,6 +20,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
+ 
+ from ..configs import ErgoConfig
+ from .akr_attention import ErgoAttentionKernels, decode_only
++from .token_shard import TokenShard
+ 
+ 
+ class ErgoAttention(nn.Module):
+@@ -98,12 +100,48 @@ class ErgoAttention(nn.Module):
+                 and not backend.forward_includes_kv_cache_update
+             )
+         self.akr = ErgoAttentionKernels(self, is_local)
++        # Set by `build_ulysses_weights`.
++        self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
++
++    def build_ulysses_weights(self) -> int:
++        """Gather full BF16 QKV (per rank `[q|k|v]`, rank order) and O weights;
++        returns their bytes. Runs before `process_weights_after_loading` packs
++        weights in place for `amd_kernels`, and refills in place on reload."""
++        if {self.wqkv.weight.dtype, self.wo.weight.dtype} != {torch.bfloat16}:
++            raise ValueError("Ergo ulysses_prefill needs BF16 attention weights.")
++        qkv = tensor_model_parallel_all_gather(self.wqkv.weight.data.contiguous(), 0)
++        o = tensor_model_parallel_all_gather(self.wo.weight.data.contiguous(), 1)
++        if self.ulysses_weights is None:
++            self.ulysses_weights = (qkv, o)
++        else:
++            for held, new in zip(self.ulysses_weights, (qkv, o)):
++                held.copy_(new)
++        return qkv.nbytes + o.nbytes
+ 
+     def process_weights_after_loading(self) -> None:
+         self.akr.load(self)
+ 
+-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+-        return self.akr.wo_proj(self, self.core(positions, x))
++    def forward(
++        self,
++        positions: torch.Tensor,
++        x: torch.Tensor,
++        shard: TokenShard | None = None,
++    ) -> torch.Tensor:
++        """With `shard`, `x` and the output hold the current rank's tokens."""
++        if shard is not None and self.ulysses_weights is not None:
++            qkv_weight, o_weight = self.ulysses_weights
++            qkv = shard.to_heads(
++                torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight, None)
++            )
++            self.qk_norm_rope(qkv, positions)
++            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++            return torch.ops.vllm.rocm_unquantized_gemm(
++                shard.to_tokens(self.attn(q, k, v)), o_weight, None
++            )
++        if shard is not None:
++            x = shard.gather(x)
++        output = self.akr.wo_proj(self, self.core(positions, x))
++        return output if shard is None else shard.reduce_scatter(output)
+ 
+     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+         """The attention output before `wo` (its input)."""
+diff --git a/vllm/models/ergo/amd/model.py b/vllm/models/ergo/amd/model.py
+index 9d46027467..10d1cb6ca0 100644
+--- a/vllm/models/ergo/amd/model.py
++++ b/vllm/models/ergo/amd/model.py
+@@ -12,6 +12,7 @@ from collections.abc import Iterable
+ import torch
+ from torch import nn
+ 
++from vllm import envs
+ from vllm.config import VllmConfig
+ from vllm.distributed import (
+     get_tensor_model_parallel_world_size,
+@@ -48,6 +49,11 @@ from .attention import ErgoAttention
+ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
+ from .norm import ErgoResidual
+ from .ops.norm import AllReduceBoundary, residual_norm
++from .token_shard import (
++    TokenShard,
++    token_sharded_stream_supported,
++    ulysses_prefill_enabled,
++)
+ 
+ logger = init_logger(__name__)
+ 
+@@ -130,16 +136,23 @@ class ErgoDecoderLayer(nn.Module):
+         attention_input: torch.Tensor,
+         next_norm: RMSNorm,
+         next_input: torch.Tensor | None = None,
++        shard: TokenShard | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """Takes the normed attention input, returns the new residual and the
+         input of `next_norm`'s projection (the next block or the head), into
+-        `next_input` when given."""
+-        if self.mono is not None:
++        `next_input` when given. With `shard`, all of them hold the current
++        rank's tokens and the branches arrive reduce-scattered."""
++        if self.mono is not None and shard is None:
+             out = self.mono(self, positions, residual, attention_input)
+             if out is not None:
+                 return out
+-        residual, ffn_input = (self.attn_boundary or residual_norm)(
+-            self.attention(positions, attention_input),
++        attn_boundary = (
++            residual_norm
++            if shard is not None
++            else (self.attn_boundary or residual_norm)
++        )
++        residual, ffn_input = attn_boundary(
++            self.attention(positions, attention_input, shard),
+             residual,
+             self.post_attention_norm.weight,
+             self.post_attention_residual.branch_coefficient,
+@@ -149,11 +162,14 @@ class ErgoDecoderLayer(nn.Module):
+         )
+         shared = shared_scale = None
+         if isinstance(self.feed_forward, ErgoMoE):
+-            ffn_output, shared = self.feed_forward(ffn_input)
++            ffn_output, shared = self.feed_forward(ffn_input, shard)
+             shared_scale = self.feed_forward.shared_expert_output_norm.scale
+         else:
+-            ffn_output = self.feed_forward(ffn_input)
+-        return (self.ffn_boundary or residual_norm)(
++            ffn_output = self.feed_forward(ffn_input, shard)
++        ffn_boundary = (
++            residual_norm if shard is not None else (self.ffn_boundary or residual_norm)
++        )
++        return ffn_boundary(
+             ffn_output,
+             residual,
+             self.post_ffn_norm.weight,
+@@ -200,11 +216,18 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+             parallel_config.num_ubatches if parallel_config.enable_dbo else 1
+         )
+         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
++        self.token_shard_min_tokens = (
++            envs.VLLM_RESIDUAL_SP_MIN_TOKENS
++            if token_sharded_stream_supported(vllm_config)
++            else 0
++        )
++        self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
+         attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
+         multi_rank = parallel_config.tensor_parallel_size > 1
+-        if multi_rank and (attn or ffn):
++        need_defer = bool(self.token_shard_min_tokens)
++        if multi_rank and (attn or ffn or need_defer):
+             for layer in self.layers:
+-                layer.defer_reductions(attn, ffn)
++                layer.defer_reductions(attn or need_defer, ffn or need_defer)
+         self.vocab_table = None
+         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
+         if self.use_vocab_table and not replicated_vocab_table_enabled():
+@@ -260,7 +283,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+             comms.append(comm)
+         for layer in layers:
+             for boundary in (layer.attn_boundary, layer.ffn_boundary):
+-                if boundary is not None:
++                if boundary is not None and ROUTES.on(boundary.route):
+                     boundary.comms = comms
+         self._warm_up_boundaries(layers[-1])
+ 
+@@ -369,6 +392,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+         num_tokens = positions.shape[-1]
++        shard = None
++        if (
++            self.token_shard_min_tokens
++            and num_tokens >= self.token_shard_min_tokens
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            shard = TokenShard(num_tokens)
+         if inputs_embeds is None and self.vocab_table is not None:
+             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
+                 vocab_embed_rmsnorm,
+@@ -379,11 +409,16 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+             residual, hidden_states = vocab_embed_rmsnorm(
+                 input_ids, self.vocab_table, norm.weight, norm.variance_epsilon
+             )
++            if shard is not None:
++                residual = shard.local(residual)
++                hidden_states = shard.local(hidden_states)
+         else:
+             if inputs_embeds is None:
+                 assert input_ids is not None
+                 inputs_embeds = self.embed_input_ids(input_ids)
+             residual = inputs_embeds.float()
++            if shard is not None:
++                residual = shard.local(residual)
+             hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
+         aux_rows, out_rows = self._staging(num_tokens)
+         aux_hidden_states: list[torch.Tensor] = []
+@@ -391,7 +426,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+         for layer_id, layer in enumerate(self.layers):
+             # The aux state of layer i is the output of layer i - 1.
+             if layer_id in self.aux_hidden_state_layers:
+-                if aux_rows is None:
++                if shard is not None:
++                    aux_gathered = shard.gather(residual.to(self.dtype))
++                    if aux_rows is None:
++                        aux_hidden_states.append(aux_gathered)
++                    else:
++                        j = len(aux_hidden_states)
++                        aux_slice = aux_rows[:, j * hidden : (j + 1) * hidden]
++                        aux_hidden_states.append(aux_slice.copy_(aux_gathered))
++                elif aux_rows is None:
+                     aux_hidden_states.append(residual.to(self.dtype))
+                 else:
+                     # amd_kernels route `ergo_aux_staging`
+@@ -406,8 +449,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+                 residual,
+                 hidden_states,
+                 next_norm,
+-                out_rows if last else None,
++                out_rows if last and shard is None else None,
++                shard,
+             )
++        if shard is not None:
++            hidden_states = shard.gather(hidden_states)
++            if out_rows is not None:
++                hidden_states = out_rows.copy_(hidden_states)
+         if aux_hidden_states:
+             return hidden_states, aux_hidden_states
+         return hidden_states
+@@ -539,6 +587,15 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         self.model.validate_weight_reload()
+-        return AutoWeightsLoader(self).load_weights(
++        loaded = AutoWeightsLoader(self).load_weights(
+             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
+         )
++        if self.model.ulysses_prefill:
++            nbytes = sum(
++                layer.attention.build_ulysses_weights() for layer in self.model.layers
++            )
++            logger.info(
++                "Ergo Ulysses prefill: full QKV/O weights built (%.2f GiB).",
++                nbytes / 2**30,
++            )
++        return loaded
+diff --git a/vllm/models/ergo/amd/moe.py b/vllm/models/ergo/amd/moe.py
+index 7ea0bae6dd..2b20194a61 100644
+--- a/vllm/models/ergo/amd/moe.py
++++ b/vllm/models/ergo/amd/moe.py
+@@ -62,11 +62,18 @@ from .norm import ErgoNormScale
+ from .ops.moe import (
+     ROUTES,
+     AkrExperts,
++    AkrFusedEp,
+     AkrRelu2Mlp,
++    ReplicatedSharedExpert,
+     ffn_packed_weights,
+     pack_routes,
+     rocm_aiter_relu2_mxfp4_routes,
+ )
++from .token_shard import (
++    TokenShard,
++    fused_ep_prefill_enabled,
++    fused_ep_shared_mxfp8_enabled,
++)
+ 
+ logger = init_logger(__name__)
+ 
+@@ -116,7 +123,12 @@ class ErgoMLP(nn.Module):
+         if self.akr_weights:
+             self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
++    def forward(self, x: torch.Tensor, shard: TokenShard | None = None) -> torch.Tensor:
++        if shard is not None:
++            x_full = shard.gather(x)
++            up, _ = self.up(x_full)
++            output, _ = self.down(self.act_fn(up))
++            return shard.reduce_scatter(output)
+         if self.akr is not None and self.akr.serves(x):
+             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
+             # left unreduced when the `ergo_boundary_ffn` route reduces it.
+@@ -268,6 +280,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+         assert config.shared_intermediate_size is not None
+         if not config.moe_expert_output_rms_norm:
+             raise ValueError("Ergo requires moe_expert_output_rms_norm=true")
++        self.hidden_size = hidden_size
++        self.moe_intermediate_size = config.moe_intermediate_size
+         self.eps = config.rms_norm_eps
+         parallel_config = vllm_config.parallel_config
+         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
+@@ -410,7 +424,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+         # set at load
+         self.akr_experts: AkrExperts | None = None
+         self.akr_shared: AkrRelu2Mlp | None = None
++        self.akr_fused_ep: AkrFusedEp | None = None
++        self.replicated_shared: ReplicatedSharedExpert | None = None
+         self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
++        self.use_fused_ep_prefill = fused_ep_prefill_enabled(vllm_config) and ROUTES.on(
++            "moe_fused_ep"
++        )
++        self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
+         self.overlap_shared = False
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -464,7 +488,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+             self.akr_shared = AkrRelu2Mlp.prepare(
+                 "shared_ffn", self.shared_up_proj, self.shared_down_proj
+             )
+-        if not ROUTES.on("moe_experts"):
++        run_experts = ROUTES.on("moe_experts")
++        run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
++        if not (run_experts or run_fused_ep):
+             return
+         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
+         if not isinstance(experts, ErgoAiterMxfp4Experts):
+@@ -480,10 +506,24 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+             reason = "EPLB"
+         else:
+             reason = None
+-        self.akr_experts = AkrExperts.prepare(self, experts, reason)
+-        self.overlap_shared = self.akr_experts is not None and ROUTES.on(
+-            "shared_overlap"
+-        )
++        if run_experts:
++            self.akr_experts = AkrExperts.prepare(self, experts, reason)
++            self.overlap_shared = self.akr_experts is not None and ROUTES.on(
++                "shared_overlap"
++            )
++        if (
++            run_fused_ep
++            and reason is None
++            and isinstance(experts, ErgoAiterMxfp4Experts)
++        ):
++            self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
++            if self.akr_fused_ep is not None:
++                self.replicated_shared = ReplicatedSharedExpert.prepare(
++                    self.shared_up_proj,
++                    self.shared_down_proj,
++                    self.shared_act_fn,
++                    prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
++                )
+ 
+     @property
+     def _expert_slot_map(self) -> torch.Tensor | None:
+@@ -594,9 +634,59 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+             shared = tensor_model_parallel_all_reduce(shared)
+         return routed, shared
+ 
+-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    def _forward_fused_ep(
++        self, x: torch.Tensor, shard: TokenShard
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        assert self.akr_fused_ep is not None
++        x = x.contiguous()
++        router_logits, _ = self.gate(x)
++        topk_weights, topk_ids = self.experts.router.select_experts(
++            hidden_states=x,
++            router_logits=router_logits,
++            topk_indices_dtype=torch.int32,
++        )
++        valid = shard.num_tokens - shard.start
++        if valid < shard.rows:
++            topk_ids = topk_ids.clone()
++            topk_ids[max(valid, 0) :] = -1
++        routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
++        if self.replicated_shared is not None:
++            shared = self.replicated_shared(x, self.shared_act_fn)
++        else:
++            x_full = shard.gather(x)
++            shared = shard.reduce_scatter(self._shared_partial(x_full))
++        return routed, shared
++
++    def forward(
++        self, x: torch.Tensor, shard: TokenShard | None = None
++    ) -> tuple[torch.Tensor, torch.Tensor]:
+         """The routed output and the shared expert's output before its norm,
+-        which the block boundary applies."""
++        which the block boundary applies. With `shard`, `x` and both outputs
++        hold the current rank's tokens."""
++        if shard is not None:
++            if self.akr_fused_ep is not None and self.akr_fused_ep.serves(shard.rows):
++                return self._forward_fused_ep(x, shard)
++            x_full = shard.gather(x)
++            if self.replicated_shared is not None:
++                shared = self.replicated_shared(x, self.shared_act_fn)
++                if self.akr_experts is not None and self.akr_experts.serves(x_full):
++                    rows, scales, topk_weights, topk_ids = self._routing(x_full)
++                    routed = self.akr_experts(
++                        rows, scales, topk_weights, topk_ids, self.eps
++                    )
++                else:
++                    router_logits, _ = self.gate(x_full)
++                    routed = self.experts(
++                        hidden_states=x_full, router_logits=router_logits
++                    )
++                return shard.reduce_scatter(routed), shared
++            if self.akr_experts is not None and self.akr_experts.serves(x_full):
++                routed, shared = self._forward_amd_kernels(x_full)
++                return shard.reduce_scatter(routed), shard.reduce_scatter(shared)
++            shared = self._shared_partial(x_full)
++            router_logits, _ = self.gate(x_full)
++            routed = self.experts(hidden_states=x_full, router_logits=router_logits)
++            return shard.reduce_scatter(routed), shard.reduce_scatter(shared)
+         if self.akr_experts is not None and self.akr_experts.serves(x):
+             return self._forward_amd_kernels(x)
+         shared = self._shared_expert(x)
+diff --git a/vllm/models/ergo/amd/ops/moe.py b/vllm/models/ergo/amd/ops/moe.py
+index 8c9db8d581..a39ef99397 100644
+--- a/vllm/models/ergo/amd/ops/moe.py
++++ b/vllm/models/ergo/amd/ops/moe.py
+@@ -13,6 +13,11 @@ so one all-reduce yields whole rows for the per-expert norm; and the
+   sizes (`moe.expert_routing`, up to `ROUTER_MAX_ROWS`), in place of the gate
+   linear and vLLM's router, on its own copy of the gate (+4 MiB per layer).
+   Needs `moe_experts`, which reads its MXFP8 rows.
++- `moe_fused_ep`: on token-sharded prefill steps (`VLLM_RESIDUAL_SP_MIN_TOKENS`
++  + `kernel_config.amd_kernels.ergo_fused_ep_prefill`), runs `amd_kernels`
++  fused expert-parallel MoE (`moe.relu2_norm_expert_parallel`, BF16 combine)
++  with replicated shared-expert weights (MXFP8 on CDNA4+ or BF16), removing
++  both the TP all-gather and reduce-scatter around the MoE block.
+ - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
+   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
+   of their weights in the kernel layout, in the linears' own format (BF16 or
+@@ -24,18 +29,33 @@ Every route serves the rows its entry accepts; anything else runs the stock
+ path. `amd_kernels` imports are lazy.
+ """
+ 
++import importlib
++from collections.abc import Callable
+ from typing import Any
+ 
+ import torch
+ 
++from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
++from vllm.distributed.communication_op import tensor_model_parallel_all_gather
++from vllm.logger import init_logger
+ from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+ from ..akr_glue import prepared
+ 
++logger = init_logger(__name__)
++
+ ROUTES = AmdKernelsRoutes(
+     "ergo_moe",
+-    ("moe_experts", "moe_router", "shared_ffn", "dense_ffn", "shared_overlap"),
++    (
++        "moe_experts",
++        "moe_router",
++        "moe_fused_ep",
++        "shared_ffn",
++        "dense_ffn",
++        "shared_overlap",
++    ),
+     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
+ )
+ 
+@@ -44,6 +64,9 @@ MIN_ROWS = 1
+ # Largest step of `moe_router`: above it the experts re-sort the routing launch's
+ # rows, and at 2048 rows the stock gate + router are faster.
+ ROUTER_MAX_ROWS = 288
++# Smallest per-rank row count where fused EP dispatch/combine beats all-gather
++# + local experts + reduce-scatter on token-sharded prefill steps.
++FUSED_EP_MIN_ROWS_PER_RANK = 64
+ # Largest step of the decode ReLU² MLP routes, by intermediate size: where the
+ # layer beats the stock linears (the shared expert beside the experts on the
+ # aux stream), measured on TP8 + EP8 MI355X with CUDA graphs.
+@@ -478,3 +501,263 @@ class AkrExperts:
+             out=out,
+             expert_offset=self.offset,
+         )
++
++
++_fused_ep_runtimes: dict[tuple[int, int, int, int, int, int], Any] = {}
++_replicated_shared_warmed: set[tuple[int, tuple[int, int], tuple[int, int]]] = set()
++
++
++class AkrFusedEp:
++    """Route `moe_fused_ep` of one Ergo MoE layer: fused EP dispatch/GEMM/combine
++    on token-sharded prefill steps (`amd_kernels.moe.relu2_norm_expert_parallel`,
++    strict BF16 combine)."""
++
++    def __init__(
++        self,
++        runtime: Any,
++        weights: Any,
++        norm_scale: torch.Tensor,
++        max_tokens: int,
++    ) -> None:
++        self.runtime = runtime
++        self.weights = weights
++        self.norm_scale = norm_scale
++        self.max_tokens = max_tokens
++
++    @classmethod
++    def prepare(cls, moe, experts) -> "AkrFusedEp | None":
++        from amd_kernels.moe import prepare_relu2_norm_expert_parallel
++
++        routed = moe.experts.routed_experts
++        ep = get_ep_group()
++        epr = moe.n_local_physical_experts
++        offset = contiguous_expert_offset(routed._expert_map, epr)
++        if offset != ep.rank_in_group * epr:
++            covered(
++                "moe.relu2_norm_expert_parallel",
++                f"non-rank-major expert offset {offset}",
++            )
++            return None
++        dev = routed.w13_weight.device
++        key = (
++            id(ep),
++            dev.index or 0,
++            moe.hidden_size,
++            moe.moe_intermediate_size,
++            moe.top_k,
++            epr,
++        )
++        first = key not in _fused_ep_runtimes
++        rt = _fused_ep_runtimes.get(key)
++        if rt is None:
++            rt = prepared(
++                "moe_fused_ep",
++                prepare_relu2_norm_expert_parallel(
++                    rank=ep.rank_in_group,
++                    world=ep.world_size,
++                    group=ep.cpu_group,
++                    device=dev,
++                    hidden=moe.hidden_size,
++                    inter=moe.moe_intermediate_size,
++                    top_k=moe.top_k,
++                    experts_per_rank=epr,
++                    max_tokens=1,
++                ),
++            )
++            if rt is None:
++                return None
++            _fused_ep_runtimes[key] = rt
++        mod = importlib.import_module(type(rt).__module__)
++        qc = experts.quant_config
++        weights = mod.ExpertWeights.from_shuffled(
++            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
++        )
++        max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
++        norm_scale = ep.all_gather(
++            routed.expert_output_norm_scale.data.contiguous(), dim=0
++        ).contiguous()
++        if first:
++            rt.warm_up(weights, fp8_return=False)
++            logger.info_once(
++                "Ergo moe_fused_ep: ON (world=%d, epr=%d, max_chunk=%d, BF16 combine)",
++                ep.world_size,
++                epr,
++                max_tokens,
++            )
++        return cls(rt, weights, norm_scale, max_tokens)
++
++    def serves(self, num_rows: int) -> bool:
++        return num_rows >= FUSED_EP_MIN_ROWS_PER_RANK
++
++    def __call__(
++        self,
++        x: torch.Tensor,
++        topk_weights: torch.Tensor,
++        topk_ids: torch.Tensor,
++        eps: float,
++    ) -> torch.Tensor:
++        m = x.shape[0]
++        if m <= self.max_tokens:
++            return self.runtime(
++                x,
++                None,
++                self.weights,
++                topk_weights,
++                topk_ids,
++                self.norm_scale,
++                eps,
++                rows_hint=m,
++                fp8_return=False,
++            )
++        out = torch.empty_like(x)
++        for s in range(0, m, self.max_tokens):
++            e = min(s + self.max_tokens, m)
++            self.runtime(
++                x[s:e],
++                None,
++                self.weights,
++                topk_weights[s:e],
++                topk_ids[s:e],
++                self.norm_scale,
++                eps,
++                out=out[s:e],
++                rows_hint=e - s,
++                fp8_return=False,
++            )
++        return out
++
++
++class ReplicatedSharedExpert:
++    """Full shared-expert weights held on every rank for zero-collective
++    token-sharded prefill MoE steps, stored as preshuffled MXFP8 on MX-capable
++    ROCm GPUs (when requested) or BF16 otherwise."""
++
++    def __init__(
++        self,
++        up_bf16: torch.Tensor | None = None,
++        down_bf16: torch.Tensor | None = None,
++        up_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
++        down_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
++    ) -> None:
++        self.up_bf16 = up_bf16
++        self.down_bf16 = down_bf16
++        self.up_mxfp8 = up_mxfp8
++        self.down_mxfp8 = down_mxfp8
++
++    @classmethod
++    def prepare(
++        cls,
++        up_proj: torch.nn.Module,
++        down_proj: torch.nn.Module,
++        act_fn: Callable[[torch.Tensor], torch.Tensor],
++        *,
++        prefer_mxfp8: bool,
++    ) -> "ReplicatedSharedExpert | None":
++        up_w = up_proj.weight.data
++        down_w = down_proj.weight.data
++        if {up_w.dtype, down_w.dtype} != {torch.bfloat16}:
++            return None
++
++        use_mxfp8 = False
++        if prefer_mxfp8 and current_platform.supports_mx():
++            from vllm._aiter_ops import rocm_aiter_ops
++            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++                MXFP8_BLOCK_SIZE,
++            )
++
++            up_in = up_w.shape[1]
++            # down_proj is RowParallelLinear: local K is 1/TP of full intermediate.
++            down_in_full = down_w.shape[1] * get_tensor_model_parallel_world_size()
++            use_mxfp8 = (
++                rocm_aiter_ops.is_linear_enabled()
++                and up_in % MXFP8_BLOCK_SIZE == 0
++                and down_in_full % MXFP8_BLOCK_SIZE == 0
++            )
++
++        if use_mxfp8:
++            from vllm._aiter_ops import rocm_aiter_ops
++            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++                mxfp8_e4m3_quantize,
++            )
++
++            up_full = tensor_model_parallel_all_gather(up_w.contiguous(), 0)
++            up_q, up_s = mxfp8_e4m3_quantize(up_full.contiguous())
++            up_mxfp8 = (
++                rocm_aiter_ops.shuffle_weight(up_q.contiguous()),
++                up_s.contiguous().view(torch.float8_e8m0fnu),
++            )
++            del up_full, up_q, up_s
++
++            down_full = tensor_model_parallel_all_gather(down_w.contiguous(), 1)
++            down_q, down_s = mxfp8_e4m3_quantize(down_full.contiguous())
++            down_mxfp8 = (
++                rocm_aiter_ops.shuffle_weight(down_q.contiguous()),
++                down_s.contiguous().view(torch.float8_e8m0fnu),
++            )
++            del down_full, down_q, down_s
++
++            inst = cls(up_mxfp8=up_mxfp8, down_mxfp8=down_mxfp8)
++            warm_key = (
++                up_w.device.index or 0,
++                tuple(up_mxfp8[0].shape),
++                tuple(down_mxfp8[0].shape),
++            )
++            if warm_key not in _replicated_shared_warmed:
++                _replicated_shared_warmed.add(warm_key)
++                hidden_in = up_mxfp8[0].shape[1]
++                for warm_m in (64, 128, 256, 512, 1024, 2048):
++                    warm_x = torch.zeros(
++                        (warm_m, hidden_in), dtype=torch.bfloat16, device=up_w.device
++                    )
++                    inst(warm_x, act_fn)
++                    del warm_x
++                torch.accelerator.synchronize()
++                logger.info_once(
++                    "Ergo moe_fused_ep replicated shared expert: MXFP8 "
++                    "(up=%s, down=%s)",
++                    tuple(up_mxfp8[0].shape),
++                    tuple(down_mxfp8[0].shape),
++                )
++            return inst
++
++        up_bf16 = tensor_model_parallel_all_gather(up_w.contiguous(), 0)
++        down_bf16 = tensor_model_parallel_all_gather(down_w.contiguous(), 1)
++        logger.info_once(
++            "Ergo moe_fused_ep replicated shared expert: BF16 (up=%s, down=%s)",
++            tuple(up_bf16.shape),
++            tuple(down_bf16.shape),
++        )
++        return cls(up_bf16=up_bf16, down_bf16=down_bf16)
++
++    def __call__(
++        self,
++        x: torch.Tensor,
++        act_fn: Callable[[torch.Tensor], torch.Tensor],
++    ) -> torch.Tensor:
++        if self.up_mxfp8 is not None:
++            assert self.down_mxfp8 is not None
++            from vllm._aiter_ops import rocm_aiter_ops
++            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++                mxfp8_e4m3_quantize,
++            )
++
++            xq, xs = mxfp8_e4m3_quantize(x.contiguous())
++            up = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
++                xq,
++                self.up_mxfp8[0],
++                xs.view(torch.float8_e8m0fnu),
++                self.up_mxfp8[1],
++                torch.bfloat16,
++            )
++            act = act_fn(up)
++            aq, as_ = mxfp8_e4m3_quantize(act.contiguous())
++            return rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
++                aq,
++                self.down_mxfp8[0],
++                as_.view(torch.float8_e8m0fnu),
++                self.down_mxfp8[1],
++                torch.bfloat16,
++            )
++        assert self.up_bf16 is not None and self.down_bf16 is not None
++        up = torch.ops.vllm.rocm_unquantized_gemm(x, self.up_bf16, None)
++        return torch.ops.vllm.rocm_unquantized_gemm(act_fn(up), self.down_bf16, None)
+diff --git a/vllm/models/ergo/amd/token_shard.py b/vllm/models/ergo/amd/token_shard.py
+new file mode 100644
+index 0000000000..7967e4e014
+--- /dev/null
++++ b/vllm/models/ergo/amd/token_shard.py
+@@ -0,0 +1,132 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Token-sharded residual stream for large Ergo forwards on ROCm: each TP rank
++keeps `ceil(T / tp)` rows between the collectives, and the all-reduces become
++reduce-scatters and all-gathers.
++
++With `additional_config={"ulysses_prefill": "full"}`, attention on these steps
++swaps tokens for heads with two all-to-all collectives and projects with full QKV and O
++weights instead (`ErgoAttention.build_ulysses_weights`)."""
++
++import torch
++
++from vllm import envs
++from vllm.config import VllmConfig
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    get_tp_group,
++    tensor_model_parallel_all_gather,
++    tensor_model_parallel_reduce_scatter,
++)
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++
++def token_sharded_stream_supported(vllm_config: VllmConfig) -> bool:
++    """Whether the residual stream may be sharded by token across the TP ranks."""
++    pc = vllm_config.parallel_config
++    return (
++        envs.VLLM_RESIDUAL_SP_MIN_TOKENS > 0
++        and pc.enable_expert_parallel
++        and pc.tensor_parallel_size > 1
++        and pc.data_parallel_size == 1
++        and pc.pipeline_parallel_size == 1
++        and pc.prefill_context_parallel_size == 1
++        and pc.decode_context_parallel_size == 1
++        and not pc.use_sequence_parallel_moe
++        # QuickReduce only implements all-reduce.
++        and envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION == "NONE"
++    )
++
++
++def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
++    """Whether the token-sharded steps run Ulysses attention."""
++    extra = vllm_config.additional_config
++    mode = extra.get("ulysses_prefill", "off") if isinstance(extra, dict) else "off"
++    if mode not in ("off", "full"):
++        raise ValueError(f'ulysses_prefill must be "off" or "full", got {mode!r}.')
++    if mode == "off":
++        return False
++    if not token_sharded_stream_supported(vllm_config):
++        logger.warning(
++            "Ergo ulysses_prefill is ignored: it needs the token-sharded stream "
++            "(TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS > 0, no "
++            "QuickReduce quantization, DP / PP / context parallel 1)."
++        )
++        return False
++    return True
++
++
++def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
++    """Whether token-sharded MoE steps use `amd_kernels` fused EP."""
++    akr = vllm_config.kernel_config.amd_kernels
++    if not (akr.enabled and akr.ergo_fused_ep_prefill):
++        return False
++    if not token_sharded_stream_supported(vllm_config):
++        logger.warning(
++            "Ergo ergo_fused_ep_prefill is ignored: it needs the token-sharded "
++            "stream (TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS "
++            "> 0, no QuickReduce quantization, DP / PP / context parallel 1)."
++        )
++        return False
++    if vllm_config.parallel_config.enable_eplb:
++        logger.warning("Ergo ergo_fused_ep_prefill is ignored: unsupported with EPLB.")
++        return False
++    return True
++
++
++def fused_ep_shared_mxfp8_enabled(vllm_config: VllmConfig) -> bool:
++    """Whether replicated prefill shared-expert weights prefer MXFP8."""
++    return vllm_config.kernel_config.amd_kernels.ergo_fused_ep_shared_mxfp8
++
++
++class TokenShard:
++    """Current TP rank's rows of a token-sharded residual stream."""
++
++    __slots__ = ("num_tokens", "rows", "start", "world")
++
++    def __init__(self, num_tokens: int) -> None:
++        self.world = get_tensor_model_parallel_world_size()
++        self.num_tokens = num_tokens
++        self.rows = -(-num_tokens // self.world)
++        self.start = get_tensor_model_parallel_rank() * self.rows
++
++    def local(self, x: torch.Tensor) -> torch.Tensor:
++        part = x[self.start : self.start + self.rows]
++        if part.shape[0] < self.rows:
++            part = torch.cat(
++                [part, part.new_zeros((self.rows - part.shape[0], *part.shape[1:]))]
++            )
++        return part.contiguous()
++
++    def gather(self, x: torch.Tensor) -> torch.Tensor:
++        return tensor_model_parallel_all_gather(x.contiguous(), 0)[: self.num_tokens]
++
++    def _pad(self, x: torch.Tensor) -> torch.Tensor:
++        pad = self.rows * self.world - x.shape[0]
++        if pad:
++            x = torch.cat([x, x.new_zeros((pad, *x.shape[1:]))])
++        return x
++
++    def reduce_scatter(self, x: torch.Tensor) -> torch.Tensor:
++        return tensor_model_parallel_reduce_scatter(self._pad(x).contiguous(), 0)
++
++    def to_heads(self, x: torch.Tensor) -> torch.Tensor:
++        """`[rows, world * cols]` with the columns grouped by owning rank ->
++        `[num_tokens, cols]`: every token's columns of the current rank."""
++        comm = get_tp_group().device_communicator
++        assert comm is not None
++        send = x.view(self.rows, self.world, -1).transpose(0, 1).contiguous()
++        recv = comm.all_to_all_single(send)
++        return recv.view(self.rows * self.world, -1)[: self.num_tokens]
++
++    def to_tokens(self, x: torch.Tensor) -> torch.Tensor:
++        """`[num_tokens, cols]` -> `[rows, world * cols]`: the current rank's
++        tokens with every rank's columns, in rank order."""
++        comm = get_tp_group().device_communicator
++        assert comm is not None
++        send = self._pad(x).view(self.world, self.rows, -1).contiguous()
++        recv = comm.all_to_all_single(send)
++        return recv.transpose(0, 1).reshape(self.rows, -1)

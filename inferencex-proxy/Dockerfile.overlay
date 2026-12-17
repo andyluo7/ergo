@@ -1,0 +1,23 @@
+FROM vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895
+
+# Python-only overlay of:
+#   - https://github.com/vllm-project/vllm/pull/75090 (commit 21c4e60733, adapted without the post-36a9c105 validate_weight_reload hunk)
+#   - https://github.com/vllm-project/vllm/pull/74677 (column-parallel DFlash/DSpark model.fc on ROCm)
+COPY patches/pr75090_36a9c105.patch /tmp/pr75090_36a9c105.patch
+COPY patches/pr74677.patch /tmp/pr74677.patch
+
+RUN cd /usr/local/lib/python3.14/dist-packages \
+ && patch -p1 --fuzz=0 < /tmp/pr75090_36a9c105.patch \
+ && patch -p1 --fuzz=0 < /tmp/pr74677.patch \
+ && python3 -m py_compile \
+      vllm/config/kernel.py \
+      vllm/models/ergo/amd/token_shard.py \
+      vllm/models/ergo/amd/attention.py \
+      vllm/models/ergo/amd/model.py \
+      vllm/models/ergo/amd/moe.py \
+      vllm/models/ergo/amd/ops/moe.py \
+      vllm/models/ergo/amd/akr_glue.py \
+      vllm/models/ergo/amd/akr_attention.py \
+      vllm/model_executor/models/qwen3_dflash.py \
+      vllm/model_executor/models/gemma4_dspark.py \
+ && rm -f /tmp/pr75090_36a9c105.patch /tmp/pr74677.patch

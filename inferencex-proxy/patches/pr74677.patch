@@ -1,0 +1,120 @@
+diff --git a/vllm/model_executor/models/gemma4_dspark.py b/vllm/model_executor/models/gemma4_dspark.py
+index a1778a06f96f..37beec740b70 100644
+--- a/vllm/model_executor/models/gemma4_dspark.py
++++ b/vllm/model_executor/models/gemma4_dspark.py
+@@ -12,7 +12,7 @@
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+ from vllm.model_executor.layers.layernorm import RMSNorm
+-from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear
++from vllm.model_executor.layers.linear import ColumnParallelLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+@@ -27,6 +27,7 @@
+     DFlashQwen3Model,
+     _dflash_layer_causal,
+     _reads_raw_weights,
++    dflash_context_fc,
+ )
+ from .qwen3_dspark import (
+     DSparkConfidenceHead,
+@@ -169,13 +170,11 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+             torch.tensor(config.hidden_size**0.5, dtype=vllm_config.model_config.dtype),
+             persistent=False,
+         )
+-        self.fc = ReplicatedLinear(
++        self.fc = dflash_context_fc(
+             config.hidden_size * len(self.target_layer_ids),
+             config.hidden_size,
+-            bias=False,
+-            return_bias=False,
+-            quant_config=quant_config,
+-            prefix=maybe_prefix(prefix, "fc"),
++            quant_config,
++            maybe_prefix(prefix, "fc"),
+         )
+         self.hidden_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+         self.layers = nn.ModuleList(
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+index 2811b1b8e071..f3e9e93946d0 100644
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -21,6 +21,8 @@
+ from vllm.model_executor.layers.attention.attention import get_attention_context
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import (
++    ColumnParallelLinear,
++    LinearBase,
+     QKVParallelLinear,
+     ReplicatedLinear,
+     RowParallelLinear,
+@@ -147,6 +149,46 @@ def _get_dflash_fc_input_size(vllm_config: VllmConfig) -> int:
+     return target_hidden_size * num_features_to_use
+ 
+ 
++def dflash_context_fc(
++    input_size: int,
++    output_size: int,
++    quant_config: QuantizationConfig | None,
++    prefix: str,
++    params_dtype: torch.dtype | None = None,
++) -> LinearBase:
++    """The context projection `fc` (concatenated target aux states -> draft
++    hidden). Every TP rank holds the same rows, so on ROCm with TP > 1 an
++    unquantized fc is column-parallel: each rank loads and computes its slice of
++    the output features, which are all-gathered. A quantized fc stays
++    replicated, as its weight blocks need not align with the TP slices."""
++    tp_size = get_tensor_model_parallel_world_size()
++    if (
++        current_platform.is_rocm()
++        and quant_config is None
++        and tp_size > 1
++        and output_size % tp_size == 0
++    ):
++        return ColumnParallelLinear(
++            input_size,
++            output_size,
++            bias=False,
++            gather_output=True,
++            params_dtype=params_dtype,
++            quant_config=quant_config,
++            prefix=prefix,
++            return_bias=False,
++        )
++    return ReplicatedLinear(
++        input_size,
++        output_size,
++        bias=False,
++        params_dtype=params_dtype,
++        quant_config=quant_config,
++        prefix=prefix,
++        return_bias=False,
++    )
++
++
+ def _resolve_layer_attention(
+     config: Qwen3Config, layer_idx: int
+ ) -> tuple[int | None, bool]:
+@@ -635,16 +677,12 @@ def __init__(
+             ]
+         )
+         if self.use_aux_hidden_state:
+-            self.fc = ReplicatedLinear(
+-                input_size=_get_dflash_fc_input_size(
+-                    vllm_config,
+-                ),
+-                output_size=self.config.hidden_size,
+-                bias=False,
++            self.fc = dflash_context_fc(
++                _get_dflash_fc_input_size(vllm_config),
++                self.config.hidden_size,
++                self.quant_config,
++                maybe_prefix(prefix, "fc"),
+                 params_dtype=vllm_config.model_config.dtype,
+-                quant_config=self.quant_config,
+-                prefix=maybe_prefix(prefix, "fc"),
+-                return_bias=False,
+             )
+         self.hidden_norm = RMSNorm(
+             self.config.hidden_size,
