@@ -2,6 +2,39 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
+## Official `3600s` AgentX vs Official B300 (`#48714534532`) & GB300 NVL72 (`#49339952378`) — MI355X Round 14 (`akstack + TPX`, 2026-12-18)
+
+![Pareto, Total Throughput per Chip — MI355X Round 14 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_compliant.png)
+
+![Pareto, Total Tokens per $1 TCO — MI355X Round 14 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_tco_compliant.png)
+
+Built directly on top of the merged InferenceX production `#5737` image (`vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d`, which includes vLLM nightly `124544149` + `#74613`, `#74677`, `#75090`, `#74744`, and the `#75381` RCCL FP32 sequence-parallel reduce-scatter fix that passed InferenceX precision audit A3), **Round 14 (`akstack + TPX`)** stacks:
+- **`inferact/amd-kernels`:** **`#50`** (merged `f52494c`, sorted GEMMs with decode-order RMSNorm for `257–448` rows on 32 local experts), **`#51`** (merged, 3-stage LDS `verify_fp8kv` up to 16 reqs), **`#54`** (merged, 8-rank boundary norm up to 32K rows), **`#56`** (`moe_router` `sort=False` + 448-row decode launch + `qkv`/`wo` 257–512 tiles), **`#57`** (zero-copy strided `q` + 1-req kernel up to 16 CUs/req), and **`#59`** (1-workgroup sort for 257–512 rows).
+- **`vllm-project/vllm`:** **`#75261`** (`sort=False` + `ROUTER_MAX_ROWS=1024`), **`#75274`** (strided `q` to `verify_fp8kv`), and **`#75135`** (keeps FP32 sharded DSpark Markov route active under `--enable-batch-sharded-sampling` at `c32`/`c64`).
+- **Already-merged runtime tuning:** **`monokernel_tp_experts: true`** (`c1–c16`, `18.0M` KV pool vs `1.8M–11.5M` 1-hr computed tokens, zero evictions) and **`ergo_ffn_packed_weights: true`** (`c1–c32`).
+
+*(Team PR audit note: `vLLM #71955`’s TP8+EP8 benefit is its `amd-kernels#50` bump — TP8+EP8 already runs rank-local MXFP8 on `main`, while `#71955`'s DP8 path carries an open −7.07 pp GPQA regression; `vLLM #71956` and `#71957` target `TP1/DP8/EP8` only, which is unsuitable for 1M-context AgentX due to 8× KV head & BF16 weight replication per GPU. On TP8+EP8 `c64`, `amd-kernels#56` + `vLLM#75261` natively solves the `ROUTER_MAX_ROWS=288` fallback instead.)*
+
+### Full 6-Point Official `3600s` Pareto (`vultr-mi355x-6`, 100% Amazon Ergo Precision Policy Compliant)
+
+| Conc | Recipe (`TP8+EP8`, `MBT=8192`, `VLLM_RESIDUAL_SP_MIN_TOKENS=2048`) | Total tok/s/GPU (vs `#5737` / B300) | Total Tok / `$1` TCO (`$1.50/hr`) | Output tok/s/GPU | Full-Resp P90 `FR90` (vs `#5737` / B300) | `FR50` | E2EL Med / P90 (s) | KV Hit | OK / Err / Pre |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`c1`** | `K=6, s16, psi=96, mono, TPX, packed_ffn` | **3,748.0** (`+5.4%` / `+42.7%`) | **9.00M** (`2.15×` B300, `1.50×` GB300) | 22.7 | **564.62** (`+12.4%` / `+92.4%`) | 581.4 | 1.23 / 5.87 | 98.2% | 329 / 0 / 0 |
+| **`c4`** | `K=6, s16, psi=24, mono, TPX, packed_ffn` | **4,828.5** (`+4.8%` / `+17.5%`) | **11.59M** (`1.77×` B300) | 33.7 | **407.18** (`+2.9%` / `+52.3%`) | 580.6 | 0.76 / 4.22 | 97.3% | 739 / 0 / 0 |
+| **`c8`** | `K=6, s16, psi=32, mono, TPX, packed_ffn` | **8,067.0** (`+3.0%` / `+10.7%`) | **19.36M** (`1.67×` B300) | 56.9 | **329.98** (`+7.0%` / `+48.9%`) | 455.5 | 0.99 / 3.73 | 97.5% | 1,424 / 0 / 0 |
+| **`c16`** | `K=8, s24, psi=64, mono, TPX, packed_ffn` | **14,374.0** (`+1.0%` / `+5.6%`) | **34.50M** (`1.59×` B300) | 91.3 | **248.68** (`+1.4%` / `+43.1%`) | 343.3 | 1.48 / 4.99 | 97.2% | 2,659 / 0 / 0 |
+| **`c32`** | `K=8, s24, psi=24, mono, BSS, packed_ffn` | **28,970.1** (`+0.3%` / `+4.9%`) | **69.53M** (`1.58×` B300) | 167.4 | **145.65** (`+2.3%` / `+31.8%`) | 235.3 | 2.00 / 8.58 | 97.3% | 4,687 / 0 / 0 |
+| **`c64`** | `K=8, s64, psi=8, cg576, BSS, high-KV` | **45,357.3** (`+2.8%` / **`+8.1%`**) | **108.86M** (`1.63×` B300, **`1.15×` GB300**) | **327.8** | **62.15** (`+2.9%` / **`+20.8%`**) | **100.3** | **4.51 / 18.29** | 96.3% | 9,687 / 1* / 0 |
+
+*\*Single `ClientOSError(32, 'Broken pipe')` (`0.01%` rate) out of 9,688 requests; 0 server errors and 0 preemptions across 19,525 completed requests.*
+
+- **3-Arm `c64` A/B Attribution (`300s` on `vultr-mi355x-6`, identical `#5737` recipe):**
+  - `base` (`#5737` `amazon-fmr-ergo-92248b2d`, `amd-kernels 4e5d7fd`): `FR90 = 167.16`, `ITL p50/p95 = 4.02 / 7.36 ms`, `ICL p50 = 15.9 ms`
+  - `+ak50` (`+ merged amd-kernels#50 f52494c`): `FR90 = 172.36` (**`+3.1%`**), `ITL p95 = 6.96 ms` (**`−5.4%`**), `TTFT p90 = 647 ms` (**`−8.6%`**)
+  - `+akstack` (`+ #50/#51/#54/#56/#57/#59` + `vLLM #75135/#75261/#75274`): **`FR90 = 176.73` (`+5.7%`)**, `ITL p50/p90 = 3.83 / 5.54 ms` (**`−4.7% / −4.8%`**), `ICL p50 = 15.2 ms`
+- **Accuracy (full 1,319q GSM8K, `c64` + `--enable-batch-sharded-sampling`, real `K=8` block rejection):** **`1,284 / 1,319 = 97.35%`** (`truncated=0`, `wall=66s` [−13.2% faster than previous `76s`], live `AL = 5.312`).
+- **Raw sanitized summary & CSV:** [`agentx/results/akstack-official-3600s/summary.json`](results/akstack-official-3600s/summary.json), [`agentx/pareto_mi355x_vs_b300_official_3600s.csv`](pareto_mi355x_vs_b300_official_3600s.csv).
+
 ## Official `3600s` AgentX vs Official B300 (`#48714534532`) — 100% BF16-Q Compliant MI355X Wave 5 (round 13, 2026-12-14)
 
 ![Pareto, compliant MI355X Wave 5 vs Official B300](pareto_mi355x_vs_b300_compliant.png)
