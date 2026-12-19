@@ -2,11 +2,40 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
+## Official `3600s` AgentX vs Official B300 (`#48714534532`) & GB300 NVL72 (`#49339952378`) — MI355X Round 15 (`akstack + v3.1 draft-KV + TPX`, 2026-12-19)
+
+![Pareto, Total Throughput per Chip — MI355X Round 15 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_compliant.png)
+
+![Pareto, Total Tokens per $1 TCO — MI355X Round 15 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_tco_compliant.png)
+
+**Round 15 (`akstack + v3.1 + TPX`)** combines Round 14's `akstack + TPX` overlay on top of the merged InferenceX `#5737` production base (`vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d`, including `vLLM #75381` FP32 sequence-parallel reduce-scatter) with the **`vLLM #72024` separate drafter KV pool (`--draft-kv-pool`)** + **`K=6` high-concurrency tuning (`c40–c72`)** (`docker.io/aigmkt/ergo-vllm-261211:akstack-v31-20261219@sha256:7449c30bac18a1db1c0b4408f89dcf2a8abc3fb5f141726ee10270961ecb04c8`, OCI audited `43/43` zstd layers, `0` mismatches):
+- **Why `akstack` + `v3.1` (`K=6` + `--draft-kv-pool`) multiply gains:**
+  - `K=6` keeps the verify batch at `M <= 448` tokens all the way up to `max-num-seqs = 64` (`64 × 7 = 448`), hitting 100% of `akstack`'s fast tiers (`amd-kernels#50` sorted MoE `257–448` rows, `#56` FlyDSL router + `qkv`/`wo` `257–512` tiles, `#59` 1-WG sort) without crossing the 512-token CUDA graph ceiling.
+  - `--draft-kv-pool` (`vLLM #72024`) isolates the 5-layer DSpark drafter's BF16 sliding-window KV from the target's 64-token paged KV pool (`29.11M` dedicated target KV tokens at `c64` alongside `ergo_replicated_vocab_table: false`), eliminating drafter page padding waste and unlocking `c40`, `c48`, `c56`, and `c72` with `0` preemptions.
+  - `c72` (`MBT=32768`) directly exercises merged `amd-kernels#54` (32K-row 8-rank boundary norm), pushing peak throughput to **`46,661 tok/s/GPU`** (**`111.99M tok/$` TCO** — **`1.19×` 32-GPU GB300 NVL72** and **`1.68×` 8-GPU B300**).
+- **5-for-5 sweep advantage over standalone `v3.1` (`c40–c72`) and 6-for-6 over InferenceX `#5737` (`#50185133846`):** beats both on throughput AND P90 interactivity simultaneously at every single point (`c64`: `+4.3% tput / +15.2% FR90` vs `#5737`, `+2.0% / +7.9%` vs standalone `v3.1`, and **`+9.8% tput / +35.3% FR90`** vs official B300 `c64`).
+
+### Full 10-Point Official `3600s` Super-Pareto (`vultr-mi355x-6`, 100% Amazon Ergo Precision Policy Compliant)
+
+| Conc | Recipe (`TP8+EP8`, `VLLM_RESIDUAL_SP_MIN_TOKENS=2048`) | Total tok/s/GPU (vs `#5737` / B300) | Total Tok / `$1` TCO (`$1.50/hr`) | Output tok/s/GPU | Full-Resp P90 `FR90` (vs `#5737` / B300) | `FR50` | E2EL Med / P90 (s) | KV Hit | OK / Err / Pre |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`c1`** | `K=6, s16, MBT=8K, psi=96, mono, TPX, packed_ffn` | **3,748.0** (`+5.4%` / `+42.7%`) | **9.00M** (`2.15×` B300, `1.50×` GB300) | 22.7 | **564.62** (`+12.4%` / `+92.4%`) | 581.4 | 1.24 / 5.87 | 98.2% | 329 / 0 / 0 |
+| **`c4`** | `K=6, s16, MBT=8K, psi=24, mono, TPX, packed_ffn` | **4,828.5** (`+4.8%` / `+17.5%`) | **11.59M** (`1.77×` B300) | 33.7 | **407.18** (`+2.9%` / `+52.3%`) | 580.6 | 0.76 / 4.22 | 97.3% | 739 / 0 / 0 |
+| **`c8`** | `K=6, s16, MBT=8K, psi=32, mono, TPX, packed_ffn` | **8,067.0** (`+3.0%` / `+10.7%`) | **19.36M** (`1.67×` B300) | 56.9 | **329.98** (`+7.0%` / `+48.9%`) | 455.5 | 0.99 / 3.73 | 97.5% | 1,424 / 0 / 0 |
+| **`c16`** | `K=8, s24, MBT=8K, psi=64, mono, TPX, packed_ffn` | **14,374.0** (`+1.0%` / `+5.6%`) | **34.50M** (`1.59×` B300) | 91.3 | **248.68** (`+1.4%` / `+43.1%`) | 343.3 | 1.48 / 4.99 | 97.2% | 2,659 / 0 / 0 |
+| **`c32`** | `K=8, s24, MBT=8K, psi=24, mono, BSS, packed_ffn` | **28,970.1** (`+0.3%` / `+4.9%`) | **69.53M** (`1.58×` B300) | 167.4 | **145.65** (`+2.3%` / `+31.8%`) | 235.3 | 2.00 / 8.58 | 97.3% | 4,687 / 0 / 0 |
+| **`c40`** | `K=6, s32, MBT=8K, psi=24, mono, BSS, draft_kv(9.0), packed` | **33,200.3** (*NEW*; `+1.0%` v3.1) | **79.68M** (`> GB300 c256 74.7M`) | 213.3 | **136.60** (`+6.0%` v3.1) | 199.7 | 2.26 / 9.00 | 97.3% | 5,641 / 1 / 0 |
+| **`c48`** | `K=6, s40, MBT=16K, psi=22, mono, BSS, draft_kv(7.8), high-KV+packed` | **38,657.8** (*NEW*; `+0.7%` v3.1) | **92.78M** (`> GB300 c320 85.4M`) | 254.2 | **107.54** (`+5.0%` v3.1) | 162.0 | 2.81 / 11.10 | 97.1% | 7,165 / 1 / 0 |
+| **`c56`** | `K=6, s48, MBT=16K, psi=22, BSS, draft_kv(6.0), high-KV` | **42,056.5** (*NEW*; `> B300 peak`) | **100.94M** (`> GB300 peak 94.3M`) | 301.4 | **93.01** (`1.81×` B300 c64) | 132.8 | 3.48 / 12.78 | 96.9% | 8,487 / 0 / 0 |
+| **`c64`** | `K=6, s56, MBT=16K, psi=22, BSS, draft_kv(5.3), high-KV` | **46,059.5** (`+4.3%` / **`+9.8%`**) | **110.54M** (`1.65×` B300, **`1.17×` GB300**) | 334.4 | **69.62** (`+15.2%` / **`+35.3%`**) | 104.0 | 4.63 / 17.10 | 96.4% | 9,816 / 0 / 0 |
+| **`c72`** | `K=6, s64, MBT=32K, psi=32, BSS, draft_kv(4.5), high-KV` | **46,661.0** (*NEW*; **`+11.3%`** vs B300 peak) | **111.99M** (`1.68×` B300, **`1.19×` GB300**) | **363.7** | **59.43** (`+8.3%` v3.1, `+15.5%` B300 c64) | 92.8 | 5.79 / 20.84 | 96.0% | 10,458 / 3 / 0 |
+
+*51,405 completed requests across all 10 points with `0` preemptions (`0.01%` transient client-side transport errors on `c40`/`c48`/`c72`, `0` server errors).*
+
+- **Accuracy (full 1,319q GSM8K, `c64` + `--draft-kv-pool --draft-kv-pool-cache-fraction 5.3` + `--enable-batch-sharded-sampling`, real `K=6` block rejection):** **`1,287 / 1,319 = 97.57%`** (`truncated=0`, `wall=70s`).
+- **Raw sanitized summary & CSV:** [`agentx/results/akstack-v31-official-3600s/summary.json`](results/akstack-v31-official-3600s/summary.json), [`agentx/pareto_mi355x_vs_b300_official_3600s.csv`](pareto_mi355x_vs_b300_official_3600s.csv).
+
 ## Official `3600s` AgentX vs Official B300 (`#48714534532`) & GB300 NVL72 (`#49339952378`) — MI355X Round 14 (`akstack + TPX`, 2026-12-18)
-
-![Pareto, Total Throughput per Chip — MI355X Round 14 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_compliant.png)
-
-![Pareto, Total Tokens per $1 TCO — MI355X Round 14 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_tco_compliant.png)
 
 Built directly on top of the merged InferenceX production `#5737` image (`vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d`, which includes vLLM nightly `124544149` + `#74613`, `#74677`, `#75090`, `#74744`, and the `#75381` RCCL FP32 sequence-parallel reduce-scatter fix that passed InferenceX precision audit A3), **Round 14 (`akstack + TPX`)** stacks:
 - **`inferact/amd-kernels`:** **`#50`** (merged `f52494c`, sorted GEMMs with decode-order RMSNorm for `257–448` rows on 32 local experts), **`#51`** (merged, 3-stage LDS `verify_fp8kv` up to 16 reqs), **`#54`** (merged, 8-rank boundary norm up to 32K rows), **`#56`** (`moe_router` `sort=False` + 448-row decode launch + `qkv`/`wo` 257–512 tiles), **`#57`** (zero-copy strided `q` + 1-req kernel up to 16 CUs/req), and **`#59`** (1-workgroup sort for 257–512 rows).
