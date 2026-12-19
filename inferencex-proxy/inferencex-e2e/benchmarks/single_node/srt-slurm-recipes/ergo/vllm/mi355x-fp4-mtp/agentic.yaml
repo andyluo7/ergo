@@ -1,0 +1,406 @@
+base:
+  schema: 2
+  name: ergo-fp4-mi355x-vllm-agentic
+  resources:
+    gpu_type: mi355x
+    gpus_per_node: 8
+  frontend:
+    type: vllm
+    enable_multiple_frontends: false
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  engine:
+    type: vllm
+    connector: null
+  # The first run downloads the 626 GB MXFP4 checkpoint from the Hub.
+  health_check:
+    interval_seconds: 10
+    max_attempts: 720
+  roles:
+    agg:
+      nodes: 1
+      args:
+        served-model-name: Amazon-FMR/Ergo
+        tensor-parallel-size: 8
+        enable-expert-parallel: true
+        moe-backend: aiter
+        # The serving image must preserve BF16 queries in prefill and decode.
+        attention-backend: ROCM_AITER_FA
+        # FP8 KV on the 16 global layers; sliding-window KV and draft KV stay BF16.
+        kv-cache-dtype: fp8
+        kv-cache-dtype-skip-layers: sliding_window
+        enable-prefix-caching: true
+        async-scheduling: true
+        override-generation-config: '{"max_new_tokens": 131072}'
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 128
+        enable-auto-tool-choice: true
+        tool-call-parser: ergo
+        reasoning-parser: ergo
+        # Throughput runs replace block rejection with the golden acceptance length (#5344).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        disable-uvicorn-access-log: true
+      env:
+        VLLM_USE_RUST_FRONTEND: '1'
+        VLLM_ROCM_USE_AITER: '1'
+        # Native BF16 inputs / FP32 accumulation (no INT4 QuickReduce).
+        VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+        VLLM_ROCM_ERGO_FUSED_AR_NORM: '1'
+        VLLM_ROCM_ERGO_OVERLAP_SHARED_AR: '1'
+        VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM: '1'
+        VLLM_ERGO_MONO_MAX_ROWS: '16'
+        HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
+        VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+        PYTHONUNBUFFERED: '1'
+  benchmark:
+    env:
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'vllm:'
+
+override_tp8_c1:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        monokernel: true
+  benchmark:
+    env:
+      CONC: '1'
+
+override_tp8_c4:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        monokernel: true
+  benchmark:
+    env:
+      CONC: '4'
+
+override_tp8_c8:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        monokernel: true
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp4_c6:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 16
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '6'
+
+override_tp4_c8:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 16
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp4_c10:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 20
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '10'
+
+override_tp4_c12:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 24
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 96
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '12'
+
+override_tp4_c14:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 28
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '14'
+
+override_tp8_c32:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 64
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '32'
+
+override_tp8_c64:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 128
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '64'
+
+# amd_kernels Ergo routes and the mono decode kernel at concurrency 1-72, building on InferenceX #5737
+# (vllm-project/vllm#74613, #74744, #75090, #74677, #75381) with Round 15 akstack + v3.1 draft-KV + TPX:
+# - amd-kernels #50 (merged f52494c, sorted GEMMs 257-448 rows), #51 (merged), #54 (merged, 32K boundary norm),
+#   #56 (moe_router sort=False + 448-row decode launch + qkv/wo 257-512 tiles), #57 (strided q verify_fp8kv),
+#   #59 (1-WG sort);
+# - vLLM #75261, #75274, #75135 (FP32 sharded DSpark Markov route under batch-sharded sampling), and
+#   #72024 (--draft-kv-pool separate drafter KV pool eliminating target 64-token page padding at c40-c72);
+# - monokernel_tp_experts:true at c1-c16 (18.0M KV pool vs 1.8M-11.5M 1-hr computed tokens, zero evictions),
+#   ergo_ffn_packed_weights:true at c1-c48, and K=6 + --draft-kv-pool at c40-c72 (M <= 448 through s64).
+override_tp8_amdk_c1:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 96
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"monokernel_tp_experts":true,"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_ffn_packed_weights":true}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '1'
+
+override_tp8_amdk_c4:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"monokernel_tp_experts":true,"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_ffn_packed_weights":true}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '4'
+
+override_tp8_amdk_c8:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 32
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"monokernel_tp_experts":true,"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_ffn_packed_weights":true}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp8_amdk_c16:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 24
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 64
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"monokernel_tp_experts":true,"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_ffn_packed_weights":true}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '16'
+
+override_tp8_amdk_c32:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 24
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_ffn_packed_weights":true}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '32'
+
+override_tp8_amdk_c40:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 32
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 9.0
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_ffn_packed_weights":true}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '40'
+
+override_tp8_amdk_c48:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 40
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 22
+        monokernel: true
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 7.8
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_ffn_packed_weights":true}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '48'
+
+override_tp8_amdk_c56:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 48
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 22
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 6.0
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '56'
+
+override_tp8_amdk_c64:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 56
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 22
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 5.3
+        additional-config: '{"ulysses_prefill":"full"}'
+        # K=6 (from base) keeps verify batch <= 392 tokens (inside amd-kernels#50/#56/#59 fast tiers);
+        # separate drafter KV pool + non-replicated vocab yields 29.11M dedicated target KV tokens.
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '64'
+
+override_tp8_amdk_c72:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 64
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 32
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 4.5
+        additional-config: '{"ulysses_prefill":"full"}'
+        # K=6 at s64 hits M=448 exact ceiling of amd-kernels#50/#56/#59; MBT=32768 hits amd-kernels#54 32K norm.
+        kernel-config: '{"amd_kernels":{"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false}}'
+      env:
+        VLLM_RESIDUAL_SP_MIN_TOKENS: '2048'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+  benchmark:
+    env:
+      CONC: '72'
