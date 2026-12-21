@@ -2,11 +2,49 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
+## Official `3600s` AgentX vs Best InferenceX MI355X (`#50185133846`), B300 (`#48714534532`) & GB300 NVL72 (`#49339952378` + `#49421931868`) — MI355X Round 16 (Phase 1 + Phase 2, 2026-12-21)
+
+![Pareto, Total Throughput per Chip — MI355X Round 16 vs Best InferenceX MI355X, B300 & GB300](pareto_mi355x_vs_b300_compliant.png)
+
+![Pareto, Total Tokens per $1 TCO — MI355X Round 16 vs Best InferenceX MI355X, B300 & GB300](pareto_mi355x_vs_b300_tco_compliant.png)
+
+![Progression — MI355X Initial CI -> PR #5737 CI -> Round 15 -> Round 16](pareto_mi355x_progression_r16.png)
+
+**Round 16 (Phase 1 + Phase 2)** upgrades the merged InferenceX `#5737` base (`vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d`, including `vLLM #75381` FP32 sequence-parallel reduce-scatter) with **`inferact/amd-kernels@20e909d6f1`** (`#49, #50, #51, #54, #56, #57, #60, #61, #62, #64, #65`) + 10 pure-Python vLLM patches (`#72024`, `#75261`, `#75274`, `#75135`, `#75670` FP32 `ergo_lm_head`, `#75359` DSpark fused QK-norm+RoPE, `#74703` `pdraft`, `#74921`, `#75278` `ergo_relu2_row_skip`, **plus our new 4-line breakthrough `vllm_relu2_fep_w2rows.patch`**):
+- **Breakthrough — `vllm_relu2_fep_w2rows.patch` (composing `ergo_relu2_row_skip` with `ergo_fused_ep_prefill`):** Upstream `vLLM #75278` disabled `ergo_fused_ep_prefill` whenever `ergo_relu2_row_skip` was enabled because `w2` uses row-major layout (`w2_rows=True`), even though `amd-kernels #49` (`DISPATCH_W2R`) already compiled bit-identical `w2_rows=True` support into `fused_ep_prefill`. Wiring `w2_rows=True` into `AkrFusedEp.prepare()` unlocks **`+9.4%` to `+13.3%` FR90** at `c16–c48` and **`+4.3%` FR90 / `+2.5%` tput** at `c64` simultaneously!
+- **Low-conc `pdraft` (`#74703`) + `ak#61` + FP32 `ergo_lm_head` (`#75670`):** pushes official `3600s` **`c1` to `FR90 = 599.95` (`ITL90 = 602.46`, `tot/g = 3,866.8`)** — **surpassing GB300 NVL72 vLLM (`#49339952378`: `577.27`, `3,847.1`) on every metric**, `+19.5%` over InferenceX CI MI355X (`#50185133846`: `502.23`), and `+104.4%` (>2×) over B300 (`293.52`).
+- **New Single-Node MI355X Peak (`c80`, HBM + `--draft-kv-pool`, safe `MBT=16384`):** **`48,969.7 tok/s/GPU`** (`out/g = 397.2`, **`FR90 = 51.99`**, `ITL90 = 55.23`, `KV = 95.68%`, `0` errors, `0` preemptions) — **`116.8%` of B300 `c64` throughput while STILL faster on interactivity (`101.1%` FR90, `105.2%` ITL90)**, delivering **`117.53M tok/$` TCO** (**`+22.8%` above GB300 NVL72's all-time best SGLang+vLLM peak `95.72M tok/$`**, **`+75.9%` above B300 `66.81M tok/$`**).
+- **Phase 2 Host DDR5 KV Offload Audit (`3.0 TiB` DDR5, `amdgpu` TTM GTT ceiling `1,511.68 GiB`):**
+  - Inclusive `OffloadingConnector` (`--kv-offloading-backend native`, `1,024 GiB` safe cap) is mathematically inferior on MI355X because `1,024 GiB` inclusive L2 < `1,281.5 GiB` GPU HBM L1 (`0.00–0.15%` HostDDR5 hits in `900s` screening).
+  - Exclusive **`SimpleCPUOffloadConnector (lazy_offload=true, 1,200 GiB)`** (`1.28 TiB` HBM + `1.20 TiB` DDR5 = `2.48 TiB` non-overlapping capacity, safe `311 GiB` below TTM GTT) passed `900s` screening (`c80`: `38.2K`, `3.38M` DDR5 tokens restored; `c96`: `37.0K`, `6.39M` DDR5 tokens restored, peaking at `87.3%` external hit rate) and `400q` GSM8K (`97.75%`), **outperforming inclusive `OffloadingConnector` by `+7.7%` to `+16.7%` tput and `+25.7%` to `+33.9%` FR90**.
+  - However, in full `3600s` runs, both `c80-offload` (`t=1060s`) and `c96-offload` (`t=1297s`) hit an identical upstream EngineCore freeze (`300s` watchdog abort) right when a `510`-block H2D load overlapped with an in-flight D2H store (`used_blocks - pending_store_blocks = 511.0`). Even prior to the freeze (`t=17m`), pure-HBM `c80` with `--draft-kv-pool` (`29.11M` HBM tokens, `95.68%` full-hour KV hit vs `96.4%` theoretical ceiling) outperformed `c80-offload` because `--draft-kv-pool` currently does not compose with `SimpleCPUOffloadConnector` (`NotImplementedError`), forcing ~`8M` fewer HBM L1 tokens when offload is enabled. Adding `--draft-kv-pool` support + fixing the concurrent D2H/H2D freeze in `SimpleCPUOffloadConnector` is the clear next Phase 2 upstream target.
+
+### Full 11-Point Official `3600s` Round 16 Super-Pareto (`vultr-mi355x-6`, 100% Amazon Ergo Precision Policy Compliant)
+
+| Conc | Recipe (`TP8+EP8`, `VLLM_RESIDUAL_SP_MIN_TOKENS=2048`, `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=300`) | Total tok/s/GPU (vs `#5737` / B300) | Total Tok / `$1` TCO (`$1.50/hr`) | Output tok/s/GPU | Full-Resp P90 `FR90` (vs `#5737` / B300) | `ITL90` | TTFT p50 / p90 (s) | KV Hit | OK / Err / Pre |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`c1`** | `K=6, s16, MBT=8K, psi=96, mono, TPX, pdraft, FP32 lm_head` | **3,866.8** (`+8.7%` / `+47.3%`) | **9.28M** (`2.22×` B300, `1.54×` GB300) | 23.2 | **599.95** (`+19.5%` / `+104.4%`, `> GB300 vLLM`) | 602.46 | 0.17 / 0.48 | 98.25% | 335 / 0 / 0 |
+| **`c4`** | `K=6, s16, MBT=8K, psi=24, mono, TPX, pdraft, FP32 lm_head` | **5,054.1** (`+9.7%` / `+23.0%`) | **12.13M** (`1.85×` B300, `> GB300 4G c1`) | 34.0 | **441.21** (`+11.5%` / `+65.0%`) | 448.22 | 0.13 / 0.34 | 97.40% | 745 / 0 / 0 |
+| **`c8`** | `K=6, s16, MBT=8K, psi=32, mono, TPX, pdraft, FP32 lm_head` | **8,191.6** (`+4.6%` / `+12.4%`) | **19.66M** (`1.69×` B300, `> GB300 c14`) | 57.2 | **342.28** (`+10.9%` / `+54.5%`) | 350.88 | 0.19 / 0.44 | 97.49% | 1,431 / 0 / 0 |
+| **`c16`** | `K=8, s16, MBT=8K, psi=32, rskip + fep w2_rows, packed` | **14,477.2** (`+1.7%` / `+6.3%`) | **34.75M** (`1.60×` B300) | 92.4 | **272.58** (`+11.1%` / `+56.8%`) | 284.51 | 0.29 / 0.78 | 97.21% | 2,683 / 0 / 0 |
+| **`c32`** | `K=8, s24, MBT=8K, psi=24, BSS, rskip + fep w2_rows, packed` | **29,807.3** (`+3.2%` / `+7.9%`) | **71.54M** (`1.63×` B300, `> GB300 c160`) | 171.7 | **159.37** (`+11.9%` / `+44.2%`) | 169.98 | 0.36 / 1.09 | 97.39% | 4,765 / 0 / 0 |
+| **`c40`** | `K=6, s32, MBT=8K, psi=24, BSS, draft_kv(9.0), rskip+fep w2r` | **34,419.7** (`+3.7%` R15) | **82.61M** (`+28.2%` vs GB300 c160) | 220.3 | **154.83** (`+13.3%` R15) | 162.03 | 0.40 / 1.10 | 97.35% | 5,792 / 0 / 0 |
+| **`c48`** | `K=6, s40, MBT=16K, psi=22, BSS, draft_kv(7.8), rskip+fep packed` | **40,062.3** (`+3.6%` R15) | **96.15M** (`> GB300 peak 95.7M`) | 262.0 | **117.77** (`+9.5%` R15) | 123.31 | 0.45 / 1.22 | 97.14% | 7,346 / 0 / 0 |
+| **`c56`** | `K=6, s48, MBT=16K, psi=22, BSS, draft_kv(6.0), rskip+fep w2r` | **43,174.5** (`> B300 peak`) | **103.62M** (`+21.3%` vs GB300 c320) | 306.3 | **99.27** (`+6.7%` R15, `1.93×` B300 c64) | 105.14 | 0.56 / 1.36 | 96.81% | 8,646 / 0 / 0 |
+| **`c64`** | `K=6, s56, MBT=16K, psi=22, BSS, draft_kv(5.3), rskip+fep w2r` | **47,229.7** (`+7.0%` / **`+12.6%`**) | **113.35M** (`1.70×` B300, **`+20.2%` GB300 c384**) | 341.7 | **72.59** (**`+20.2%`** / **`+41.1%`**) | 76.47 | 0.73 / 1.81 | 96.44% | 10,039 / 0 / 0 |
+| **`c72`** | `K=6, s64, MBT=16K, psi=28, BSS, draft_kv(4.5), rskip+fep w2r` | **47,826.0** (`+2.5%` R15 / `+14.0%` B300) | **114.78M** (`1.72×` B300, **`1.20×` GB300**) | 372.9 | **61.54** (`+3.6%` R15, `+19.6%` B300 c64) | 64.76 | 1.05 / 2.77 | 96.04% | 10,666 / 0 / 0 |
+| **`c80`** | `K=6, s64, MBT=16K, psi=28, BSS, draft_kv(4.5), rskip+fep w2r` | **48,969.7** (*NEW PEAK*; **`+16.8%`** B300) | **117.53M** (**`1.76×` B300**, **`+22.8%` GB300**) | **397.2** | **51.99** (`101.1%` B300 c64) | 55.23 | 1.22 / 3.47 | 95.68% | 11,255 / 0 / 0 |
+
+*63,703 completed requests across all 11 official `3600s` points with **`0` errors** and **`0` preemptions**.*
+
+- **Real DSpark Block-Rejection GSM8K Accuracy Gates (3/3 PASS, `0` truncated):**
+  - Full `1,319q` (`rskip + fep w2_rows=True + FP32 lm_head + draft-kv-pool + BSS`): **`1,278 / 1,319 = 96.89%`** (`truncated=0`, `AL = 4.62–4.73`)
+  - `400q` (`c1 pdraft + monokernel TPX + FP32 lm_head`): **`388 / 400 = 97.00%`** (`truncated=0`, `AL = 4.66–4.72`)
+  - `400q` (Phase 2 `SimpleCPUOffloadConnector lazy_offload=true 1,200 GiB + rskip + fep w2_rows=True`): **`391 / 400 = 97.75%`** (`truncated=0`, `AL = 4.69–4.71`)
+- **Release image:** `docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221` (local `5eb342a03c92`, staged on `vultr-mi355x-6` pending `podman login` OCI push).
+- **Raw sanitized summary & CSV:** [`agentx/results/round16-p1p2-official-3600s/summary.json`](results/round16-p1p2-official-3600s/summary.json), [`agentx/pareto_mi355x_vs_b300_official_3600s.csv`](pareto_mi355x_vs_b300_official_3600s.csv).
+
 ## Official `3600s` AgentX vs Official B300 (`#48714534532`) & GB300 NVL72 (`#49339952378`) — MI355X Round 15 (`akstack + v3.1 draft-KV + TPX`, 2026-12-19)
-
-![Pareto, Total Throughput per Chip — MI355X Round 15 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_compliant.png)
-
-![Pareto, Total Tokens per $1 TCO — MI355X Round 15 vs Official B300 & GB300 NVL72](pareto_mi355x_vs_b300_tco_compliant.png)
 
 **Round 15 (`akstack + v3.1 + TPX`)** combines Round 14's `akstack + TPX` overlay on top of the merged InferenceX `#5737` production base (`vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d`, including `vLLM #75381` FP32 sequence-parallel reduce-scatter) with the **`vLLM #72024` separate drafter KV pool (`--draft-kv-pool`)** + **`K=6` high-concurrency tuning (`c40–c72`)** (`docker.io/aigmkt/ergo-vllm-261211:akstack-v31-20261219@sha256:7449c30bac18a1db1c0b4408f89dcf2a8abc3fb5f141726ee10270961ecb04c8`, OCI audited `43/43` zstd layers, `0` mismatches):
 - **Why `akstack` + `v3.1` (`K=6` + `--draft-kv-pool`) multiply gains:**
