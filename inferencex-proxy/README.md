@@ -7,6 +7,7 @@
 ![MI355X Optimization Progression — Initial CI -> #5737 CI -> Round 15 -> Round 16](pareto_mi355x_new_vs_50185133846.png)
 
 Drop-in proxy submission package updating merged **`SemiAnalysisAI/InferenceX#5737`** (CI `#50185133846`) with **MI355X Round 16 (Phase 1 + Phase 2)**:
+- **Published OCI image (verified):** `docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221@sha256:6aea61d4395dd04839cc32b04db7122a1d51721a9a6673b414f68e32c0e1c1f3` (also `:latest`; live Docker Hub registry API audited **`40/40` `tar+zstd` layers, `0` magic-byte mismatches**, Enroot/Pyxis `vllm#73556` clean).
 - **Base image:** `vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d` (preserves `vllm#75381` FP32 sequence-parallel reduce-scatter and 100% Amazon Ergo Precision Policy compliance).
 - **`Inferact/amd-kernels@20e909d6f1`:** `#49` (`DISPATCH_W2R` row-major `w2` fused-EP prefill), `#50`, `#51`, `#54`, `#56`, `#57`, `#60`, `#61`, `#62`, `#64`, `#65`.
 - **10 pure-Python vLLM patches (`patches/`):** `#72024` (`--draft-kv-pool`), `#75261`, `#75274`, `#75135`, `#75670` (FP32 `ergo_lm_head`), `#75359` (DSpark fused QK-norm+RoPE), `#74703` (`pdraft`), `#74921`, `#75278` (`ergo_relu2_row_skip`), **plus our new 4-line `vllm_relu2_fep_w2rows.patch`** wiring `w2_rows=True` into `AkrFusedEp.prepare()` so `ergo_relu2_row_skip` composes cleanly with `ergo_fused_ep_prefill`!
