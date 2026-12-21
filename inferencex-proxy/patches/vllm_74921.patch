@@ -1,0 +1,1658 @@
+diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
+index cafe4637007b..35724016f225 100644
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -504,6 +504,18 @@ class KernelConfig:
+     sliced copy of the routed experts on every rank, taken from the KV cache:
+     their size divided by the TP size, about 67 GiB a GPU for Ergo at TP8."""
+ 
++    ring_expert_copies: int = Field(default=0, ge=0)
++    """Ergo on ROCm with expert parallelism (TP8): every rank also holds copies
++    of up to this many routed experts of the previous rank's block (H), and each
++    step runs a picked expert with a copy on whichever holder evens out the
++    ranks' expert work (a ring placement; the paths that support it, at
++    present `monokernel` and the amd_kernels `moe_experts` route). Below the
++    block size (32) the copied experts follow the traffic (re-chosen every
++    1000 steps); at 32 they are the whole block.
++    Memory against speed: the copies take H + 1 slots (32 at H >= 31), each
++    one expert of every MoE layer, from the KV cache. Not with
++    `amd_kernels.ergo_fused_ep_prefill`. 0: off."""
++
+     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
+     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
+     `AmdKernelsConfig`."""
+diff --git a/vllm/distributed/pp_transport/rocm_sdma.py b/vllm/distributed/pp_transport/rocm_sdma.py
+index d5d359bcd872..9615e58c66b3 100644
+--- a/vllm/distributed/pp_transport/rocm_sdma.py
++++ b/vllm/distributed/pp_transport/rocm_sdma.py
+@@ -178,7 +178,8 @@ def copy(
+     ) -> None:
+         """Queue a copy on `engine` that starts once every signal in `deps` is
+         0 and decrements `done` when it finishes."""
+-        dep_array = (_Signal * len(deps))(*deps)
++        # ROCr refuses a dependency array with no dependencies
++        dep_array = (_Signal * len(deps))(*deps) if deps else None
+         if self.lib.hsa_amd_memory_async_copy_on_engine(
+             dst,
+             dst_agent,
+diff --git a/vllm/models/ergo/amd/model.py b/vllm/models/ergo/amd/model.py
+index 1f87194bc724..a5c2ffb1a9a1 100644
+--- a/vllm/models/ergo/amd/model.py
++++ b/vllm/models/ergo/amd/model.py
+@@ -54,6 +54,7 @@
+ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
+ from .norm import ErgoResidual
+ from .ops.norm import AllReduceBoundary, residual_norm
++from .ring_policy import ring_refusals
+ 
+ logger = init_logger(__name__)
+ 
+@@ -223,6 +224,12 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         )
+         # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
+         self.mono = None
++        # `KernelConfig.ring_expert_copies`: one pool for the monokernel and the
++        # moe_experts route, built after loading; its step counter
++        self.ring_copies = vllm_config.kernel_config.ring_expert_copies
++        self.use_mono = vllm_config.kernel_config.monokernel
++        self.ring = None
++        self.ring_step: torch.Tensor | None = None
+         parallel_config = vllm_config.parallel_config
+         self.num_ubatches = (
+             parallel_config.num_ubatches if parallel_config.enable_dbo else 1
+@@ -255,6 +262,46 @@ def process_weights_after_loading(self) -> None:
+         self._prepare_boundaries()
+         if self.use_vocab_table:
+             self._prepare_vocab_table()
++        if self.ring_copies and self.ring is None:
++            self._prepare_ring()
++
++    def _prepare_ring(self) -> None:
++        """The ring placement of every MoE layer's routed experts (host side
++        `mono.ring.RingPool`), when a path runs it: the monokernel, or the
++        moe_experts route with an amd_kernels that has it."""
++        from .mono.ring import RingPool
++
++        moes = {
++            i: layer.feed_forward
++            for i, layer in enumerate(self.layers)
++            if isinstance(layer.feed_forward, ErgoMoE)
++        }
++        if not self.use_mono and not any(
++            m.akr_experts is not None and m.akr_experts.ring_supported()
++            for m in moes.values()
++        ):
++            logger.warning(
++                "ring_expert_copies: no path here runs the ring placement (it "
++                "needs --monokernel or the amd_kernels moe_experts route with "
++                "ring support); the copies are not made"
++            )
++            return
++        tensors = {i: m.routed_expert_tensors() for i, m in moes.items()}
++        device = self.norm.weight.device
++        self.ring = RingPool(tensors, get_tp_group(), self.ring_copies, device)
++        self.ring_step = torch.zeros(1, dtype=torch.int32, device=device)
++        for i, m in moes.items():
++            m.expert_storage_moved()
++            m.attach_ring(self.ring, i)
++        routed = sum(
++            m.akr_experts is not None and m.akr_experts.ring is not None
++            for m in moes.values()
++        )
++        logger.info(
++            "Ergo ring placement: %d copies a block, %d MoE layers, %d of them "
++            "on the moe_experts route",
++            self.ring_copies, len(moes), routed,
++        )  # fmt: skip
+ 
+     def _prepare_boundaries(self) -> None:
+         layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]
+@@ -398,6 +445,12 @@ def _staging(
+     def validate_weight_reload(self) -> None:
+         """Refuses a reload before any weight is written (`reload_weights`
+         resets the layers before it calls `load_weights`)."""
++        if self.ring is not None:
++            # an update rewrites the own experts, not the next rank's copies
++            raise NotImplementedError(
++                "Ergo ring_expert_copies keeps copies of the previous rank's "
++                "experts; reloading or updating weights is not supported."
++            )
+         if self.mono is not None:
+             # built after the first load (`ErgoMonoModelState`)
+             raise NotImplementedError(
+@@ -415,6 +468,11 @@ def forward(
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+         num_tokens = positions.shape[-1]
++        if self.ring is not None:
++            # a new step: the table half every path reads in it
++            assert self.ring_step is not None
++            self.ring_step.add_(1)
++            self.ring.set_phase(self.ring_step)
+         if inputs_embeds is None and self.vocab_table is not None:
+             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
+                 vocab_embed_rmsnorm,
+@@ -522,6 +580,8 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+ 
+             if reasons := config_refusals(vllm_config):
+                 raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
++        if not self.use_mono and (reasons := ring_refusals(vllm_config)):
++            raise ValueError("Ergo: " + "; ".join(reasons))
+         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+         if self.use_mono:
+             from .mono.runtime import expert_refusals
+diff --git a/vllm/models/ergo/amd/moe.py b/vllm/models/ergo/amd/moe.py
+index 8ae53cedc2fa..ceeec6cd686e 100644
+--- a/vllm/models/ergo/amd/moe.py
++++ b/vllm/models/ergo/amd/moe.py
+@@ -501,6 +501,43 @@ def process_weights_after_loading(self) -> None:
+         experts.post_gemm2_hook = self._finalize_routes
+         self._prepare_amd_kernels(experts)
+ 
++    def routed_expert_tensors(self) -> dict[str, torch.Tensor]:
++        """The routed experts' tensors as the kernels read them, each indexed by
++        this rank's experts (what the ring placement extends with copy slots)."""
++        routed = self.experts.routed_experts
++        qc = routed.quant_method.moe_kernel.fused_experts.quant_config
++        return {
++            "w13": routed.w13_weight,
++            "w13s": qc.w1_scale,
++            "w2": routed.w2_weight,
++            "w2s": qc.w2_scale,
++            "enorm": routed.expert_output_norm_scale,
++        }
++
++    def expert_storage_moved(self) -> None:
++        """The routed experts' tensors now view new storage (the ring
++        placement): rebuild the experts route's views of them."""
++        if self.akr_experts is not None:
++            quant_method = self.experts.routed_experts.quant_method
++            experts = quant_method.moe_kernel.fused_experts
++            self.akr_experts = AkrExperts.prepare(self, experts, None)
++
++    def attach_ring(self, pool, layer: int) -> None:
++        """Run the experts route on `pool`'s ring placement (`mono.ring`), when
++        the amd_kernels experts kernel has it; else the route stays on this
++        rank's own experts."""
++        akr = self.akr_experts
++        if akr is None:
++            return
++        if akr.ring_supported():
++            akr.attach_ring(pool, layer)
++        else:
++            logger.warning_once(
++                "ring_expert_copies: this amd_kernels has no ring placement in "
++                "its experts kernel (or another table layout); the moe_experts "
++                "route runs the rank's own experts"
++            )
++
+     def _prepare_amd_kernels(self, experts) -> None:
+         if self.tp_experts or self.is_sequence_parallel:
+             return
+diff --git a/vllm/models/ergo/amd/mono/layer.py b/vllm/models/ergo/amd/mono/layer.py
+index a10152218249..11594e3f53ef 100644
+--- a/vllm/models/ergo/amd/mono/layer.py
++++ b/vllm/models/ergo/amd/mono/layer.py
+@@ -52,6 +52,7 @@
+ from vllm.models.ergo.amd.mono.stages import experts as E
+ from vllm.models.ergo.amd.mono.stages import front as F
+ from vllm.models.ergo.amd.mono.stages import gemv
++from vllm.models.ergo.amd.mono.stages import ring as RG
+ from vllm.models.ergo.amd.mono.stages import route as R
+ from vllm.models.ergo.amd.mono.stages import shared as SH
+ from vllm.models.ergo.amd.mono.stages import tpx as TX
+@@ -82,12 +83,16 @@ class LayerBuild(msgspec.Struct, frozen=True):
+     # w_o / w_qkv hold `gemv.pack_weight`'s layout, not row-major
+     wo_packed: bool = False
+     wqkv_packed: bool = False
++    # the ring placement (`stages.ring`): w13 / w13s / w2 / w2s / enorm hold
++    # this many copy slots past the rank's own experts (0: EP only)
++    ring: int = 0
+ 
+ 
+ ABI = (
+     "core",
+     "residual",
+     "w_o",
++    "w_o_next",
+     "post_attn_w",
+     "attn_bc",
+     "attn_rc",
+@@ -124,6 +129,7 @@ class LayerBuild(msgspec.Struct, frozen=True):
+     "peers",
+     "rank",
+     "epoch",
++    "ring_tables",
+     "layer",
+     "front",
+     "rope",
+@@ -168,6 +174,8 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
+         ("hs", s * si * 2),
+         ("inter", picks * L.INTER),
+         ("inters", picks * E.INTERS_WORDS * 4),
++        # a word a CTA that `touch_next_wo`'s loads feed (never written in practice)
++        ("wsink", BLOCKS * 8),
+     ):
+         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
+     # the ready flags, `common.copies` copies each
+@@ -180,7 +188,7 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
+ MAILBOXES = (
+     "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
+ )  # fmt: skip
+-BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
++BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters", "wsink")
+ 
+ 
+ def scratch_bytes(layout: dict) -> int:
+@@ -238,13 +246,33 @@ def arm_peer_regions(peer) -> None:
+     peer.bytes[guard.FLAG_BYTES :].fill_(255)
+ 
+ 
+-def _peers(peers, own, epoch, tp: int):
++class _LazyPeers(dict):
++    """`_peers` whose region addresses are derived at each use from the rank
++    bases, so only the bases and the parity half stay live across the
++    launch."""
++
++    def __init__(self, bases, own, ph, play, offs):
++        super().__init__(par_half=ph, offs=offs)
++        self._bases, self._own, self._ph, self._play = bases, own, ph, play
++
++    def __missing__(self, key):
++        if key.endswith("_own"):
++            r = key[: -len("_own")]
++            return shift(preg(self._own, self._play[r][0], r), self._ph)
++        off = self._play[key][0]
++        return [shift(preg(b, off, key), self._ph) for b in self._bases]
++
++
++def _peers(peers, own, epoch, tp: int, lazy: bool = False):
+     """This step's parity half of the peer regions: every rank's and this
+-    rank's own (`<region>_own`)."""
++    rank's own (`<region>_own`). `lazy`: derived at each use."""
+     play = peer_layout(tp)
+     half = _half_bytes(tp)
+     par = uniform(ld_i32(epoch, 0)) & 1  # signed `% 2` is -1 once it wraps
+     bases = peer_bases(peers, tp)
++    if lazy:
++        offs = {region: play[region][0] for region in TPX_REGIONS}
++        return _LazyPeers(bases, own, fx.Int64(par) * half, play, offs)
+     out = {}
+     for region in PEER_REGIONS + TPX_REGIONS:
+         off = play[region][0]
+@@ -283,7 +311,12 @@ class XqLds:
+     tpx = key.tpx
+     if tpx:
+         L.need(s <= L.TPX_MAX_TOKENS, f"TPX takes <= {L.TPX_MAX_TOKENS} rows")
+-    nexp = L.EXPERTS if tpx else local  # route flag entries
++    ring = key.ring
++    if ring:
++        L.need(not tpx and tp == 8 and ring <= local, "the ring runs EP at TP8")
++    # route flag entries (ring: every expert's, then each tensor row's union
++    # slot, then each of rank r - 1's experts' copy row)
++    nexp = L.EXPERTS if tpx else (L.EXPERTS + 2 * local + ring if ring else local)
+     nslot = TX.slots_max(s) if tpx else local  # union slots
+     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
+ 
+@@ -326,12 +359,14 @@ class Smem:
+     name += "_mxsd" if key.shared_down_mxfp8 else ""
+     name += "_pko" if key.wo_packed else ""
+     name += "_pkq" if key.wqkv_packed else ""
++    name += f"_ring{ring}" if ring else ""
+ 
+     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+     def klayer(
+         core: Int64,
+         residual: Int64,
+         w_o: Int64,
++        w_o_next: Int64,
+         post_attn_w: Int64,
+         attn_bc: Int64,
+         attn_rc: Int64,
+@@ -368,6 +403,7 @@ def klayer(
+         peers: Int64,
+         rank: Int32,
+         epoch: Int64,
++        ring_tables: Int64,
+         layer: Int32,
+         front: Int32,
+         rope: Int32,
+@@ -400,6 +436,9 @@ def klayer(
+                 "core": core_k,
+                 "local": local,
+                 "slots": nslot,
++                "ring": ring,
++                "ring_tables": ring_tables,
++                "layer": layer,
+                 "inter_cm": CM_SYS if tpx else CM_DEV,
+                 "si": si,
+                 "kv_bs": key.kv_block_size,
+@@ -431,7 +470,8 @@ def klayer(
+                     "kof": lds.kof.ptr,
+                     "scan": lds.scan.ptr,
+                 },
+-                "peer": _peers(peers, own, epoch, tp),
++                # the wider builds hold the peer bases only (SGPR pressure)
++                "peer": _peers(peers, own, epoch, tp, lazy=s > 8 and not tpx),
+                 "args": {
+                     "core": core,
+                     "residual": residual,
+@@ -470,6 +510,7 @@ def klayer(
+                     "k_scale": k_scale,
+                     "v_scale": v_scale,
+                     "kv": kv,
++                    "w_o_next": w_o_next,
+                 },
+             }
+             for region in MAILBOXES:
+@@ -514,13 +555,15 @@ def klayer(
+                 B.run_oproj(c, B.o_issue(c))
+             if bid < NRED:
+                 B.stage_attn_boundary(c, bid)
++            if const_expr(ring):
++                c["ring_pre"] = RG.table_loads(c)
+             # ---- the route and routed experts start immediately without
+             # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
+             # shared_up); shared_down runs after run_down / stage_enorm so
+             # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
+             B.wait_x(c)
+             R.local_route(c)
+-            nu = R.load_union(c, tpx)
++            nu = RG.load_union(c) if const_expr(ring) else R.load_union(c, tpx)
+             X = TX if tpx else E
+             w0 = X.run_ug(c, nu)
+             # the shared down's weights (EP: in flight under the last
+@@ -544,6 +587,10 @@ def klayer(
+                 B.stage_ffn_boundary(c, bid)
+                 # OUTF: for the next layer's front and the INTER re-arm
+                 CP.publish(c, "outf", bid)
++            # the next layer's wo into the L2 of the XCDs that stream it first
++            if const_expr(not tpx):  # noqa: SIM102
++                if (front != 0) & (bid >= BLOCKS - B.WO_TOUCH_CTAS):
++                    B.touch_next_wo(c)
+             # ---- the next layer's attention front (`front` != 0)
+             if front != 0:
+                 if (bid >= F.F0) & (bid < F.N0):
+@@ -568,6 +615,7 @@ def launch(
+         core: Int64,
+         residual: Int64,
+         w_o: Int64,
++        w_o_next: Int64,
+         post_attn_w: Int64,
+         attn_bc: Int64,
+         attn_rc: Int64,
+@@ -604,6 +652,7 @@ def launch(
+         peers: Int64,
+         rank: Int32,
+         epoch: Int64,
++        ring_tables: Int64,
+         layer: Int32,
+         front: Int32,
+         rope: Int32,
+@@ -615,6 +664,7 @@ def launch(
+             core,
+             residual,
+             w_o,
++            w_o_next,
+             post_attn_w,
+             attn_bc,
+             attn_rc,
+@@ -651,6 +701,7 @@ def launch(
+             peers,
+             rank,
+             epoch,
++            ring_tables,
+             layer,
+             front,
+             rope,
+@@ -671,6 +722,8 @@ def run_layer(
+     sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
+     next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
+     vals = {n: t.data_ptr() for n, t in tensors.items()}
++    vals.setdefault("ring_tables", epoch.data_ptr())  # unread without the ring
++    vals.setdefault("w_o_next", vals["w_o"])  # read only with a next layer
+     vals |= {
+         "scratch": scratch.data_ptr(),
+         "peers": peers.data_ptr(),
+diff --git a/vllm/models/ergo/amd/mono/ring.py b/vllm/models/ergo/amd/mono/ring.py
+new file mode 100644
+index 000000000000..73a38268b573
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/ring.py
+@@ -0,0 +1,249 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The ring placement's host side (the policy and table layout are
++`ergo.amd.ring_policy`), for any launch path that reads `ring_tables`.
++
++Every rank keeps its routed experts and its copy slots in one allocation, per
++MoE layer and expert tensor `[block + slots, ...]` (the caller's tensors, each
++indexed by expert); they become views of the first `block` rows. A re-plan
++(`install`, collective over the TP ranks):
++1. rank 0 makes the plan (`RingSchedule`) and broadcasts it;
++2. every rank copies the new experts of its own block into rank r + 1's slots
++   on SDMA engines (no CU, no compute queue) and waits for them;
++3. every rank writes the plan into the table half not in force, and all agree
++   on a switch step past every rank's current one (`T_SWITCH`); a graph node
++   before each step's first launch sets the step's half (`set_phase`), so all
++   launches of a step, on every rank, read the same half.
++Re-plans run in a background thread on every rank. It reads the launches' step
++counter from host memory, and every rank enters a re-plan at the same step, so
++an idle server holds no rank in a collective. The first re-plan comes `EVERY`
++steps after load, past vLLM's graph capture."""
++
++from __future__ import annotations
++
++import ctypes
++import threading
++import time
++
++import numpy as np
++import torch
++import torch.distributed as dist
++
++from vllm.logger import init_logger
++
++from .. import ring_policy as RP
++from .common import peer as P
++
++logger = init_logger(__name__)
++_BATCH = 16  # copies queued on the engines at a time
++_MARGIN = 256  # steps from the agreed current step to the switch
++
++
++def _alloc(nbytes: int) -> int:
++    ptr = ctypes.c_void_p()
++    P._check(
++        P.hip_runtime().hipExtMallocWithFlags(ctypes.byref(ptr), nbytes, 0),
++        "hipExtMallocWithFlags",
++    )
++    return int(ptr.value)  # ty: ignore[invalid-argument-type]
++
++
++def _view(ptr: int, nbytes: int, device) -> torch.Tensor:
++    return torch.as_tensor(P._DeviceBytes(ptr, nbytes), device=device)
++
++
++def _pci(device) -> tuple[int, int, int]:
++    p = torch.cuda.get_device_properties(device)
++    return p.pci_domain_id, p.pci_bus_id, p.pci_device_id
++
++
++class RingPool:
++    """One rank's expert tensors with their copy slots, tables and re-plans.
++    `tensors`: {layer: {name: tensor indexed by the rank's experts}}. The
++    launches' step counter goes to `set_phase` once a step, or the caller keeps
++    `mirror` (pinned host int, [0] = the step) current itself."""
++
++    def __init__(
++        self, tensors: dict[int, dict], tp, hot: int, device,
++        mirror: torch.Tensor | None = None,
++    ) -> None:  # fmt: skip
++        from vllm.distributed.pp_transport.rocm_sdma import _ENGINES, _agent, _hsa
++
++        self.rank, self.world = tp.rank_in_group, tp.world_size
++        self.block = RP.EXPERTS // self.world
++        self.sched = RP.RingSchedule(list(tensors), self.world, self.block, hot)
++        self.slots, self.static = self.sched.pool, self.sched.full
++        self.layers, self.device = self.sched.layers, device
++        self.group = dist.new_group(tp.ranks, backend="gloo")
++        n = self.block + self.slots
++        self.names = list(tensors[self.layers[0]])
++        self.bpe = {
++            k: v.nbytes // self.block for k, v in tensors[self.layers[0]].items()
++        }
++        self.off, total = {}, 0
++        for i in self.layers:
++            for k in self.names:
++                self.off[(i, k)] = total
++                total += -(-n * self.bpe[k] // 256) * 256
++        self.base = _alloc(total)
++        region = _view(self.base, total, device)
++        self.ext: dict[int, dict] = {}
++        for i in self.layers:
++            self.ext[i] = {}
++            for k in self.names:
++                own, o, b = tensors[i][k], self.off[(i, k)], self.bpe[k]
++                ext = region[o : o + n * b]
++                ext[: self.block * b].copy_(own.contiguous().view(torch.uint8).view(-1))
++                own.data = ext[: self.block * b].view(own.dtype).view(own.shape)
++                self.ext[i][k] = ext.view(own.dtype)
++        # uncached, so every launch reads the host's latest words
++        nb = RP.T_WORDS * 4
++        self.tables = _view(P._alloc_uncached(nb), nb, device).view(torch.int32)
++        self.tables[RP.T_SLOT : RP.T_COUNT].fill_(-1)
++        torch.accelerator.synchronize()
++        nxt = (self.rank + 1) % self.world
++        peers: list = [None] * self.world
++        dist.all_gather_object(
++            peers, (P._handle(self.base), _pci(device)), group=self.group
++        )
++        self.peer = P._open(peers[nxt][0])
++        self.hsa = _hsa()
++        self.agent, self.peer_agent = _agent(_pci(device)), _agent(peers[nxt][1])
++        free = self.hsa.free_engines(self.peer_agent, self.agent)
++        self.engines = [e for e in _ENGINES if free & e]
++        if not self.engines:
++            raise RuntimeError(f"no free SDMA engine to rank {nxt} ({free:#x})")
++        self.done = self.hsa.signal()
++        self.phase, self.switch, self.moves = 0, 0, 0
++        self.stop = threading.Event()
++        self.thread: threading.Thread | None = None
++        self.stream = torch.cuda.Stream(device)
++        self.own_mirror = mirror is None
++        if mirror is None:
++            mirror = torch.zeros(1, dtype=torch.int32, pin_memory=True)
++        self.mirror = mirror
++        # the first placement, before any step is served
++        self.install(self.sched.first() if self.rank == 0 else None, lambda: 0, 0)
++        if not self.static:
++            self._start()
++
++    def set_phase(self, step: torch.Tensor) -> None:
++        """Graph node before a step's first launch (`step`: the device step
++        counter, [0] = the step): the table half in force for the whole step,
++        and the step to host memory unless the caller keeps `mirror`. The full
++        ring has neither."""
++        if self.static:
++            return
++        if self.own_mirror:
++            self.mirror.copy_(step[:1], non_blocking=True)
++        # one read of the host-written word: the half and the switch step must
++        # come from the same value
++        w = self.tables[RP.T_SWITCH : RP.T_SWITCH + 1].clone()
++        half = w & 1
++        past = step[:1] >= (w >> 1)
++        self.tables[RP.T_PHASE : RP.T_PHASE + 1].copy_(
++            torch.where(past, half, 1 - half)
++        )
++
++    def _write(self, lo: int, words: np.ndarray) -> None:
++        src = torch.from_numpy(np.ascontiguousarray(words, dtype=np.int32))
++        with torch.cuda.stream(self.stream):
++            self.tables[lo : lo + len(words)].copy_(src.pin_memory(), non_blocking=True)
++        self.stream.synchronize()
++
++    def _counts(self) -> dict[int, np.ndarray]:
++        """Collective: each expert's picks so far, the ranks' runs summed."""
++        with torch.cuda.stream(self.stream):
++            c = self.tables[RP.T_COUNT :].to("cpu", non_blocking=True)
++        self.stream.synchronize()
++        c = c.long()
++        dist.all_reduce(c, group=self.group)
++        c = c.numpy().reshape(RP.LAYERS, -1)
++        return {i: c[i] for i in self.layers}
++
++    def install(self, plan: dict | None, step, margin: int) -> None:
++        """Collective: rank 0's plan in force on every rank from a common step
++        `margin` past every rank's current one (`switch`)."""
++        box = [plan]
++        dist.broadcast_object_list(box, src=0, group=self.group)
++        plan = box[0]
++        assert plan is not None
++        r, nb, blk = self.rank, self.world, self.block
++        jobs = [
++            (self.peer + self.off[(i, k)] + (blk + s) * self.bpe[k],
++             self.base + self.off[(i, k)] + e * self.bpe[k], self.bpe[k])
++            for i in self.layers for e, s in plan[i][r][1] for k in self.names
++        ]  # fmt: skip
++        done = self.done
++        for k0 in range(0, len(jobs), _BATCH):
++            batch = jobs[k0 : k0 + _BATCH]
++            self.hsa.store(done, len(batch))
++            for k, (dst, src, n) in enumerate(batch):
++                eng = self.engines[k % len(self.engines)]
++                self.hsa.copy(dst, self.peer_agent, src, self.agent, n, [], done, eng)
++            self.hsa.wait_zero(done)
++        dist.barrier(group=self.group)
++        q = 1 - self.phase
++        if not self.static:
++            masks = np.zeros((RP.LAYERS, nb), np.uint32)
++            slots = np.full((RP.LAYERS, blk), -1, np.int32)
++            for i in self.layers:
++                for b in range(nb):
++                    masks[i, b] = sum(1 << e for e in plan[i][b][0])
++                for e, s in plan[i][(r - 1) % nb][0].items():
++                    slots[i, e] = s
++            self._write(RP.T_MASK + q * RP.LAYERS * nb, masks.view(np.int32).ravel())
++            self._write(RP.T_SLOT + q * RP.LAYERS * blk, slots.ravel())
++        now = torch.tensor([step()], dtype=torch.int64)
++        dist.all_reduce(now, op=dist.ReduceOp.MAX, group=self.group)
++        switch = int(now.item()) + margin
++        if not self.static:
++            # no rank may be at the switch before every rank has its word
++            late = torch.tensor([int(margin > 0 and step() >= switch)])
++            dist.all_reduce(late, op=dist.ReduceOp.MAX, group=self.group)
++            if late.item():
++                raise RuntimeError(f"ring: a rank reached step {switch} first")
++            self._write(RP.T_SWITCH, np.array([switch << 1 | q], np.int32))
++            if not margin:  # before serving: the half for the first step too
++                self._write(RP.T_PHASE, np.array([q], np.int32))
++        self.sched.commit(plan)
++        self.phase, self.switch = q, switch
++        self.moves = sum(len(c) for p in plan.values() for _, c in p)
++        logger.debug("ring: %d experts copied, switch at step %d", self.moves, switch)
++
++    def close(self) -> None:
++        self.stop.set()
++        if self.thread is not None:
++            self.thread.join(timeout=5.0)
++            if self.thread.is_alive():  # in a collective with a peer
++                return
++        dist.destroy_process_group(self.group)
++
++    def _start(self) -> None:
++        def step() -> int:
++            return int(self.mirror[0])
++
++        def run():
++            # every block still bringing in all it may: re-plan sooner
++            full = (self.slots - self.sched.hot) * self.world * len(self.layers)
++            gap, last = RP.EVERY, 0
++            while not self.stop.is_set():
++                if (e := step()) < last + gap or e <= self.switch:
++                    time.sleep(0.5)
++                    continue
++                torch.accelerator.set_device_index(self.device)
++                counts, plan = self._counts(), None
++                if self.rank == 0:
++                    plan = self.sched.replan(counts, step(), RP.WINDOW)
++                self.install(plan, step, _MARGIN)
++                last = self.switch - _MARGIN
++                gap = RP.EVERY // 5 if self.moves >= full else RP.EVERY
++
++        def guarded():
++            try:
++                run()
++            except Exception:
++                logger.exception("Ergo ring: re-plans stopped")
++
++        self.thread = threading.Thread(target=guarded, daemon=True, name="ergo-ring")
++        self.thread.start()
+diff --git a/vllm/models/ergo/amd/mono/runtime.py b/vllm/models/ergo/amd/mono/runtime.py
+index cfe4f0033ecd..f8b37fb3bf2c 100644
+--- a/vllm/models/ergo/amd/mono/runtime.py
++++ b/vllm/models/ergo/amd/mono/runtime.py
+@@ -23,6 +23,7 @@
+ from vllm.distributed import get_tp_group
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.logger import init_logger
++from vllm.models.ergo.amd.ring_policy import pool_slots, ring_refusals
+ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+ 
+ logger = init_logger(__name__)
+@@ -32,6 +33,8 @@
+ MIN_DEADLINE_S = 5.0
+ # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
+ MAX_ROWS = 16
++# the routed-expert tensors the ring copies (`RingPool`)
++RING_TENSORS = ("w13", "w13s", "w2", "w2s", "enorm")
+ FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
+              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
+ 
+@@ -152,6 +155,7 @@ def config_refusals(vllm_config) -> list[str]:
+             "is not tested with a single graph routine (cudagraph_mode=FULL); "
+             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
+         )
++    reasons += ring_refusals(vllm_config)
+     if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
+         # the copy is the routed experts' size over the TP size, as large as the
+         # expert-parallel weights themselves
+@@ -227,8 +231,6 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
+ def _layer_tensors(layer, next_norm) -> dict:
+     """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
+     moe = layer.feed_forward
+-    routed = moe.experts.routed_experts
+-    experts = routed.quant_method.moe_kernel.fused_experts
+     return {
+         "w_o": layer.attention.wo.weight,
+         "post_attn_w": layer.post_attention_norm.weight,
+@@ -239,11 +241,7 @@ def _layer_tensors(layer, next_norm) -> dict:
+         "router_bias": moe.router_bias,
+         "w_su": moe.shared_up_proj.weight,
+         "w_sd": moe.shared_down_proj.weight,
+-        "w13": routed.w13_weight,
+-        "w13s": experts.quant_config.w1_scale,
+-        "w2": routed.w2_weight,
+-        "w2s": experts.quant_config.w2_scale,
+-        "enorm": routed.expert_output_norm_scale,
++        **moe.routed_expert_tensors(),
+         "shared_scale": moe.shared_expert_output_norm.scale,
+         "post_ffn_w": layer.post_ffn_norm.weight,
+         "ffn_bc": layer.post_ffn_residual.branch_coefficient,
+@@ -462,6 +460,9 @@ def __init__(self, model, vllm_config, decode_query_len: int = 1) -> None:
+             if vllm_config.kernel_config.monokernel_tp_experts
+             else set()
+         )
++        # the ring placement (`ergo.amd.ring_policy`) at every width
++        hot = vllm_config.kernel_config.ring_expert_copies
++        ring = pool_slots(hot, L.local(self.tp_size)) if hot else 0
+         self.keys = {
+             s: LayerBuild(
+                 tokens=s,
+@@ -473,6 +474,7 @@ def __init__(self, model, vllm_config, decode_query_len: int = 1) -> None:
+                 shared_down_mxfp8=self.mx[1],
+                 wo_packed=self.packed[0],
+                 wqkv_packed=self.packed[1],
++                ring=ring,
+             )
+             for s in self.widths
+         }
+@@ -503,10 +505,26 @@ def __init__(self, model, vllm_config, decode_query_len: int = 1) -> None:
+                 for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
+                     if m:
+                         t[name] = pack_mxfp8(_bf16_weight(lin))
++        # the next MoE layer's wo, which a launch with a next layer touches
++        for i, t in self.tensors.items():
++            if i + 1 in self.tensors:
++                t["w_o_next"] = self.tensors[i + 1]["w_o"]
+         self.tpx_tensors = {
+             i: _tpx_tensors(t, self.tp_size) if tpx else {}
+             for i, t in self.tensors.items()
+         }
++        # the model's ring pool (`ErgoModel.ring`), which sets each step's half
++        self.ring = model.ring if ring else None
++        if self.ring is not None:
++            for i, t in self.tensors.items():
++                t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
++            logger.info(
++                "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
++                "experts (%d slots), %.1f GiB",
++                hot, ring,
++                sum(v.nbytes * ring // (ring + L.local(self.tp_size))
++                    for d in self.ring.ext.values() for v in d.values()) / 2**30,
++            )  # fmt: skip
+         if tpx:
+             logger.info(
+                 "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
+@@ -637,6 +655,8 @@ def _layer(self, layer, positions, residual, attention_input):
+         return res_out, out
+ 
+     def close(self) -> None:
++        if self.ring is not None:
++            self.ring.close()
+         self.peer.close()
+ 
+ 
+diff --git a/vllm/models/ergo/amd/mono/stages/boundary.py b/vllm/models/ergo/amd/mono/stages/boundary.py
+index 4e8410755793..d2f9d8ae3530 100644
+--- a/vllm/models/ergo/amd/mono/stages/boundary.py
++++ b/vllm/models/ergo/amd/mono/stages/boundary.py
+@@ -23,7 +23,7 @@
+ from flydsl.expr.typing import T
+ 
+ from vllm.models.ergo.amd.mono import layout as L
+-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
++from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
+ from vllm.models.ergo.amd.mono.common import copies as CP
+ from vllm.models.ergo.amd.mono.ops import (
+     CM_DEV,
+@@ -159,6 +159,45 @@ def o_issue(c):
+     return core, [o_loads(c, c["bid"] + 256 * j) for j in range(2)]
+ 
+ 
++# the CTAs that touch the next layer's wo: the highest ones, which poll nothing
++# between their combine and the end of the launch
++WO_TOUCH_CTAS = 32
++LINE = 128  # an L2 line: one dword a line fills it
++
++
++@traced
++def touch_next_wo(c):
++    """Load one dword of every L2 line of the next layer's wo slices that the
++    CTAs on this CTA's XCD (`bid % 8` under round-robin dispatch) stream first
++    in the next launch, so `o_issue` there reads them from L2. The XCD's
++    `WO_TOUCH_CTAS / 8` touchers share its 32 slices; slice cc is wo rows
++    16 (cc + 256 j) .., one contiguous span in the row-major and packed
++    layouts alike."""
++    bid, tid = c["bid"], c["tid"]
++    per_xcd = WO_TOUCH_CTAS // 8
++    each = BLOCKS // 8 // per_xcd
++    k = (bid - (BLOCKS - WO_TOUCH_CTAS)) // 8
++    row_bytes = c["core"] * 2
++    lines = 16 * row_bytes // LINE
++    acc = fx.Int32(0)
++    for i in range_constexpr(each):
++        cc = bid % 8 + 8 * (each * k + i)
++        for j in range_constexpr(2):
++            for q in range_constexpr(-(-lines // THREADS)):
++                at = (
++                    16 * (cc + 256 * j) * row_bytes
++                    + fx.min(tid + THREADS * q, lines - 1) * LINE
++                )
++                acc = acc + ld(c["args"]["w_o_next"], at // 4)
++    # keep the loads: a store that depends on them (to this CTA's sink word)
++    if acc == fx.Int32(0x5EED5EED):
++        ptr = fx.inttoptr(
++            fx.Pointer[fx.Int32, fx.AddressSpace.Global, 4].ir_type,
++            c["wsink"] + fx.Int64(bid) * fx.Int64(8),
++        )
++        fx.generic_store(ptr, acc)
++
++
+ @traced
+ def run_oproj(c, issued):
+     """This CTA's wo tasks on the core rows (`o_issue`'s loads); fused on one
+diff --git a/vllm/models/ergo/amd/mono/stages/experts.py b/vllm/models/ergo/amd/mono/stages/experts.py
+index 5a008f677d0f..defbac796e1d 100644
+--- a/vllm/models/ergo/amd/mono/stages/experts.py
++++ b/vllm/models/ergo/amd/mono/stages/experts.py
+@@ -19,6 +19,8 @@
+ 
+ import flydsl.expr as fx
+ from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import llvm
+ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+ from flydsl.expr.typing import T
+ 
+@@ -33,6 +35,7 @@
+     bf16_round,
+     hw_rsq,
+     lds_addr,
++    lds_barrier,
+     lds_signal,
+     lds_wait_ge,
+     rsrc,
+@@ -44,6 +47,7 @@
+ )
+ from vllm.models.ergo.amd.mono.stages import allreduce as AR
+ from vllm.models.ergo.amd.mono.stages import front as F
++from vllm.models.ergo.amd.mono.stages import ring as RG
+ from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
+ from vllm.models.ergo.amd.mono.stages.route import pick_weight
+ 
+@@ -112,44 +116,65 @@ def _code(word, byte):
+ # ---------------------------------------------------------------- x in LDS
+ @traced
+ def xq_to_lds(c):
+-    """Every token's MXFP8 x (XQ codes, XQS words; device scope) -> LDS."""
+-    s, tid, xl = c["S"], c["tid"], c["xq_lds"]
+-    n4 = s * H // 16
++    """Every token's MXFP8 x (XQ codes, XQS words; device scope) -> LDS by
++    LDS-DMA, nothing waited for (`xq_wait`): wave w copies 1 KB of each
++    token's codes, the first waves the scale words. Issued before the first
++    ug task's weights, the wait leaves those in flight."""
++    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
++    xl = lds_addr(c["xq_lds"])
++    assert H == WAVES * 64 * 16
+     r_x = rsrc(c["xq"], s * H)
+-    for i in range_constexpr((n4 + THREADS - 1) // THREADS):
+-        e = fx.min(tid + THREADS * i, n4 - 1)
+-        t, q = e // (H // 16), e % (H // 16)
+-        v = _ld4(r_x, t * (H // 4) + 4 * q, CM_DEV)
+-        if tid + THREADS * i < n4:
+-            fx.ptr_store(v, xl + (t * XQ_PITCH // 4 + 4 * q))
+-    ns = s * H // 32 // 4
+-    for i in range_constexpr((ns + THREADS - 1) // THREADS):
+-        e = fx.min(tid + THREADS * i, ns - 1)
+-        v = _ld1(rsrc(c["xqs"], s * H // 32), e, CM_DEV)
+-        if tid + THREADS * i < ns:
+-            fx.ptr_store(v, xl + (s * XQ_PITCH // 4 + e))
+-    gpu.barrier()
++    for t in range_constexpr(s):
++        _dma16(r_x, xl + (t * XQ_PITCH + wave * 1024), t * H + wave * 1024 + lane * 16)
++    if tid < s * H // 32 // 16:
++        r_s = rsrc(c["xqs"], s * H // 32)
++        _dma16(r_s, xl + (s * XQ_PITCH + wave * 1024), tid * 16)
++
++
++def _dma16(r, lds_base, voff):
++    """16 B a lane of buffer `r` at byte `voff` -> LDS at the wave-uniform
++    `lds_base` + 16 lane (device scope)."""
++    p = llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), uniform(lds_base).ir_value())
++    rocdl.raw_ptr_buffer_load_lds(
++        r, p, fx.Int32(16), fx.Int32(voff), fx.Int32(0), fx.Int32(0), aux=CM_DEV
++    )
++
++
++def xq_wait(n):
++    """`xq_to_lds`' copies landed in every wave; the newest `n` VMEM ops,
++    issued after them, stay in flight."""
++    rocdl.s_waitcnt(vmcnt=n)
++    lds_barrier()
++
++
++UG_LOADS = UG_STEPS + UG_STEPS // 2  # VMEM ops of one `ug_loads`
+ 
+ 
+ # ---------------------------------------------------------------- ug
+-def _expert(rt, u, local):
+-    """Slot u's local expert, clamped into the rank's experts: a prefetch past
+-    the union (or into an empty one) still reads inside the weights."""
+-    u = fx.min(fx.max(u, 0), local - 1)
+-    return uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + u), 0), local - 1))
++def _nx(c):
++    return RG.nx(c) if c["ring"] else c["local"]
++
++
++def _expert(c, u):
++    """Slot u's row of the rank's expert tensors, clamped into them: a
++    prefetch past the union (or into an empty one) still reads inside the
++    weights."""
++    u = fx.min(fx.max(u, 0), c["local"] - 1)
++    return uniform(fx.min(fx.max(fx.ptr_load(c["rt"]["expert"] + u), 0), _nx(c) - 1))
+ 
+ 
+ def ug_loads(c, task, live=None):
+     """Task `task`'s w1 operands for this wave (row group 2 g + wave % 2, K
+     quarter wave / 2) and its scale words (a word two steps); none read
+     unless `live`."""
+-    lane, wave, a, rt, local = c["lane"], c["wave"], c["args"], c["rt"], c["local"]
++    lane, wave, a = c["lane"], c["wave"], c["args"]
+     u, g = task // UG_GROUPS, task % UG_GROUPS
+-    e = _expert(rt, u, local)
++    e = _expert(c, u)
++    nx = _nx(c)
+     nw = L.w1_expert_bytes()
+     # bounded: a stray offset reads zeros, never past the weights
+     r_w = rsrc(a["w13"] + fx.Int64(e) * nw, nw)
+-    r_s = rsrc(a["w13s"], local * I * (H // 32))
++    r_s = rsrc(a["w13s"], nx * I * (H // 32))
+     rg = 2 * g + wave % 2
+     st0 = (wave // 2) * UG_STEPS
+     tiles = [
+@@ -281,9 +306,11 @@ def run_ug(c, nu):
+     total = nu * UG_GROUPS
+     last = total - 1
+     task = c["bid"]
+-    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
+     if const_expr(c["S"] <= TILE_M):
+         xq_to_lds(c)
++    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
++    if const_expr(c["S"] <= TILE_M):
++        xq_wait(UG_LOADS)
+     half = fx.Int32(0)
+     while task + BLOCKS < total:
+         nxt = ug_loads(c, task + BLOCKS)
+@@ -415,18 +442,12 @@ def down_loads(c, u, live=None):
+ 
+ def down_wloads(c, u, live=None):
+     """`down_loads`' w2 tiles and scale words (they do not wait on INTER)."""
+-    bid, lane, wave, a, rt, local = (
+-        c["bid"],
+-        c["lane"],
+-        c["wave"],
+-        c["args"],
+-        c["rt"],
+-        c["local"],
+-    )
+-    e = _expert(rt, u, local)
++    bid, lane, wave, a = c["bid"], c["lane"], c["wave"], c["args"]
++    e = _expert(c, u)
++    nx = _nx(c)
+     nw = L.w2_expert_bytes()
+     r_w = rsrc(a["w2"] + fx.Int64(e) * nw, nw)
+-    r_s = rsrc(a["w2s"], local * H * (I // 32))
++    r_s = rsrc(a["w2s"], nx * H * (I // 32))
+     st0 = wave * DN_STEPS
+     rg0, rg1 = bid, bid + BLOCKS
+     tiles0 = [
+@@ -643,10 +664,13 @@ def stage_enorm(c):
+     )
+     p = c["bid"]
+     t, k = p // TOPK, p % TOPK
+-    le = (
+-        fx.ptr_load(rt["route"] + (fx.min(t, s - 1) * 2 * TOPK + k)) - c["rank"] * local
+-    )
+-    if (p < s * TOPK) & (le >= 0) & (le < local):
++    e = fx.ptr_load(rt["route"] + (fx.min(t, s - 1) * 2 * TOPK + k))
++    if const_expr(c["ring"]):
++        mine = RG.pick_slot(c, e)[2]
++    else:
++        le = e - c["rank"] * local
++        mine = (le >= 0) & (le < local)
++    if (p < s * TOPK) & mine:
+         v = fx.Float32(0.0)
+         if tid < BLOCKS:
+             v = c["poll"]([(c["ssqe"], p * BLOCKS + tid, 1)])[0][0].bitcast(fx.Float32)
+@@ -685,13 +709,24 @@ def stage_combine(c):
+     rem = tc % half_thr
+     t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+     rgd = bid + BLOCKS * part
+-    r_en = rsrc(a["enorm"], local * H * 4)
++    ring = c["ring"]
++    r_en = rsrc(a["enorm"], _nx(c) * H * 4)
++
++    def local_pick(t, k):
++        """(enorm row, union slot, whether this rank runs pick (t, k))."""
++        e = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k))
++        if const_expr(ring):
++            return RG.pick_slot(c, e)
++        le = e - c["rank"] * local
++        ok = (le >= 0) & (le < local)
++        return le, None, ok
++
+     # every (pick, row) norm scale this thread needs, in flight before the
+     # RSTD poll (out of range, so not read, for another rank's picks)
+     scs = []
+     for k in range_constexpr(TOPK):
+-        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
+-        mine = act & (le >= 0) & (le < local)
++        le, _, ok = local_pick(t, k)
++        mine = act & ok
+         scs.append(
+             [
+                 fx.Float32(
+@@ -710,18 +745,16 @@ def stage_combine(c):
+     # every local pick's rstd -> LDS
+     if tid < s * TOPK:
+         tt, k = tid // TOPK, tid % TOPK
+-        le = fx.ptr_load(rt["route"] + (tt * 2 * TOPK + k)) - c["rank"] * local
+-        if (le >= 0) & (le < local):
++        if local_pick(tt, k)[2]:
+             r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
+             fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
+     gpu.barrier()
+     if act:
+         acc = [fx.Float32(0.0), fx.Float32(0.0)]
+         for k in range_constexpr(TOPK):
+-            le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
+-            loc = (le >= 0) & (le < local)
++            le, u_r, loc = local_pick(t, k)
+             if loc:
+-                u = fx.ptr_load(rt["flag"] + le)
++                u = u_r if const_expr(ring) else fx.ptr_load(rt["flag"] + le)
+                 r = fx.ptr_load(c["rstd_lds"] + (t * TOPK + k))
+                 wt = pick_weight(c, t, k)
+                 yw = fx.ptr_load(
+diff --git a/vllm/models/ergo/amd/mono/stages/ring.py b/vllm/models/ergo/amd/mono/stages/ring.py
+new file mode 100644
+index 000000000000..9142876249bd
+--- /dev/null
++++ b/vllm/models/ergo/amd/mono/stages/ring.py
+@@ -0,0 +1,251 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The ring placement of the routed experts (`LayerBuild.ring`, host side in
++`mono.ring`): rank r holds its own block of experts and copies of up to H
++experts of rank r - 1's block, in `ring` copy slots past its own experts in
++every expert tensor (one layout). Each step, a min-max plan on the picked
++experts' counts per block decides which holder runs each picked expert that
++has a copy, so the busiest rank streams fewer experts. The plan is a function
++of the step's routing and the tables, both the same on every rank, so every
++rank and CTA places every pick on exactly one holder.
++
++With `ring` == the rank's expert count every expert has its copy at its own
++index past the own experts: no tables. Otherwise the host's tables (`ring_tables`,
++laid out in `ring_policy`) give each block's copied experts and their copy slots,
++in two halves: the host fills the half not in force and moves the step at
++which the halves swap (`mono.ring.RingPool.install`); a graph node sets the
++step's half (`T_PHASE`) before the step's first launch."""
++
++import flydsl.expr as fx
++from flydsl._mlir.dialects import llvm
++from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
++from flydsl.expr.typing import T
++
++from vllm.models.ergo.amd.mono import layout as L
++from vllm.models.ergo.amd.mono.base import THREADS
++from vllm.models.ergo.amd.mono.ops import (
++    CM_SYS,
++    atomic_add,
++    ballot,
++    ld,
++    readlane,
++    traced,
++    uniform,
++    wave_incl_scan,
++    wave_max,
++    xred,
++)
++from vllm.models.ergo.amd.ring_policy import LAYERS, T_COUNT, T_MASK, T_PHASE, T_SLOT
++
++E, TOPK = L.EXPERTS, L.TOPK
++# ceil(2^16 / d) for d = 2 .. 8: floor(x M_d / 2^16) = floor(x / d) for the
++# arc sums here (x < 2^13)
++_RCP16 = {d: -(-(1 << 16) // d) for d in range(2, 9)}
++
++
++def static(c) -> bool:
++    """Every expert of rank r - 1 has its copy (H = all): no tables."""
++    return c["ring"] == c["local"]
++
++
++def nx(c) -> int:
++    """Experts a rank's expert tensors hold: its own, then the copy slots."""
++    return c["local"] + c["ring"]
++
++
++def _ctpop64(v):
++    return fx.Int32(
++        fx.Int64(
++            llvm.call_intrinsic(
++                T.i64, "llvm.ctpop.i64", [fx.Int64(v).ir_value()], [], []
++            )
++        )
++    )
++
++
++def _bpermute(src_lane, v):
++    """Lane `src_lane`'s Int32 v (ds_bpermute)."""
++    return fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(src_lane) * 4, fx.Int32(v)))
++
++
++def table_loads(c):
++    """This launch's table words, both halves (the step's half picks one once
++    they are in): issued ahead of the waits before the route, so their
++    uncached latency hides there. None without tables."""
++    if const_expr(static(c)):
++        return None
++    lane, local, nb = c["lane"], c["local"], c["tp"]
++
++    def word(i):
++        return ld(c["ring_tables"], i, fx.Int32, 1, CM_SYS)
++
++    return {
++        "phase": word(T_PHASE),
++        "mask": [
++            word(T_MASK + (q * LAYERS + c["layer"]) * nb + lane % nb) for q in range(2)
++        ],  # fmt: skip
++        "slot": [
++            word(T_SLOT + (q * LAYERS + c["layer"]) * local + lane % local)
++            for q in range(2)
++        ],  # fmt: skip
++    }
++
++
++def _half(c, pair):
++    return (uniform(c["ring_pre"]["phase"]) == 1).select(pair[1], pair[0])
++
++
++@traced
++def plan(c):
++    """The step's placement, in one wave, from the picked-expert flags
++    (`rt["flag"]` 0 / 1 by global expert). Of block b's picked experts with a
++    copy, the `moved[b]` highest-indexed run on rank b + 1, the rest of the
++    block's picks on rank b. `moved` is the smallest flow on the ring whose
++    busiest rank reaches the min-max bound: the smallest T from Tm (the largest
++    of ceil(arc / min(n + 1, ranks)) over every arc of n consecutive blocks,
++    n = ranks: ceil(D / ranks)) whose minimal flow (the largest arc excess over
++    n T, at least 0) fits each block's copied picks; none within 8: nothing
++    moves. Lane l + 8 (n - 1) takes the arc of n blocks ending at block l.
++    Returns (this rank's and block r - 1's picked experts, those with a copy,
++    moved out of the own block, moved in from block r - 1), wave-uniform."""
++    lane, rt, local, rank = c["lane"], c["rt"], c["local"], c["rank"]
++    nb = c["tp"]
++    words = [
++        ballot(fx.ptr_load(rt["flag"] + (lane + 64 * j)) != 0)
++        for j in range_constexpr(E // 64)
++    ]
++
++    def block_mask(b):
++        w = words[0]
++        for j in range_constexpr(1, E // 64):
++            w = ((b // 2) == j).select(words[j], w)
++        return (w >> fx.Int64((b % 2) * local)) & fx.Int64((1 << local) - 1)
++
++    prev = (rank + (nb - 1)) % nb
++    own_m, prev_m = block_mask(rank), block_mask(prev)
++    if const_expr(static(c)):
++        hmask = own_h = prev_h = fx.Int64((1 << local) - 1)
++    else:
++        mw = _half(c, c["ring_pre"]["mask"])
++        hmask = fx.Int64(fx.Uint32(mw))
++        own_h = fx.Int64(fx.Uint32(readlane(mw, rank)))
++        prev_h = fx.Int64(fx.Uint32(readlane(mw, prev)))
++    # lane k < 16: the picked experts of blocks 0 .. k (mod 8), summed
++    bm = block_mask(lane % nb)
++    cap = _ctpop64(bm & hmask)
++    pinc = wave_incl_scan((lane < 2 * nb).select(_ctpop64(bm), fx.Int32(0)), lane)
++    blk, n = lane % nb, lane // nb + 1
++    arc = _bpermute(blk + nb, pinc) - _bpermute(blk + nb - n, pinc)
++    rcp = fx.Int32(_RCP16[nb])
++    for d in range_constexpr(2, nb):
++        rcp = (n + 1 == d).select(fx.Int32(_RCP16[d]), rcp)
++    reach = fx.min(n + 1, nb)
++    tm = wave_max(((arc + reach - 1) * rcp) >> 16)
++    moved = fx.Int32(0)
++    # every expert with a copy: Tm itself fits
++    for t in range_constexpr(0 if static(c) else 7, -1, -1):
++        v = arc - n * (tm + t)
++        for off in range_constexpr(3, 6):
++            v = xred(v, 1 << off, fx.max)
++        v = fx.max(v, fx.Int32(0))
++        ok = ballot(v > cap) == fx.Int64(0)
++        moved = ok.select(v, moved)
++    own_mv, prev_mv = readlane(moved, rank), readlane(moved, prev)
++    return own_m, prev_m, own_m & own_h, prev_m & prev_h, own_mv, prev_mv
++
++
++def exec_slot(c, e):
++    """(row x of the rank's expert tensors, whether this rank holds global
++    expert e): its own block's index, or past the own experts its copy's
++    slot. Whether this rank runs it: `rt["flag"][E + x]` >= 0."""
++    local = c["local"]
++    d = (c["rank"] - e // local + c["tp"]) % c["tp"]
++    if const_expr(static(c)):
++        return fx.min(d * local + e % local, nx(c) - 1), d < 2
++    xs = fx.ptr_load(c["rt"]["flag"] + (E + nx(c) + e % local))
++    x = (d == 1).select(xs, e % local)
++    return fx.min(fx.max(x, 0), nx(c) - 1), (d == 0) | ((d == 1) & (xs >= 0))
++
++
++def pick_slot(c, e):
++    """(tensor row, union slot, whether this rank runs global expert e)."""
++    x, ok = exec_slot(c, e)
++    u = fx.ptr_load(c["rt"]["flag"] + (E + fx.max(x, 0)))
++    return x, u, ok & (u >= 0)
++
++
++@traced
++def load_union(c):
++    """`route.load_union` for the ring: the step's picked experts (`flag[e]`),
++    then in wave 0 the plan and U = the tensor rows this rank runs, own block
++    then copies (one lane an expert of the two blocks): `expert[slot]` = row,
++    `flag[E + row]` = its union slot or -1, |U| -> `scan[0]`; CTA 0 counts the
++    experts this rank runs (`T_COUNT`); then `kof[slot][t]`. The plan keeps every
++    rank's count at or below the busiest block's, so U fits the EP slots."""
++    s, tid, lane, wave, rt, local, sp = (
++        c["S"], c["tid"], c["lane"], c["wave"], c["rt"], c["local"], c["s_pad"],
++    )  # fmt: skip
++    for i in range_constexpr((local * sp + THREADS - 1) // THREADS):
++        j = tid + THREADS * i
++        if j < local * sp:
++            fx.ptr_store(fx.Int32(-1), rt["kof"] + j)
++    if tid < E:
++        fx.ptr_store(fx.Int32(0), rt["flag"] + tid)
++    gpu.barrier()
++    if tid < s * TOPK:
++        e = fx.ptr_load(rt["route"] + ((tid // TOPK) * 2 * TOPK + tid % TOPK))
++        fx.ptr_store(fx.Int32(1), rt["flag"] + e)
++    gpu.barrier()
++    if wave == 0:
++        own_m, prev_m, own_hm, prev_hm, own_mv, prev_mv = plan(c)
++        is_own = lane < local
++        i = lane % local
++        m = is_own.select(own_m, prev_m)
++        hm = is_own.select(own_hm, prev_hm)
++        present = ((m >> fx.Int64(i)) & fx.Int64(1)) != fx.Int64(0)
++        movable = ((hm >> fx.Int64(i)) & fx.Int64(1)) != fx.Int64(0)
++        above = _ctpop64(hm >> fx.Int64(i + 1))  # picked movable experts above i
++        moves = movable & is_own.select(above < own_mv, above < prev_mv)
++        f = (present & is_own.select(~moves, moves)).select(fx.Int32(1), fx.Int32(0))
++        x = lane
++        if const_expr(not static(c)):
++            sl = _half(c, c["ring_pre"]["slot"])
++            xs = (sl >= 0).select(local + sl, fx.Int32(-1))
++            if ~is_own:
++                fx.ptr_store(xs, rt["flag"] + (E + nx(c) + i))
++            x = is_own.select(lane, fx.max(xs, 0))
++            if (c["bid"] == 0) & (f == 1):
++                # the experts this rank runs: summed over the ranks, the picks
++                blk = is_own.select(c["rank"], (c["rank"] + c["tp"] - 1) % c["tp"])
++                cnt = c["ring_tables"] + fx.Int64(4 * (T_COUNT + c["layer"] * E))
++                atomic_add(cnt + fx.Int64(4) * fx.Int64(blk * local + i), 1)
++        incl = wave_incl_scan(f, lane)
++        slot = incl - f
++        us = (f == 1).select(slot, fx.Int32(-1))
++        if const_expr(static(c)):
++            fx.ptr_store(us, rt["flag"] + (E + lane))
++        else:
++            # the copy slots default to -1, then each running copy's union
++            # slot (one wave: its LDS stores land in program order)
++            for j in range_constexpr(-(-c["ring"] // 64)):
++                q = lane + 64 * j
++                if q < c["ring"]:
++                    fx.ptr_store(fx.Int32(-1), rt["flag"] + (E + local + q))
++            if is_own:
++                fx.ptr_store(us, rt["flag"] + (E + lane))
++            if (~is_own) & (f == 1):
++                fx.ptr_store(us, rt["flag"] + (E + x))
++        if f == 1:
++            fx.ptr_store(x, rt["expert"] + fx.min(slot, local - 1))
++        if lane == 63:
++            fx.ptr_store(incl, rt["scan"] + 0)
++    gpu.barrier()
++    if tid < s * TOPK:
++        t, k = tid // TOPK, tid % TOPK
++        e = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k))
++        _, sl, mine = pick_slot(c, e)
++        if mine:
++            fx.ptr_store(fx.Int32(k), rt["kof"] + (fx.min(sl, local - 1) * sp + t))
++    tot = fx.ptr_load(rt["scan"] + 0)
++    gpu.barrier()
++    return uniform(tot)
+diff --git a/vllm/models/ergo/amd/mono/stages/tpx.py b/vllm/models/ergo/amd/mono/stages/tpx.py
+index 2174c9e363be..af307d397b9d 100644
+--- a/vllm/models/ergo/amd/mono/stages/tpx.py
++++ b/vllm/models/ergo/amd/mono/stages/tpx.py
+@@ -220,8 +220,9 @@ def run_ug(c, nu):
+     total = nu * ug_groups(c["tp"])
+     last = total - 1
+     task = c["bid"]
+-    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
+     X.xq_to_lds(c)
++    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
++    X.xq_wait(X.UG_LOADS)
+     half = fx.Int32(0)
+     while task + BLOCKS < total:
+         nxt = ug_loads(c, task + BLOCKS)
+diff --git a/vllm/models/ergo/amd/ops/moe.py b/vllm/models/ergo/amd/ops/moe.py
+index a39ef9939786..51e0ba448d6e 100644
+--- a/vllm/models/ergo/amd/ops/moe.py
++++ b/vllm/models/ergo/amd/ops/moe.py
+@@ -29,6 +29,7 @@
+ path. `amd_kernels` imports are lazy.
+ """
+ 
++import functools
+ import importlib
+ from collections.abc import Callable
+ from typing import Any
+@@ -350,6 +351,18 @@ def contiguous_expert_offset(
+     return first if len(local) == num_local else None
+ 
+ 
++@functools.cache
++def _full_ring_tables(pool) -> torch.Tensor:
++    """The full ring's tables (no host tables): every expert of block r - 1
++    copied, at its own index, in both halves."""
++    from .. import ring_policy as RP
++
++    t = torch.zeros(RP.T_WORDS, dtype=torch.int32, device=pool.device)
++    t[RP.T_MASK : RP.T_SLOT] = -1
++    t[RP.T_SLOT : RP.T_COUNT] = torch.arange(pool.block).repeat(2 * RP.LAYERS)
++    return t
++
++
+ class AkrExperts:
+     """Routes `moe_experts` and `moe_router` of one Ergo MoE layer."""
+ 
+@@ -367,6 +380,51 @@ def __init__(
+         self.offset, self.routing = offset, routing
+         self._serves: dict[tuple, bool] = {}
+         self._routes: dict[int, bool] = {}
++        # the ring placement (`attach_ring`)
++        self.ring: Any = None
++        self.ring_layer = 0
++        self.ring_weights: Any = None
++        self.ring_norm: torch.Tensor | None = None
++        self.ring_tables: torch.Tensor | None = None
++
++    def ring_supported(self) -> bool:
++        """Whether the experts kernel runs the ring placement (`ring_tables`) on
++        `ring_policy`'s table layout."""
++        import importlib
++        import inspect
++        import sys
++
++        from .. import ring_policy as RP
++
++        host = sys.modules[type(self.weights).__module__]
++        if "ring_tables" not in inspect.signature(host.mxfp4_experts).parameters:
++            return False
++        kernel = importlib.import_module(f"{host.__package__}.kernel")
++        layout = ("T_PHASE", "T_MASK", "T_SLOT", "T_COUNT", "T_WORDS")
++        return getattr(kernel, "RING_LAYERS", None) == RP.LAYERS and all(
++            getattr(kernel, n, None) == getattr(RP, n) for n in layout
++        )
++
++    def attach_ring(self, pool: Any, layer: int) -> None:
++        """Run MoE layer `layer`'s experts on the ring placement of `pool`
++        (`mono.ring.RingPool`), whose allocation backs the routed-expert
++        tensors: the rank's experts, then its copy slots."""
++        from amd_kernels.moe import relu2_norm_expert_weights
++
++        assert self.offset == pool.rank * pool.block, (self.offset, pool.rank)
++        ext, n = pool.ext[layer], pool.block + pool.slots
++        w = self.weights
++        self.ring_weights = relu2_norm_expert_weights(
++            ext["w13"].view(torch.uint8).view(n, *w.w1.shape[1:]),
++            ext["w13s"],
++            ext["w2"].view(torch.uint8).view(n, *w.w2.shape[1:]),
++            ext["w2s"],
++            self.top_k,
++            shuffled=True,
++        )
++        self.ring_norm = ext["enorm"].view(n, -1)
++        self.ring, self.ring_layer = pool, layer
++        self.ring_tables = _full_ring_tables(pool) if pool.static else pool.tables
+ 
+     @classmethod
+     def prepare(cls, moe, experts, reason: str | None) -> "AkrExperts | None":
+@@ -490,6 +548,20 @@ def __call__(
+         out = torch.empty(
+             x.shape[0], self.norm_scale.shape[1], dtype=torch.bfloat16, device=x.device
+         )
++        if self.ring is not None:
++            return relu2_norm_experts(
++                x,
++                x_scales,
++                self.ring_weights,
++                topk_weights,
++                topk_ids,
++                self.ring_norm,
++                eps,
++                out=out,
++                expert_offset=self.offset,
++                ring_tables=self.ring_tables,
++                ring_layer=self.ring_layer,
++            )
+         return relu2_norm_experts(
+             x,
+             x_scales,
+diff --git a/vllm/models/ergo/amd/ring_policy.py b/vllm/models/ergo/amd/ring_policy.py
+new file mode 100644
+index 000000000000..fc9420984a35
+--- /dev/null
++++ b/vllm/models/ergo/amd/ring_policy.py
+@@ -0,0 +1,218 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The ring placement of Ergo's routed experts (`KernelConfig.ring_expert_copies`
++= H), independent of the kernels that run it.
++
++With expert parallelism, rank r holds the routed experts of block r. On the
++ring, it also holds copies of up to H experts of block r - 1 (H = the block
++size: all of them). Each step, a picked expert with a copy runs on one of its
++two holders, by a min-max plan over the step's picked experts per block
++(`plan`): the busiest rank streams fewer experts. Every rank computes the plan
++from the same routing, so every pick runs on exactly one holder.
++
++For H below the block size, the copied ("hot") experts follow the traffic:
++every `EVERY` steps the most-picked experts of each block over the last
++`WINDOW` steps replace the least-picked copies, at most as many per block as
++the copy pool has free slots (`SPARE`; `RingSchedule`). The copies in force stay intact
++until all ranks switch to the new set on a common step.
++"""
++
++import numpy as np
++
++EXPERTS = 256  # routed experts
++# `ring_tables` (int32 words, uncached), the launches' view of the placement:
++# the host's (switch step << 1) | the half in force from it; the step's half,
++# set before the step's first launch; per half and layer each block's copied
++# experts (a mask); per half and layer the copy slot of each of rank r - 1's
++# experts (-1: none); `T_COUNT`, per layer and global expert, how many steps this
++# rank ran that expert (each launch path adds one per expert it runs, never the
++# whole step's picks), so the sum over the ranks (`RingPool`, before every
++# re-plan) is each expert's picks. Each kind starts on its own 256 bytes.
++LAYERS = 64
++T_SWITCH = 0
++T_PHASE = 64
++T_MASK = 128
++T_SLOT = T_MASK + 2 * LAYERS * 8
++T_COUNT = T_SLOT + 2 * LAYERS * 32
++T_WORDS = T_COUNT + LAYERS * EXPERTS
++# copy slots past H: a re-plan copies a block's new experts into them while the
++# H in force stay intact
++SPARE = 1
++EVERY = 1000
++WINDOW = 2000
++
++
++def ring_refusals(vllm_config) -> list[str]:
++    """Why `ring_expert_copies` cannot run in this deployment (every reason;
++    none when it is 0). With `--monokernel`, the causes the monokernel refuses
++    itself (no expert parallelism, sleep mode, weight transfer) are left to
++    its own reasons."""
++    kc = vllm_config.kernel_config
++    hot = kc.ring_expert_copies
++    if not hot:
++        return []
++    mono = kc.monokernel
++    pc = vllm_config.parallel_config
++    block = EXPERTS // 8
++    ep = pc.enable_expert_parallel or mono
++    reasons = []
++    if pc.tensor_parallel_size != 8 or not ep or hot > block:
++        reasons.append(
++            "ring_expert_copies needs TP8 with expert parallelism (at most "
++            f"{block} copies a block)"
++        )
++    if mono and kc.monokernel_tp_experts:
++        reasons.append(
++            "ring_expert_copies and monokernel_tp_experts exclude each other"
++        )
++    akr = kc.amd_kernels
++    if akr.enabled and akr.ergo_fused_ep_prefill:
++        reasons.append(
++            "ring_expert_copies and ergo_fused_ep_prefill exclude each other: the "
++            "fused-EP route's weights would keep viewing the experts' pre-ring storage"
++        )
++    if vllm_config.model_config.hf_config.num_hidden_layers > LAYERS:
++        reasons.append(f"ring_expert_copies takes at most {LAYERS} layers")
++    if not mono and vllm_config.model_config.enable_sleep_mode:
++        # the copy region lives outside the memory pool sleep releases
++        reasons.append("ring_expert_copies: no sleep mode")
++    if not mono and vllm_config.weight_transfer_config is not None:
++        reasons.append("ring_expert_copies: no weight transfer")
++    return reasons
++
++
++def pool_slots(hot: int, block: int) -> int:
++    """Copy slots a rank holds for H = `hot`: H + SPARE, or the whole block
++    (the full ring: every expert copied, no spare needed) once that is as
++    many."""
++    return min(hot + SPARE, block)
++
++
++def plan(loads, copied) -> tuple[int, list[int]]:
++    """The step's placement: `loads[b]` picked experts in block b, `copied[b]`
++    of them with a copy on rank b + 1 (mod the ranks). Returns (the busiest
++    rank's count, `moved[b]`: how many of block b's picked experts with a copy
++    run on rank b + 1, the highest-indexed ones). `moved` is the smallest flow
++    on the ring that keeps every rank at or below T, for the smallest T it
++    allows within 8 of the uncapped bound (Tm, the largest of ceil(D / ranks)
++    and, over every arc of n consecutive blocks, ceil(arc / (n + 1))); none:
++    nothing moves."""
++    nb = len(loads)
++    tm = -(-sum(loads) // nb)
++    for end in range(nb):
++        arc = 0
++        for n in range(1, nb):
++            arc += loads[(end - n + 1) % nb]
++            tm = max(tm, -(-arc // (n + 1)))
++
++    def flow(t):
++        out = []
++        for end in range(nb):
++            arc, c = 0, 0
++            for n in range(1, nb + 1):
++                arc += loads[(end - n + 1) % nb]
++                c = max(c, arc - n * t)
++            out.append(c)
++        return out
++
++    for t in range(tm, tm + 8):
++        moved = flow(t)
++        if all(m <= c for m, c in zip(moved, copied)):
++            return t, moved
++    return max(loads), [0] * nb
++
++
++def owners(picked: np.ndarray, copies: np.ndarray, block: int) -> np.ndarray:
++    """Holder rank of every picked expert. `picked`: bool [experts] (the
++    step's union), `copies`: bool [experts] (has a copy on the next rank)."""
++    nb = len(picked) // block
++    pk = picked.reshape(nb, block)
++    hot = (picked & copies).reshape(nb, block)
++    _, moved = plan(pk.sum(1).tolist(), hot.sum(1).tolist())
++    out = np.full(len(picked), -1)
++    for b in range(nb):
++        movers = np.flatnonzero(hot[b])[::-1][: moved[b]]
++        out[b * block + np.flatnonzero(pk[b])] = b
++        out[b * block + movers] = (b + 1) % nb
++    return out
++
++
++def choose(counts: np.ndarray, active: set[int], hot: int, pool: int) -> set[int]:
++    """A block's new hot set from its experts' pick counts: the `hot`
++    most-picked, bringing in at most as many new experts as the pool has slots
++    the active set does not use (the most-picked first), the rest from the
++    active set by count. Deterministic (ties by index)."""
++    order = [int(i) for i in np.argsort(-counts, kind="stable")]
++    new = [i for i in order[:hot] if i not in active][: pool - len(active)]
++    keep = [i for i in order if i in active][: hot - len(new)]
++    return set(new) | set(keep)
++
++
++def assign(new: set[int], slots: dict[int, int], contents: list[int]):
++    """Copy slots for a block's new set: an expert in force keeps its slot,
++    others take a slot the set in force does not use (one that already holds
++    it if any). Returns ({expert: slot}, [(expert, slot) to copy])."""
++    out = {i: s for i, s in slots.items() if i in new}
++    free = [s for s in range(len(contents)) if s not in slots.values()]
++    copies = []
++    for i in sorted(new - set(out)):
++        s = next((s for s in free if contents[s] == i), free[0])
++        free.remove(s)
++        out[i] = s
++        if contents[s] != i:
++            copies.append((i, s))
++    return out, copies
++
++
++class RingSchedule:
++    """The hot sets of every (layer, block) and the copies each re-plan makes.
++    `first` places each block's first H experts (no traffic prior); `replan`
++    takes the cumulative pick counts per layer at a step and returns, per
++    layer and block, (the new {expert: slot}, the copies to make). A pool of
++    the whole block is the full ring (`full`)."""
++
++    def __init__(self, layers, blocks: int, block: int, hot: int) -> None:
++        self.layers, self.blocks, self.block = list(layers), blocks, block
++        self.pool = pool_slots(hot, block)
++        self.full = self.pool == block
++        self.hot = block if self.full else hot
++        self.slots = {i: [{} for _ in range(blocks)] for i in self.layers}
++        self.contents = {
++            i: [[-1] * self.pool for _ in range(blocks)] for i in self.layers
++        }
++        # (step, cumulative counts) back to the window's start
++        self.history: list[tuple[int, dict]] = []
++
++    def first(self) -> dict:
++        counts = np.tile(np.arange(self.block, 0, -1), self.blocks)
++        return self._plan({i: counts for i in self.layers})
++
++    def replan(self, cumulative: dict[int, np.ndarray], step: int, window: int):
++        self.history.append((step, {i: c.copy() for i, c in cumulative.items()}))
++        # the latest snapshot at least `window` steps old, if any, is the base
++        k = max((j for j, (t, _) in enumerate(self.history) if t <= step - window),
++                default=None)  # fmt: skip
++        if k is None:
++            return self._plan(cumulative)
++        del self.history[:k]
++        old = self.history[0][1]
++        return self._plan({i: c - old[i] for i, c in cumulative.items()})
++
++    def _plan(self, counts: dict) -> dict:
++        out = {}
++        for i in self.layers:
++            out[i] = []
++            for b in range(self.blocks):
++                c = counts[i][b * self.block : (b + 1) * self.block]
++                act = self.slots[i][b]
++                new = choose(c, set(act), self.hot, self.pool)
++                out[i].append(assign(new, act, self.contents[i][b]))
++        return out
++
++    def commit(self, plan: dict) -> None:
++        """The plan is in force on every rank."""
++        for i in self.layers:
++            for b, (slots, copies) in enumerate(plan[i]):
++                self.slots[i][b] = slots
++                for e, s in copies:
++                    self.contents[i][b][s] = e

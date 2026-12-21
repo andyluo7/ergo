@@ -1,8 +1,8 @@
 diff --git a/vllm/models/ergo/amd/akr_attention.py b/vllm/models/ergo/amd/akr_attention.py
-index bc2088cb9734..7780eaa9b640 100644
+index e1905f34a245..44e930b51841 100644
 --- a/vllm/models/ergo/amd/akr_attention.py
 +++ b/vllm/models/ergo/amd/akr_attention.py
-@@ -285,8 +285,6 @@ def decode(self, impl, layer, query, kv_cache, attn_metadata, output) -> bool:
+@@ -290,8 +290,6 @@ def decode(self, impl, layer, query, kv_cache, attn_metadata, output) -> bool:
  
          from amd_kernels.attention import verify_fp8kv, verify_fp8kv_blocker
  
@@ -11,7 +11,7 @@ index bc2088cb9734..7780eaa9b640 100644
          args = (
              q,
              kv_cache,
-@@ -298,7 +296,13 @@ def decode(self, impl, layer, query, kv_cache, attn_metadata, output) -> bool:
+@@ -303,7 +301,13 @@ def decode(self, impl, layer, query, kv_cache, attn_metadata, output) -> bool:
              layer._v_scale,
              out,
          )
@@ -26,7 +26,7 @@ index bc2088cb9734..7780eaa9b640 100644
              return False
          if not self._warm_verify(impl, layer, q, kv_cache, ql):
              return False
-@@ -320,7 +324,9 @@ def _warm_verify(self, impl, layer, q, kv_cache, ql: int) -> bool:
+@@ -325,7 +329,9 @@ def _warm_verify(self, impl, layer, q, kv_cache, ql: int) -> bool:
              return False
          from amd_kernels.attention import verify_fp8kv
  

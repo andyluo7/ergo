@@ -1,47 +1,38 @@
-# Proxy Submission Package for `SemiAnalysisAI/InferenceX` — MI355X Ergo AgentX Round 15 (`akstack + v3.1 draft-KV + TPX`)
+# SemiAnalysis InferenceX / AgentX Proxy Submission Package — MI355X Round 16 (Phase 1 + Phase 2)
 
-Drop-in follow-up to merged **`SemiAnalysisAI/InferenceX#5737`** (run `50185133846`), improving **all 6/6 shared concurrency points (`c1–c64`)** simultaneously on both throughput per chip and P90 interactivity **and adding 4 new high-envelope points (`c40, c48, c56, c72`)** via `vLLM #72024` separate drafter KV pool (`--draft-kv-pool`) + `K=6` tuning, while remaining 100% compliant with the Amazon Ergo Precision Policy (including `vLLM #75381` FP32 sequence-parallel reduce-scatters).
+![MI355X Round 16 vs Best InferenceX MI355X, B300 & GB300 — Total Throughput per Chip](pareto_mi355x_r16_vs_best.png)
 
-![MI355X Round 15 vs Current InferenceX #50185133846](pareto_mi355x_new_vs_50185133846.png)
+![MI355X Round 16 vs Best InferenceX MI355X, B300 & GB300 — Total Tokens per $1 TCO](pareto_mi355x_r16_vs_best_tco.png)
 
-## Published Image (OCI Audited: `43/43` zstd layers, `0` mismatches)
-```
-docker.io/aigmkt/ergo-vllm-261211:akstack-v31-20261219@sha256:7449c30bac18a1db1c0b4408f89dcf2a8abc3fb5f141726ee10270961ecb04c8
-```
-- **Base:** `vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d` (InferenceX `#5737` production base)
-- **`inferact/amd-kernels` overlay (pure Python):** `#50` (merged `f52494c`), `#51` (merged), `#54` (merged, 32K boundary norm), `#56` (`b6a8305`, open/ready), `#57` (`9472132`, open/ready), `#59` (`006bb00`, draft)
-- **`vllm-project/vllm` overlay (pure Python, 4 clean patches, 0 file overlap):** `#75261` (`4b7c4f1e`), `#75274` (`ee8bb665`), `#75135` (`18b04f3b`), `#72024` (separate drafter KV pool, `patches/vllm_72024_draft_kv_pool.patch`)
+![MI355X Optimization Progression — Initial CI -> #5737 CI -> Round 15 -> Round 16](pareto_mi355x_new_vs_50185133846.png)
 
-## Official `3600s` AgentX Results (`vultr-mi355x-6`, 8× MI355X, `$1.50/chip/hr` TCO)
-| Conc | InferenceX `#5737` (`#50185133846`) | **Round 15 (`akstack + v3.1 + TPX`)** | Δ Tput / Δ FR90 vs `#5737` | TCO (`tok/$`) | Official B300 (`#48714534532`) | vs B300 |
-|---:|---:|---:|---:|---:|---:|---:|
-| **`c72`** | *(new)* | **`46,661.0 @ 59.43`** | **NEW (+5.7% peak)** | **111.99M** (`1.19×` GB300) | *(peak `c64` 41,939 @ 51.44)* | **+11.3% / +15.5%** |
-| **`c64`** | `44,140.4 @ 60.41` | **`46,059.5 @ 69.62`** | **+4.3% / +15.2%** | **110.54M** (`1.17×` GB300) | `41,939.3 @ 51.44` | **+9.8% / +35.3%** |
-| **`c56`** | *(new)* | **`42,056.5 @ 93.01`** | **NEW** | **100.94M** (`> GB300 peak`) | *(exceeds B300 `c64`)* | **+0.3% / +80.8%** |
-| **`c48`** | *(new)* | **`38,657.8 @ 107.54`** | **NEW** | **92.78M** | — | — |
-| **`c40`** | *(new)* | **`33,200.3 @ 136.60`** | **NEW** | **79.68M** | — | — |
-| **`c32`** | `28,880.8 @ 142.38` | **`28,970.1 @ 145.65`** | **+0.3% / +2.3%** | **69.53M** | `27,618.3 @ 110.51` | **+4.9% / +31.8%** |
-| **`c16`** | `14,231.8 @ 245.25` | **`14,374.0 @ 248.68`** | **+1.0% / +1.4%** | **34.50M** | `13,613.0 @ 173.81` | **+5.6% / +43.1%** |
-| **`c8`**  | `7,831.7 @ 308.50`  | **`8,067.0 @ 329.98`**  | **+3.0% / +7.0%** | **19.36M** | `7,284.9 @ 221.61`  | **+10.7% / +48.9%** |
-| **`c4`**  | `4,607.2 @ 395.72`  | **`4,828.5 @ 407.18`**  | **+4.8% / +2.9%** | **11.59M** | `4,110.0 @ 267.40`  | **+17.5% / +52.3%** |
-| **`c1`**  | `3,557.4 @ 502.23`  | **`3,748.0 @ 564.62`**  | **+5.4% / +12.4%**| **9.00M**  | `2,625.7 @ 293.52`  | **+42.7% / +92.4%** |
+Drop-in proxy submission package updating merged **`SemiAnalysisAI/InferenceX#5737`** (CI `#50185133846`) with **MI355X Round 16 (Phase 1 + Phase 2)**:
+- **Base image:** `vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d` (preserves `vllm#75381` FP32 sequence-parallel reduce-scatter and 100% Amazon Ergo Precision Policy compliance).
+- **`Inferact/amd-kernels@20e909d6f1`:** `#49` (`DISPATCH_W2R` row-major `w2` fused-EP prefill), `#50`, `#51`, `#54`, `#56`, `#57`, `#60`, `#61`, `#62`, `#64`, `#65`.
+- **10 pure-Python vLLM patches (`patches/`):** `#72024` (`--draft-kv-pool`), `#75261`, `#75274`, `#75135`, `#75670` (FP32 `ergo_lm_head`), `#75359` (DSpark fused QK-norm+RoPE), `#74703` (`pdraft`), `#74921`, `#75278` (`ergo_relu2_row_skip`), **plus our new 4-line `vllm_relu2_fep_w2rows.patch`** wiring `w2_rows=True` into `AkrFusedEp.prepare()` so `ergo_relu2_row_skip` composes cleanly with `ergo_fused_ep_prefill`!
 
-- **GSM8K (1,319q, real `K=6` block rejection, `c64` + `--draft-kv-pool --draft-kv-pool-cache-fraction 5.3` + `--enable-batch-sharded-sampling`):** **`1,287 / 1,319 = 97.57%`** (`truncated=0`, `wall=70s`, `29.11M` target KV tokens).
-- **Preemptions:** `0` across all 10 points (`51,405` completed requests).
+## Official `3600s` AgentX Results (`vultr-mi355x-6`, 63,703 requests, `0` errors, `0` preemptions)
 
-## Files to Copy into `SemiAnalysisAI/InferenceX`
-1. `inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/ergo/vllm/mi355x-fp4-mtp/agentic.yaml`
-2. Update `ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels` in `inferencex-e2e/configs/amd-master.yaml` from `amd-master-ergo-snippet.yaml` (or re-tag under `vllm/vllm-openai-rocm` once Inferact approves)
-3. Append `perf-changelog-snippet.yaml` to `inferencex-e2e/perf-changelog.yaml` (replacing `TBD` with the InferenceX PR number)
+| Conc | Total tok/s/GPU | Output tok/s/GPU | P90 Interactivity (`FR90`) | `ITL90` | Total Tok / `$1` TCO (`$1.50/hr`) | KV Hit | vs CI `#50185133846` `FR90` | vs B300 `#48714534532` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`c1`** | **3,866.8** | 23.2 | **599.95** | 602.46 | **9.28M** | 98.25% | **+19.5%** | **+104.4% FR90** (beats GB300 vLLM `577.27`) |
+| **`c4`** | **5,054.1** | 34.0 | **441.21** | 448.22 | **12.13M** | 97.40% | **+11.5%** | **+65.0% FR90** |
+| **`c8`** | **8,191.6** | 57.2 | **342.28** | 350.88 | **19.66M** | 97.49% | **+10.9%** | **+54.5% FR90** |
+| **`c16`** | **14,477.2** | 92.4 | **272.58** | 284.51 | **34.75M** | 97.21% | **+11.1%** | **+56.8% FR90** |
+| **`c32`** | **29,807.3** | 171.7 | **159.37** | 169.98 | **71.54M** | 97.39% | **+11.9%** | **+44.2% FR90** |
+| **`c40`** | **34,419.7** | 220.3 | **154.83** | 162.03 | **82.61M** | 97.35% | *NEW* (+13.3% R15) | `+28.2%` TCO vs GB300 `c160` |
+| **`c48`** | **40,062.3** | 262.0 | **117.77** | 123.31 | **96.15M** | 97.14% | *NEW* (+9.5% R15) | Beats GB300 peak TCO (`95.7M`) |
+| **`c56`** | **43,174.5** | 306.3 | **99.27** | 105.14 | **103.62M** | 96.81% | *NEW* (+6.7% R15) | `1.93×` B300 `c64` FR90 |
+| **`c64`** | **47,229.7** | 341.7 | **72.59** | 76.47 | **113.35M** | 96.44% | **+20.2%** (+7.0% tput) | **+12.6% tput / +41.1% FR90** |
+| **`c72`** | **47,826.0** | 372.9 | **61.54** | 64.76 | **114.78M** | 96.04% | *NEW* (+3.6% R15) | **+14.0% tput / +19.6% FR90** |
+| **`c80`** | **48,969.7** | **397.2** | **51.99** | 55.23 | **117.53M** | 95.68% | **+10.9% peak tput** | **+16.8% tput / +1.1% FR90** (`+22.8%` vs GB300 peak TCO) |
 
-## Upstream / InferenceX `J4` Checklist
-- [x] `inferact/amd-kernels#50` (merged `f52494c`)
-- [x] `inferact/amd-kernels#51` (merged)
-- [x] `inferact/amd-kernels#54` (merged)
-- [ ] `inferact/amd-kernels#56` (open, ready for review)
-- [ ] `inferact/amd-kernels#57` (open, ready for review)
-- [ ] `inferact/amd-kernels#59` (open draft)
-- [ ] `vllm-project/vllm#74744` (open, ready for review — carries Ergo FP32 reduce-scatter fix)
-- [ ] `vllm-project/vllm#75261`, `#75274`, `#75135` (open drafts)
-- [ ] `vllm-project/vllm#72024` (separate drafter KV pool `--draft-kv-pool`, backported in `patches/vllm_72024_draft_kv_pool.patch`)
-- [ ] Inferact maintainer approval for pinned overlay image + matching `recipes/models/Amazon-FMR/Ergo.yaml` update (if submitting before all PRs land in nightly)
+## Real DSpark Block-Rejection GSM8K Accuracy Gates (3/3 PASS)
+- **Full `1,319q`** (`rskip + fep w2_rows=True + FP32 lm_head + draft-kv-pool + BSS`): **`1,278 / 1,319 = 96.89%`** (`0` truncated, `AL = 4.62–4.73`)
+- **`400q`** (`c1 pdraft + monokernel TPX + FP32 lm_head`): **`388 / 400 = 97.00%`** (`0` truncated, `AL = 4.66–4.72`)
+- **`400q`** (Phase 2 `SimpleCPUOffloadConnector lazy_offload=true 1,200 GiB + rskip + fep w2_rows=True`): **`391 / 400 = 97.75%`** (`0` truncated, `AL = 4.69–4.71`)
+
+## Phase 2 Host DDR5 KV Offload Findings (MI355X `3.0 TiB` DDR5)
+- `amdgpu` TTM GTT hard limit on `3.0 TiB` hosts is `50%` RAM (`1,511.68 GiB`); safe pinned offload cap is `<= 1,200 GiB`.
+- Inclusive `OffloadingConnector` (`1,024 GiB` < `1,281.5 GiB` GPU HBM L1) yields `0.00–0.15%` HostDDR5 hits.
+- Exclusive `SimpleCPUOffloadConnector (lazy_offload=true, 1,200 GiB)` yields `2.48 TiB` non-overlapping KV and beats inclusive offload by `+7.7–16.7%` tput / `+25.7–33.9%` FR90 in `900s` screening (`3.38–6.39M` tokens restored), but currently (1) cannot compose with `--draft-kv-pool` (`~8M` fewer HBM L1 tokens) and (2) hits an upstream EngineCore freeze (`300s` watchdog abort) in `3600s` runs when a `510`-block H2D load overlaps an active D2H store (`used - pend = 511.0`). Pure-HBM `--draft-kv-pool` already captures **`95.68%` / `96.4%` (`99.3%` of theoretical infinite-KV hit rate)** at `c80` with `0` errors and `0` preemptions.
