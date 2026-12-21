@@ -44,7 +44,7 @@ Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on
   - Full `1,319q` (`rskip + fep w2_rows=True + FP32 lm_head + draft-kv-pool + BSS`): **`1,278 / 1,319 = 96.89%`** (`truncated=0`, `AL = 4.62–4.73`)
   - `400q` (`c1 pdraft + monokernel TPX + FP32 lm_head`): **`388 / 400 = 97.00%`** (`truncated=0`, `AL = 4.66–4.72`)
   - `400q` (Phase 2 `SimpleCPUOffloadConnector lazy_offload=true 1,200 GiB + rskip + fep w2_rows=True`): **`391 / 400 = 97.75%`** (`truncated=0`, `AL = 4.69–4.71`)
-- **Release image:** `docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221` (local `5eb342a03c92`, staged on `vultr-mi355x-6` pending `podman login` OCI push).
+- **Release image:** `docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221@sha256:6aea61d4395dd04839cc32b04db7122a1d51721a9a6673b414f68e32c0e1c1f3` (also `:latest`; OCI manifest audited **`40/40` `tar+zstd` layers, `0` mismatches**, Enroot/Pyxis `vllm#73556` clean).
 - **Raw sanitized summary & CSV:** [`agentx/results/round16-p1p2-official-3600s/summary.json`](results/round16-p1p2-official-3600s/summary.json), [`agentx/pareto_mi355x_vs_b300_official_3600s.csv`](pareto_mi355x_vs_b300_official_3600s.csv).
 
 ## Official `3600s` AgentX vs Official B300 (`#48714534532`) & GB300 NVL72 (`#49339952378`) — MI355X Round 15 (`akstack + v3.1 draft-KV + TPX`, 2026-12-19)

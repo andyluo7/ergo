@@ -3,7 +3,8 @@
   "date": "2026-12-21",
   "host": "vultr-mi355x-6 (8x AMD Instinct MI355X, 288 GiB HBM3e/GPU, 3.0 TiB DDR5)",
   "image_local": "localhost/ergo-p1:latest",
-  "image_tag": "docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221",
+  "image_tag": "docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221@sha256:6aea61d4395dd04839cc32b04db7122a1d51721a9a6673b414f68e32c0e1c1f3",
+  "image_oci_audit": "40/40 tar+zstd layers, 0 mismatches",
   "amd_kernels_commit": "20e909d6f1",
   "vllm_base": "amazon-fmr-ergo-92248b2d (InferenceX #5737)",
   "patches": [
