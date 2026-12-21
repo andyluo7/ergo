@@ -328,5 +328,42 @@
       "preemptions": 0,
       "cmd": "EXTRA_ARGS: --enable-batch-sharded-sampling --max-num-seqs 64 --max-num-batched-tokens 16384 --prefill-schedule-interval 28 --draft-kv-pool --draft-kv-pool-cache-fraction 4.5 --additional-config {\"ulysses_prefill\":\"full\"} --kernel-config {\"amd_kernels\":{\"ergo_fused_ep_prefill\":true,\"ergo_fused_ep_shared_mxfp8\":true,\"ergo_prefill_fp8kv_max_query_len\":8192,\"ergo_attn_proj_dual_weights\":false,\"ergo_replicated_vocab_table\":false,\"ergo_relu2_row_skip\":true}}\nEXTRA_DOCKER: -e VLLM_RESIDUAL_SP_MIN_TOKENS=2048 -e VLLM_HTTP_TIMEOUT_KEEP_ALIVE=300"
     }
-  ]
+  ],
+  "phase2_controls_and_forensics": {
+    "c96_hbm_saturation_control_3600s": {
+      "label": "c96-hbm (non-Pareto saturation proof)",
+      "conc": 96,
+      "duration_s": 3629.9,
+      "tot_tput_per_gpu": 47990.3,
+      "out_tput_per_gpu": 392.0,
+      "fr_p90_intvty": 37.91,
+      "itl_p90_intvty": 40.25,
+      "ttft_p50_ms": 2103.8,
+      "ttft_p90_ms": 10624.5,
+      "kv_hit_rate_pct": 94.91,
+      "theoretical_kv_hit_pct": 96.68,
+      "requests_ok": 11316,
+      "requests_err": 0,
+      "preemptions": 0,
+      "conclusion": "Pure-HBM --draft-kv-pool peaks right at c80 (48,969.7 tok/s/GPU, KV=95.68%) and bends over at c96 (47,990.3, KV=94.91%)."
+    },
+    "rocm_gtt_limit_gib": 1511.68,
+    "inclusive_offloading_connector_1024gib": {
+      "900s_external_hit_rate_pct": "0.00-0.15%",
+      "conclusion": "Mathematically inferior on MI355X because 1,024 GiB safe inclusive L2 < 1,281.5 GiB GPU HBM L1."
+    },
+    "mooncake_local_tcp_store": {
+      "ttm_gtt_pinned_bytes": 0,
+      "get_bandwidth_gb_s_per_gpu": 39.41,
+      "put_bandwidth_gb_s_per_gpu": 0.05,
+      "conclusion": "Zero GTT pinning and fast 39.41 GB/s bit-exact GET, but ROCm TCP PUT stalls at 50 MB/s (5,490 ms per 268.4 MB) due to synchronous PCIe BAR reads in MC_STORE_MEMCPY."
+    },
+    "simple_cpu_offload_lazy_1200gib": {
+      "900s_vs_inclusive": "+7.7% to +16.7% tput, +25.7% to +33.9% FR90",
+      "gsm8k_400q_pct": 97.75,
+      "3600s_status": "blocked_by_upstream_vllm_bug_and_draft_kv_incompat",
+      "root_cause": "All 4 3600s runs (c80, c96, c96+DEBUG_HIP_DYNAMIC_QUEUES=0+MAX_DESC=4096, c96+flags=0x0) hit TimeoutError on sample_tokens (300s) at t=17-22m under 4x subagent fan-out (2040 H2D from 510 unique CPU blocks + 880-1336 concurrent D2H stores). Isolated 1-GPU copy_blocks passes in 123 ms; worker.py:305 reuses a single self._store_compute_done torch.Event() across main compute stream and DmaCopyBackend._copy_loop background thread. Pre-hang at t=22m, c96-hbm (--draft-kv-pool, 29.11M HBM tokens) already beat c96-offload (21.2M HBM tokens, --draft-kv-pool rejected by vLLM #72024) by +24.2% tput (44.6K vs 35.6K) and 3.1x better TTFT95 (7.3s vs 22.3s)."
+    },
+    "rocm_gemm_rs_audit": "0 ROCm GEMM+RS / fused FP32 reduce-scatter kernels present in current vLLM or amd-kernels (vLLM #75381 requires FP32 sequence-parallel reduce-scatter via RCCL)."
+  }
 }
