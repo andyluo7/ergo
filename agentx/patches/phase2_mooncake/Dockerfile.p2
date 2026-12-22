@@ -1,0 +1,11 @@
+FROM localhost/ergo-p1:latest
+COPY write_store_service_v3.py /tmp/write_store_service_v3.py
+COPY patch_vllm_mooncake_v2.py /tmp/patch_vllm_mooncake_v2.py
+RUN python3 /tmp/write_store_service_v3.py && \
+    python3 /tmp/patch_vllm_mooncake_v2.py && \
+    python3 -m py_compile \
+      /usr/local/lib/python3.14/dist-packages/vllm/v1/core/kv_cache_planning.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/scheduler.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/store_service.py && \
+    rm -f /tmp/write_store_service_v3.py /tmp/patch_vllm_mooncake_v2.py
