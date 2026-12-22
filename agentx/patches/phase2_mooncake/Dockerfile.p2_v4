@@ -1,0 +1,5 @@
+FROM localhost/ergo-p2-mooncake:latest
+COPY patch_vllm_scheduler_p2.py /tmp/patch_vllm_scheduler_p2.py
+RUN python3 /tmp/patch_vllm_scheduler_p2.py && \
+    python3 -m py_compile /usr/local/lib/python3.14/dist-packages/vllm/v1/core/sched/scheduler.py && \
+    rm -f /tmp/patch_vllm_scheduler_p2.py
