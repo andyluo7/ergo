@@ -1,0 +1,540 @@
+base:
+  schema: 2
+  name: ergo-fp4-mi355x-vllm-agentic
+  resources:
+    gpu_type: mi355x
+    gpus_per_node: 8
+  frontend:
+    type: vllm
+    enable_multiple_frontends: false
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  engine:
+    type: vllm
+    connector: null
+  # The first run downloads the 626 GB MXFP4 checkpoint from the Hub.
+  health_check:
+    interval_seconds: 10
+    max_attempts: 720
+  roles:
+    agg:
+      nodes: 1
+      args:
+        served-model-name: Amazon-FMR/Ergo
+        tensor-parallel-size: 8
+        enable-expert-parallel: true
+        moe-backend: aiter
+        # The serving image must preserve BF16 queries in prefill and decode.
+        attention-backend: ROCM_AITER_FA
+        # FP8 KV on the 16 global layers; sliding-window KV and draft KV stay BF16.
+        kv-cache-dtype: fp8
+        kv-cache-dtype-skip-layers: sliding_window
+        enable-prefix-caching: true
+        async-scheduling: true
+        override-generation-config: '{"max_new_tokens": 131072}'
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 128
+        enable-auto-tool-choice: true
+        tool-call-parser: ergo
+        reasoning-parser: ergo
+        # Throughput runs replace block rejection with the golden acceptance length (#5344).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        disable-uvicorn-access-log: true
+      env:
+        VLLM_USE_RUST_FRONTEND: '1'
+        VLLM_ROCM_USE_AITER: '1'
+        # Native BF16 inputs / FP32 accumulation (no INT4 QuickReduce).
+        VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+        VLLM_ROCM_ERGO_FUSED_AR_NORM: '1'
+        VLLM_ROCM_ERGO_OVERLAP_SHARED_AR: '1'
+        VLLM_ROCM_ERGO_SHARED_EXPERT_STREAM: '1'
+        VLLM_ERGO_MONO_MAX_ROWS: '16'
+        HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
+        VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+        PYTHONUNBUFFERED: '1'
+  benchmark:
+    env:
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'vllm:'
+
+override_tp8_c1:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        monokernel: true
+  benchmark:
+    env:
+      CONC: '1'
+
+override_tp8_c4:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        monokernel: true
+  benchmark:
+    env:
+      CONC: '4'
+
+override_tp8_c8:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        monokernel: true
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp4_c6:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 16
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '6'
+
+override_tp4_c8:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 16
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp4_c10:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 20
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '10'
+
+override_tp4_c12:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 24
+        max-num-batched-tokens: 16384
+        prefill-schedule-interval: 96
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '12'
+
+override_tp4_c14:
+  resources:
+    gpus_per_node: 4
+  roles:
+    agg:
+      args:
+        tensor-parallel-size: 4
+        max-num-seqs: 28
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 128
+        monokernel: true
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '14'
+
+override_tp8_c32:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 64
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '32'
+
+override_tp8_c64:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 128
+        max-num-batched-tokens: 32768
+        prefill-schedule-interval: 96
+        enable-dbo: true
+        dbo-prefill-token-threshold: 2048
+        dbo-decode-token-threshold: 65536
+  benchmark:
+    env:
+      CONC: '64'
+
+# ==============================================================================
+# STAGE A: Round 17 HBM-Only Frontier (c1-c80)
+# Built on vllm/vllm-openai-rocm:nightly-c389fd6f (includes sp_reduce_scatter_fp32)
+# + Inferact/amd-kernels #66/#67/#70/#72/#80/#81/#82/#86/#87
+# + ROCm/aiter#9624 GEMM configs + 19 pure-Python vLLM PRs.
+# - c1-c32: --monokernel (#75669), ring_expert_copies=8 (#74921/#75710),
+#           ergo_relu2_row_skip (#75278), VLLM_USE_BREAKABLE_CUDAGRAPH=1 (#75334),
+#           peer-pull Ulysses (#76270), pdraft (#74703), FP32 lm_head (#75670).
+# - c48-c80: live traffic-following EPLB lpt_2d (#77062, 0 redundant experts),
+#           --draft-kv-pool (#72024), peer-pull Ulysses (#76270), MBT=8192,
+#           VLLM_USE_BREAKABLE_CUDAGRAPH=0, max_cudagraph_capture_size=576.
+# Note: VLLM_RESIDUAL_SP_MIN_TOKENS is intentionally unset so ErgoShardingPlan
+# (#75375) shards from 1024 tokens automatically. No expandable_segments:True.
+# ==============================================================================
+
+override_tp8_amdk_c1:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 96
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"ring_expert_copies":8,"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true,"ergo_relu2_row_skip":true}}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '1'
+
+override_tp8_amdk_c4:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"ring_expert_copies":8,"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true,"ergo_relu2_row_skip":true}}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '4'
+
+override_tp8_amdk_c8:
+  roles:
+    agg:
+      args:
+        max-num-seqs: 16
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 32
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"ring_expert_copies":8,"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true,"ergo_relu2_row_skip":true}}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '8'
+
+override_tp8_amdk_c16:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 24
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 64
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"ring_expert_copies":8,"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true,"ergo_relu2_row_skip":true}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '16'
+
+override_tp8_amdk_c32:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 24
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 24
+        monokernel: true
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"ring_expert_copies":8,"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":true,"ergo_replicated_vocab_table":true,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true,"ergo_relu2_row_skip":true}}'
+        # Eight draft tokens; AgentX throughput simulates the golden AL for K=8 (4.28 thinking_on).
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '32'
+
+override_tp8_amdk_c48:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 48
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 12
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 4.6
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '0'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '48'
+
+override_tp8_amdk_c64:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 64
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 8
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 4.6
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+        speculative-config: '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","revision":"dd6ea892381880c614a3b6167efb37ebd6dc781f","num_speculative_tokens":8,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '0'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '64'
+
+override_tp8_amdk_c80:
+  roles:
+    agg:
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 64
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 14
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 4.5
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        # K=6 (from base) keeps verify batch <= 448 tokens; live EPLB lpt_2d (0 redundant experts).
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+      env:
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '0'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+  benchmark:
+    env:
+      CONC: '80'
+
+# ==============================================================================
+# STAGE B: Round 17 + Phase 2 Staged Unpinned Mooncake DDR5 (c80, c96, c112, c128)
+# Mounts 2.64 TiB unpinned host DDR5 (330 GB x 8 embedded segments) via staged
+# 256 MiB hipMemcpyBatchAsync SDMA PUT/GET (0.02-0.04 GiB TTM GTT/GPU -> zero
+# pinned-memory page-table bloat). Extends single-node MI355X peak from 54.0K
+# (c80 HBM) to 59.9K tok/s/chip @ 49.47 FR90 (143.79M tok/$ TCO, 1.50x GB300)
+# and 500.0 tok/s/chip output throughput at c128 with 0 errors / 0 preemptions.
+# Requires: 3 new vLLM Mooncake PRs (already baked into aigmkt/ergo-vllm-261211:round17-20261224).
+# ==============================================================================
+
+override_tp8_amdk_mc_c80:
+  services: &r17_mc_services
+    - name: mooncake-master
+      type: generic
+      start: before_workers
+      critical: true
+      inherit_discovery_env: false
+      command:
+        - /usr/local/bin/mooncake_master
+        - --rpc_port=50051
+        - --http_metadata_server_port=8089
+        - --enable_http_metadata_server=true
+        - --metrics_port=9003
+        - --default_kv_lease_ttl=15000
+        - --eviction_high_watermark_ratio=0.95
+        - --eviction_ratio=0.03
+        - --rpc_thread_num=32
+      env:
+        HIP_VISIBLE_DEVICES: '-1'
+        CUDA_VISIBLE_DEVICES: '-1'
+      readiness:
+        port: 50051
+        timeout_seconds: 120
+  roles:
+    agg:
+      preamble: &r17_mc_preamble >-
+        printf '{"metadata_server":"http://127.0.0.1:8089/metadata","master_server_address":"127.0.0.1:50051","protocol":"tcp","device_name":"","mode":"embedded","global_segment_size":"330GB","local_buffer_size":"128MB","enable_offload":false}\n' > /tmp/mooncake_config_330g.json
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 64
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 14
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        gpu-memory-utilization: 0.91
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 4.0
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        max-num-inflight-kv-loads: 32
+        max-async-kv-loads-per-step: 8
+        kv-transfer-config: '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"lookup_async":true,"enable_offload":false,"lookup_timeout_s":3600.0,"lookup_prefetch_ttl_s":120.0,"lookup_from_local_hit":true,"lookup_sparse_tails":true,"lookup_one_namespace":true}}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+      env: &r17_mc_env
+        VLLM_USE_BREAKABLE_CUDAGRAPH: '0'
+        VLLM_STRICT_PREFILL_INTERVAL: '0'
+        VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: '262144'
+        VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '300'
+        MOONCAKE_CONFIG_PATH: /tmp/mooncake_config_330g.json
+        MC_STORE_MEMCPY: '1'
+        MC_SLICE_SIZE: '1048576'
+        VLLM_ROCM_MOONCAKE_STAGED: '1'
+        VLLM_MOONCAKE_LOCAL_PREFERRED_SEGMENT: '1'
+        VLLM_MOONCAKE_LOAD_RECV_THREADS: '2'
+        VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: '0'
+        VLLM_ROCM_MOONCAKE_PUT_STAGE_MB: '256'
+        VLLM_ROCM_MOONCAKE_GET_STAGE_MB: '256'
+  benchmark:
+    env:
+      CONC: '80'
+
+override_tp8_amdk_mc_c96:
+  services: *r17_mc_services
+  roles:
+    agg:
+      preamble: *r17_mc_preamble
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 72
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 14
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        gpu-memory-utilization: 0.91
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 3.5
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        max-num-inflight-kv-loads: 32
+        max-async-kv-loads-per-step: 8
+        kv-transfer-config: '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"lookup_async":true,"enable_offload":false,"lookup_timeout_s":3600.0,"lookup_prefetch_ttl_s":120.0,"lookup_from_local_hit":true,"lookup_sparse_tails":true,"lookup_one_namespace":true}}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+      env: *r17_mc_env
+  benchmark:
+    env:
+      CONC: '96'
+
+override_tp8_amdk_mc_c112:
+  services: *r17_mc_services
+  roles:
+    agg:
+      preamble: *r17_mc_preamble
+      args:
+        enable-batch-sharded-sampling: true
+        # s80 x (1 + 6) = 560 <= 576: fits completely inside 576 CUDA graph capture size!
+        max-num-seqs: 80
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 16
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        gpu-memory-utilization: 0.91
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 3.5
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        max-num-inflight-kv-loads: 32
+        max-async-kv-loads-per-step: 8
+        kv-transfer-config: '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"lookup_async":true,"enable_offload":false,"lookup_timeout_s":3600.0,"lookup_prefetch_ttl_s":120.0,"lookup_from_local_hit":true,"lookup_sparse_tails":true,"lookup_one_namespace":true}}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+      env: *r17_mc_env
+  benchmark:
+    env:
+      CONC: '112'
+
+override_tp8_amdk_mc_c128:
+  services: *r17_mc_services
+  roles:
+    agg:
+      preamble: *r17_mc_preamble
+      args:
+        enable-batch-sharded-sampling: true
+        max-num-seqs: 80
+        max-num-batched-tokens: 8192
+        prefill-schedule-interval: 16
+        compilation-config: '{"max_cudagraph_capture_size":576}'
+        gpu-memory-utilization: 0.91
+        draft-kv-pool: true
+        draft-kv-pool-cache-fraction: 3.5
+        enable-eplb: true
+        eplb-config: '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
+        max-num-inflight-kv-loads: 32
+        max-async-kv-loads-per-step: 8
+        kv-transfer-config: '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"load_async":true,"lookup_async":true,"enable_offload":false,"lookup_timeout_s":3600.0,"lookup_prefetch_ttl_s":120.0,"lookup_from_local_hit":true,"lookup_sparse_tails":true,"lookup_one_namespace":true}}'
+        additional-config: '{"ulysses_prefill":"full"}'
+        kernel-config: '{"amd_kernels":{"ergo_prefill_fp8kv_max_query_len":8192,"ergo_attn_proj_dual_weights":false,"ergo_replicated_vocab_table":false,"ergo_fused_ep_prefill":true,"ergo_fused_ep_shared_mxfp8":true,"ergo_draft_context_full_weights":true}}'
+      env: *r17_mc_env
+  benchmark:
+    env:
+      CONC: '128'

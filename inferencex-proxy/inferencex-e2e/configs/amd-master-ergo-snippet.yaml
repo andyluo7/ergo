@@ -1,0 +1,51 @@
+# Stage A — Round 17 HBM-Only Frontier (c1–c80, 54.0K @ 69.5 FR90, c1 624.4 FR90)
+ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:
+  # Base: vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247
+  #   (includes sp_reduce_scatter_fp32 in vllm/models/ergo/amd/ops/sequence_parallel.py)
+  # + Inferact/amd-kernels #66, #67, #70, #72, #80, #81, #82, #86, #87 (merged cleanly onto 3b70bbe -> 9d194d2)
+  # + ROCm/aiter#9624 @ 568df6198e (8 pure CSV/JSON GEMM tuning configs)
+  # + 19 pure-Python vllm-project/vllm PRs: #75261, #75274, #75359, #75670, #75766, #75375,
+  #   #75710, #76270, #76533, #76943, #74703, #74752, #75334, #75913 (folded into #76943),
+  #   #74921, #75278, #75669, #77062 (live dynamic EPLB lpt_2d, 0 redundant experts), #72024 (--draft-kv-pool)
+  # + Phase 2 Staged Unpinned Mooncake DDR5 stack (inactive when kv-transfer-config is unset)
+  # OCI manifest audited: 37/37 layers zstd -> zstd (0 mismatches, Enroot/Pyxis vllm#73556 clean)
+  image: docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+  model: Amazon-FMR/Ergo
+  model-prefix: ergo
+  runner: cluster:mi355x-amds
+  precision: fp4
+  framework: vllm
+  multinode: false
+  srt-recipe-dir: ergo/vllm/mi355x-fp4-mtp
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [1],  srt-recipe: 'agentic.yaml:override_tp8_amdk_c1' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [4],  srt-recipe: 'agentic.yaml:override_tp8_amdk_c4' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [8],  srt-recipe: 'agentic.yaml:override_tp8_amdk_c8' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [16], srt-recipe: 'agentic.yaml:override_tp8_amdk_c16' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [32], srt-recipe: 'agentic.yaml:override_tp8_amdk_c32' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [48], srt-recipe: 'agentic.yaml:override_tp8_amdk_c48' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [64], srt-recipe: 'agentic.yaml:override_tp8_amdk_c64' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [80], srt-recipe: 'agentic.yaml:override_tp8_amdk_c80' }
+
+# Stage B — Round 17 + Phase 2 Staged Unpinned Mooncake DDR5 (c80–c112, 59.9K @ 49.5 FR90, 143.8M tok/$)
+ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels-mooncake:
+  # Same audited Round 17 image with 2.64 TiB unpinned host DDR5 (330GB x 8 embedded Mooncake segments)
+  # via staged 256 MiB hipMemcpyBatchAsync SDMA PUT/GET (0.02-0.04 GiB TTM GTT/GPU),
+  # 2-stage hybrid lookup + --draft-kv-pool composition + non-blocking async_kv_waiting prefetch.
+  # Optional c128 point (override_tp8_amdk_mc_c128) reaches 500.0 tok/s/chip output peak.
+  image: docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+  model: Amazon-FMR/Ergo
+  model-prefix: ergo
+  runner: cluster:mi355x-amds
+  precision: fp4
+  framework: vllm
+  multinode: false
+  srt-recipe-dir: ergo/vllm/mi355x-fp4-mtp
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [80],  srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c80' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [96],  srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c96' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [112], srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c112' }

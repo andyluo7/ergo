@@ -1,0 +1,37 @@
+# Reproducible Python + config overlay for MI355X Ergo Round 17 (Stage A HBM + Stage B Mooncake DDR5).
+# Pre-built, Enroot/Pyxis-audited image (37/37 zstd->zstd OCI layers, 0 mismatches):
+#   docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+#
+# Rebuild from scratch (see patches/MANIFEST.md for exact commit SHAs of all 19 vLLM PRs,
+# 9 Inferact/amd-kernels PRs, 8 ROCm/aiter#9624 configs, and Phase 2 Mooncake patches):
+#   podman build --format oci -f Dockerfile.overlay -t docker.io/aigmkt/ergo-vllm-261211:round17-20261224 .
+#   podman push --format oci --compression-format zstd --force-compression docker.io/aigmkt/ergo-vllm-261211:round17-20261224
+FROM docker.io/vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247
+
+ARG VLLM_SITE=/usr/local/lib/python3.14/dist-packages
+
+# Overlay context directories produced per patches/MANIFEST.md:
+#   amd_kernels/   -> Inferact/amd-kernels main@3b70bbe + PRs #66,#67,#70,#72,#80,#81,#82,#86,#87 (HEAD 9d194d2)
+#   aiter_overlay/ -> 8 pure CSV/JSON files from ROCm/aiter#9624 @ 568df6198e
+#   vllm_overlay/  -> 68 modified Python files from vllm@c389fd6f + 19 PRs + Phase 2 Mooncake scripts
+COPY amd_kernels /tmp/amd_kernels_new
+COPY aiter_overlay /tmp/aiter_overlay
+COPY vllm_overlay /tmp/vllm_overlay
+
+RUN rm -rf "${VLLM_SITE}/amd_kernels" && \
+    cp -a /tmp/amd_kernels_new "${VLLM_SITE}/amd_kernels" && \
+    cp -a /tmp/aiter_overlay/. "${VLLM_SITE}/aiter/" && \
+    cp -a /tmp/vllm_overlay/vllm/. "${VLLM_SITE}/vllm/" && \
+    rm -rf /tmp/amd_kernels_new /tmp/aiter_overlay /tmp/vllm_overlay && \
+    python3 -m compileall -q -f \
+      "${VLLM_SITE}/amd_kernels" \
+      "${VLLM_SITE}/vllm/models/ergo/amd" \
+      "${VLLM_SITE}/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store" \
+      "${VLLM_SITE}/vllm/v1/core" \
+      "${VLLM_SITE}/vllm/v1/attention/backends/rocm_aiter_fa.py" \
+      "${VLLM_SITE}/vllm/distributed/eplb" \
+      "${VLLM_SITE}/vllm/config" \
+      "${VLLM_SITE}/vllm/v1/worker/gpu/sample" \
+      "${VLLM_SITE}/vllm/v1/worker/gpu/model_runner.py" \
+      "${VLLM_SITE}/vllm/v1/worker/gpu/eplb_utils.py" \
+      "${VLLM_SITE}/vllm/v1/worker/gpu/cudagraph_utils.py"
