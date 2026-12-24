@@ -1,0 +1,63 @@
+--- /media/NVME/var/tmp/andy_luo_3v7/ergo/c64_opt/build_p1/merged_vllm/vllm/models/ergo/amd/ops/moe.py.bak_pre_w2rows	2026-12-19 16:51:21.122514997 -0600
++++ /media/NVME/var/tmp/andy_luo_3v7/ergo/c64_opt/build_p1/merged_vllm/vllm/models/ergo/amd/ops/moe.py	2026-12-19 16:51:21.132514853 -0600
+@@ -64,6 +64,17 @@
+ )
+ 
+ 
++def _fused_ep_supports_w2_rows() -> bool:
++    """Whether the installed amd_kernels fused EP kernel reads w2_rows."""
++    try:
++        from amd_kernels.moe.fused_ep_mxfp4_relu2_norm_h8192_i4096_e32_top8_ranks8.host import (
++            ExpertWeights,
++        )
++    except Exception:
++        return False
++    return "w2_rows" in inspect.signature(ExpertWeights.from_shuffled).parameters
++
++
+ def relu2_row_skip_refusals(vllm_config) -> list[str]:
+     """Why `AmdKernelsConfig.ergo_relu2_row_skip` cannot run in this deployment
+     (every reason; none when it is off). The re-laid w2 has one reader, the
+@@ -84,10 +95,10 @@
+             "ergo_relu2_row_skip and monokernel exclude each other: the monokernel "
+             "reads the routed w2 in AITER's layout"
+         )
+-    if akr.ergo_fused_ep_prefill:
++    if akr.ergo_fused_ep_prefill and not _fused_ep_supports_w2_rows():
+         reasons.append(
+             "ergo_relu2_row_skip and ergo_fused_ep_prefill exclude each other: "
+-            "fused EP reads the routed w2 in AITER's layout"
++            "the installed amd_kernels fused EP does not support w2_rows"
+         )
+     pc = vllm_config.parallel_config
+     if not pc.enable_expert_parallel:
+@@ -704,8 +715,15 @@
+             _fused_ep_runtimes[key] = rt
+         mod = importlib.import_module(type(rt).__module__)
+         qc = experts.quant_config
++        w2_rows = bool(moe.akr_experts is not None and moe.akr_experts.w2_rows)
++        from_shuffled_params = inspect.signature(
++            mod.ExpertWeights.from_shuffled
++        ).parameters
++        if w2_rows and "w2_rows" not in from_shuffled_params:
++            return None
++        kwargs = {"w2_rows": True} if w2_rows else {}
+         weights = mod.ExpertWeights.from_shuffled(
+-            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
++            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale, **kwargs
+         )
+         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
+         norm_scale = ep.all_gather(
+@@ -714,10 +732,11 @@
+         if first:
+             rt.warm_up(weights, fp8_return=False)
+             logger.info_once(
+-                "Ergo moe_fused_ep: ON (world=%d, epr=%d, max_chunk=%d, BF16 combine)",
++                "Ergo moe_fused_ep: ON (world=%d, epr=%d, max_chunk=%d, BF16 combine, w2_rows=%s)",
+                 ep.world_size,
+                 epr,
+                 max_tokens,
++                w2_rows,
+             )
+         return cls(rt, weights, norm_scale, max_tokens)
+ 

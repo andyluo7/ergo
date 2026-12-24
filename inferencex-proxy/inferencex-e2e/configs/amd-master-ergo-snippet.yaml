@@ -1,0 +1,29 @@
+ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:
+  # Base: vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d
+  # (vLLM nightly 124544149 + vllm#74613, #74677, #75090, #74744, #75381 FP32 sequence-parallel reduce-scatter)
+  # + Inferact/amd-kernels@20e909d6f1 (#49, #50, #51, #54, #56, #57, #60, #61, #62, #64, #65)
+  # + vllm-project/vllm #72024, #75261, #75274, #75135, #75670, #75359, #74703, #74921, #75278
+  # + vllm_relu2_fep_w2rows.patch (wires w2_rows=True into AkrFusedEp.prepare() for relu2_row_skip + fused_ep_prefill)
+  # OCI manifest audited 40/40 tar+zstd layers, 0 magic-byte mismatches (Enroot/Pyxis vllm#73556 clean)
+  image: docker.io/aigmkt/ergo-vllm-261211:round16-p1p2-20261221@sha256:6aea61d4395dd04839cc32b04db7122a1d51721a9a6673b414f68e32c0e1c1f3
+  model: Amazon-FMR/Ergo
+  model-prefix: ergo
+  runner: cluster:mi355x-amds
+  precision: fp4
+  framework: vllm
+  multinode: false
+  srt-recipe-dir: ergo/vllm/mi355x-fp4-mtp
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [1], srt-recipe: 'agentic.yaml:override_tp8_amdk_c1' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [4], srt-recipe: 'agentic.yaml:override_tp8_amdk_c4' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [8], srt-recipe: 'agentic.yaml:override_tp8_amdk_c8' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [16], srt-recipe: 'agentic.yaml:override_tp8_amdk_c16' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [32], srt-recipe: 'agentic.yaml:override_tp8_amdk_c32' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [40], srt-recipe: 'agentic.yaml:override_tp8_amdk_c40' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [48], srt-recipe: 'agentic.yaml:override_tp8_amdk_c48' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [56], srt-recipe: 'agentic.yaml:override_tp8_amdk_c56' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [64], srt-recipe: 'agentic.yaml:override_tp8_amdk_c64' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [72], srt-recipe: 'agentic.yaml:override_tp8_amdk_c72' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [80], srt-recipe: 'agentic.yaml:override_tp8_amdk_c80' }
