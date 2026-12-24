@@ -2,11 +2,54 @@
 
 Results from tuning Ergo for the InferenceX AgentX (agentic coding) benchmark on 8x MI350X and 8x MI355X nodes (TP8 + EP8 and TP4 + EP4).
 
+## Official `3600s` AgentX vs Best InferenceX MI355X (`#50185133846`), B300 (`#48714534532`) & GB300 NVL72 (`#49339952378` + `#49421931868`) — MI355X Round 17 (Live EPLB + Peer-Pull Ulysses + Ring8 Monokernel + Phase 2 Mooncake DDR5, 2026-12-24)
+
+![Pareto, Total Throughput per Chip — MI355X Round 17 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300](pareto_mi355x_vs_b300_compliant.png)
+
+![Pareto, Total Tokens per $1 TCO — MI355X Round 17 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300](pareto_mi355x_vs_b300_tco_compliant.png)
+
+![Progression — MI355X Initial CI -> PR #5737 CI -> Round 16+MC -> Round 17 + Phase 2 Mooncake DDR5](pareto_mi355x_progression_r17.png)
+
+**Round 17 (HBM + Phase 2 Staged Unpinned Mooncake DDR5)** unifies **`mawong-amd`'s Dec 23 PR stack** ([PR #5 comment](https://github.com/andyluo7/ergo/pull/5#issuecomment-7974691551)) with our **Phase 2 Staged Unpinned Mooncake DDR5 offload stack** on top of `vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247` (`sp_reduce_scatter_fp32` already upstream, `9` `Inferact/amd-kernels` PRs `#66/#67/#70/#72/#80/#81/#82/#86/#87`, `8` pure CSV/JSON tuning configs from `ROCm/aiter#9624`, `19` pure-Python `vllm-project/vllm` PRs, plus our staged `256 MiB` `hipMemcpyBatchAsync` Mooncake DDR5 stack — full manifest & scripts in [`agentx/patches/round17/`](patches/round17/)):
+
+- **8-for-8 Round 17 HBM-Only Sweep (`c1–c80`, official `3600s`, `0` errors / `0` preemptions):** Reproduces and beats `mawong-amd`'s Dec 23 curve at every single concurrency point:
+  - **`c1–c32`** (`--monokernel` `#75669` + `ring_expert_copies: 8` `#74921`/`#75710` + `ergo_relu2_row_skip` `#75278` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` `#75334` + peer-pull Ulysses `#76270` + `pdraft` `#74703`): pushes **`c1` to `FR90 = 624.44`** (`ITL90 = 1.59 ms`, `TTFT90 = 355 ms`, `+24.3%` vs MI355X CI `#5737`, `+8.2%` vs GB300 NVL72 vLLM `577.3`), **`c16` to `14,671 @ 343.12 FR90`** (`+25.9% FR90` vs R16, beating GB300 `c14 SGL` on both axes!), and **`c32` to `30,938 @ 199.62 FR90`** (`+25.2% FR90` vs R16, beating GB300 NVL72 `c96` `27.0K @ 198.5` and `c36 SGL` `31.0K @ 181.6`!).
+  - **`c48–c80`** (live traffic-following EPLB `lpt_2d` `#77062` [`0` redundant experts, 100% precision-policy compliant!] + `--draft-kv-pool` `#72024` + peer-pull Ulysses `#76270` + `MBT=8192` + `ROCm/aiter#9624` MXFP8/BF16 GEMMs): pushes **`c48` to `40,663 @ 132.26 FR90` (`97.59M tok/$` — already above GB300 peak TCO `95.72M`!)**, **`c64` to `50,044 @ 88.31 FR90` (`120.10M tok/$`, `+46.2% FR90` vs MI355X CI `#5737`)**, and **`c80 HBM` to `54,045 @ 69.50 FR90` (`129.71M tok/$`, `+10.4% tput / +33.7% FR90` vs R16 HBM `c80`, `+1.2% tput / +4.5% FR90` vs `mawong-amd`'s `53,408 @ 66.53`)**.
+- **Round 17 × Phase 2 Staged Unpinned Mooncake DDR5 (`2.64 TiB`, `0.02–0.04 GiB` GTT/GPU — zero `#76999` pinned-memory page-table bloat!) Shatters the Single-Node MI355X Ceiling (`c96–c128`, official `3600s`, `0` errors / `0` preemptions):**
+  - **`c96 MC` (`s72`, `MBT=8192`, `psi=14`, `2.64 TiB` DDR5):** **`57,139.0 tok/s/chip`** (**`137.13M tok/$`**, `out/g = 456.6`, **`FR90 = 57.32`**, `KV = 96.03%` [`91.51% HBM + 4.52% MC`]) — beats GB300 SGLang `4G c56` on BOTH interactivity (`57.3 vs 53.2 FR90`) AND TCO (**`+43.3%`**)!
+  - **NEW ALL-TIME SINGLE-NODE MI355X PEAK — `c112 MC` (`s80`, `MBT=8192`, `psi=16`, `2.64 TiB` DDR5):** **`59,911.2 tok/s/chip`** (**`143.79M tok/$` TCO**, **`out/g = 484.4`**, **`FR90 = 49.47`**, `ITL90 = 19.41 ms`, `KV = 95.78%` [`87.33% HBM + 8.46% MC`], `13,933` reqs, `0` errors, `0` preemptions) —
+    - **`99.0%` of 32-GPU GB300 NVL72 vLLM `c384` raw per-chip peak (`60.53K`) on a single 8-GPU MI355X node** (`97.5%` of GB300 SGLang `4G c56` `61.42K`),
+    - **`1.50×` (`+50.2%`) GB300 NVL72 ALL-TIME BEST TCO (`95.72M tok/$`)** and **`2.15×` (`+115.2%`) B300 peak TCO (`66.81M tok/$`)**,
+    - **`+42.9%` vs B300 `c64` (`41.94K`)**, **`+35.7%` vs InferenceX MI355X CI `#5737` (`44.14K`)**, **`+15.2%` vs Round 16 + P2 Mooncake (`52.02K`)**, and **`+12.2%` vs `mawong-amd`'s HBM `c80` (`53.41K`)**!
+  - **NEW ALL-TIME OUTPUT THROUGHPUT PEAK — `c128 MC` (`s80`, `2.64 TiB` DDR5):** **`500.0 tok/s/chip` output (`4,000 tok/s` node output, `1.20M out tok/$`)** at `59,335.4 tok/s/chip` total (`46.70 FR90`, `KV = 95.41%` [`80.87% HBM + 14.54% MC`], `14,279` reqs, `0` errors / `0` preemptions) — surpassing even GB300 NVL72 SGLang's `460.3 out/g` by **`+8.6%`** and B300's `305.7` by **`+63.6%`**!
+
+### Full 12-Point Official `3600s` Round 17 + Phase 2 Mooncake Super-Pareto (`vultr-mi355x-6`, 100% Amazon Ergo Precision Policy Compliant)
+
+| Conc | Mode & Recipe (`TP8+EP8`, `MBT=8192`, `ulysses_prefill="full"`, peer-pull) | Total tok/s/GPU (vs `#5737` / B300) | Total Tok / `$1` TCO (`$1.50/hr`) | Output tok/s/GPU | Full-Resp P90 `FR90` (vs `#5737` / B300) | `ITL90` (`ms`) | TTFT p50 / p90 (ms) | KV Hit (`HBM + DDR5`) | OK / Err / Pre |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`c1`** | HBM: `K=6, s16, psi=96, mono+ring8+rskip, breakable_cg=1` | **3,924.7** (`+10.3%` / `+49.5%`) | **9.42M** (`2.25×` B300, `1.57×` GB300) | 23.5 | **624.44** (`+24.3%` / `+112.7%`, `> GB300 vLLM`) | 1.59 | 152 / 355 | 98.19% | 342 / 0 / 0 |
+| **`c4`** | HBM: `K=6, s16, psi=24, mono+ring8+rskip, breakable_cg=1` | **4,906.2** (`+6.5%` / `+19.4%`) | **11.77M** (`1.80×` B300) | 33.8 | **514.98** (`+30.1%` / `+92.6%`) | 1.90 | 108 / 306 | 97.31% | 747 / 0 / 0 |
+| **`c8`** | HBM: `K=6, s16, psi=32, mono+ring8+rskip, breakable_cg=1` | **8,434.2** (`+7.7%` / `+15.8%`) | **20.24M** (`1.74×` B300) | 58.3 | **419.99** (`+36.1%` / `+89.5%`) | 2.30 | 155 / 357 | 97.54% | 1,445 / 0 / 0 |
+| **`c16`** | HBM: `K=8, s24, psi=64, BSS, mono+ring8+rskip, breakable_cg=1` | **14,671.4** (`+3.1%` / `+7.8%`) | **35.21M** (`1.62×` B300, `> GB300 c14`) | 94.3 | **343.12** (`+39.9%` / `+97.4%`, `> GB300 c14`) | 2.82 | 347 / 869 | 97.20% | 2,713 / 0 / 0 |
+| **`c32`** | HBM: `K=8, s24, psi=24, BSS, mono+ring8+rskip, breakable_cg=1` | **30,938.4** (`+7.1%` / `+12.0%`) | **74.25M** (`1.69×` B300, `> GB300 c96/c36`) | 182.0 | **199.62** (`+40.2%` / `+80.6%`, `> GB300 c96/c36`) | 4.75 | 295 / 787 | 97.37% | 4,865 / 0 / 0 |
+| **`c48`** | HBM: `K=8, s48, psi=12, BSS, cg576, dkv=4.6, live EPLB` | **40,663.0** (`+1.5%` R16) | **97.59M** (**`> GB300 peak 95.7M`**) | 265.4 | **132.26** (`+12.3%` R16) | 7.28 | 290 / 774 | 97.15% | 7,409 / 0 / 0 |
+| **`c64`** | HBM: `K=8, s64, psi=8, BSS, cg576, dkv=4.6, live EPLB` | **50,043.7** (`+13.4%` / **`+19.3%`**) | **120.10M** (`1.80×` B300, **`+27.3%` GB300 c384**) | 362.8 | **88.31** (**`+46.2%`** / **`+71.7%`**) | 10.90 | 324 / 989 | 96.45% | 10,524 / 0 / 0 |
+| **`c80 MC`** | Mooncake: `K=6, s64, psi=14, gmu=0.91, dkv=4.0, EPLB, 2.64TiB` | **53,802.1** (`+21.9%` / `+28.3%`) | **129.13M** (`1.93×` B300, `1.35×` GB300) | 429.5 | **70.49** (`+1.0` vs HBM `c80`, `+37%` B300) | 13.54 | 1,030 / 2,367 | **96.21%** (`94.31 + 1.90`) | 12,052 / 0 / 0 |
+| **`c80 HBM`** | HBM: `K=6, s64, psi=14, BSS, cg576, dkv=4.5, live EPLB` | **54,045.4** (`+22.4%` / `+28.9%`) | **129.71M** (`1.94×` B300, **`1.36×` GB300**) | 431.6 | **69.50** (`+33.7%` vs R16 HBM `c80`) | 13.62 | 549 / 1,705 | 95.80% | 12,117 / 0 / 0 |
+| **`c96 MC`** | Mooncake: `K=6, s72, psi=14, gmu=0.91, dkv=3.5, EPLB, 2.64TiB` | **57,139.0** (`+29.4%` / `+36.2%`) | **137.13M** (`2.05×` B300, **`+43.3%` GB300**) | 456.6 | **57.32** (`> GB300 SGL c56 53.2`, `+23%` R16) | 16.73 | 1,206 / 3,763 | **96.03%** (`91.51 + 4.52`) | 13,024 / 0 / 0 |
+| **`c112 MC`** | Mooncake: `K=6, s80, psi=16, gmu=0.91, dkv=3.5, EPLB, 2.64TiB` | **59,911.2** (*ALL-TIME PEAK*; **`+42.9%`** B300) | **143.79M** (**`2.15×` B300**, **`1.50×` GB300**) | **484.4** | **49.47** (`+17.0%` vs R16+MC `c112` 42.3) | 19.41 | 1,823 / 7,350 | **95.78%** (`87.33 + 8.46`) | 13,933 / 0 / 0 |
+| *`c128 MC`* | Mooncake: `K=6, s80, psi=16, gmu=0.91, dkv=3.5, EPLB, 2.64TiB` | *59,335.4* (non-Pareto tot; *output peak!*) | *142.41M* (`1.20M out tok/$`) | ***500.0*** | *46.70* (`+38.7%` vs R16 `c128-s96`) | 20.54 | 2,495 / 14,161 | **95.41%** (`80.87 + 14.54`) | 14,279 / 0 / 0 |
+
+*`103,450` completed requests across all 12 official `3600s` Round 17 runs with **`0` errors** and **`0` preemptions**.*
+
+- **Real DSpark (`K=6` Block Rejection) 400q GSM8K Accuracy Gates (PASS, `0` truncated):**
+  - **Gate A (`c1–c32` config:** `--monokernel` + `ring_expert_copies: 8` + `ergo_relu2_row_skip` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + peer-pull Ulysses + fused-EP prefill): **`393 / 400 = 98.25%`** (`truncated=0`, `38s` wall)
+  - **Gate B Pass 1 (`c64–c128` config:** live EPLB `lpt_2d` [`0` redundant experts] + `--draft-kv-pool 4.5` + peer-pull Ulysses + `2.64 TiB` Mooncake DDR5, fresh): **`391 / 400 = 97.75%`** (`truncated=0`, `54s` wall)
+  - **Gate B Pass 2 (forced 100% DDR5 reload** after `POST /reset_prefix_cache?reset_external_cache=false`): **`394 / 400 = 98.50%`** (`truncated=0`, `31s` wall, `lookup_exists = 0.133 ms` avg)
+- **Round 17 build manifest, Dockerfile, Mooncake patches & scripts:** [`agentx/patches/round17/`](patches/round17/).
+- **Raw sanitized summary & CSV:** [`agentx/results/round17-official-3600s/summary.json`](results/round17-official-3600s/summary.json), [`agentx/pareto_mi355x_vs_b300_official_3600s.csv`](pareto_mi355x_vs_b300_official_3600s.csv).
+
 ## Official `3600s` AgentX vs Best InferenceX MI355X (`#50185133846`), B300 (`#48714534532`) & GB300 NVL72 (`#49339952378` + `#49421931868`) — MI355X Round 16 (Phase 1 + Phase 2 Mooncake DDR5, 2026-12-22)
-
-![Pareto, Total Throughput per Chip — MI355X Round 16 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300](pareto_mi355x_vs_b300_compliant.png)
-
-![Pareto, Total Tokens per $1 TCO — MI355X Round 16 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300](pareto_mi355x_vs_b300_tco_compliant.png)
 
 ![Progression — MI355X Initial CI -> PR #5737 CI -> Round 16 HBM -> Round 16 + Phase 2 Mooncake DDR5](pareto_mi355x_progression_r16.png)
 
