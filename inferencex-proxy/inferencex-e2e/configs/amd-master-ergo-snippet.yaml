@@ -1,0 +1,51 @@
+# Drop-in replacement entries for SemiAnalysisAI/InferenceX:
+#   configs/amd-master.yaml -> ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels (Stage A: HBM c1-c80)
+#                           -> ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels-mooncake (Stage B: 2 TiB Mooncake DDR5 c96-c128)
+#
+# All 11 points (Stage A + Stage B) run from ONE pre-built, OCI-audited image (37/37 zstd->zstd, 0 mismatches).
+
+# Stage A — Round 18 HBM-Only Frontier (c1–c80: c1 636.0 FR90 [> GB300 SGL 634.1], c80 57.4K @ 77.4 FR90)
+ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:
+  # Built from vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247
+  # + Inferact/amd-kernels #66/#67/#70/#72/#80/#81/#82/#86/#87 (w/ #70/#82 a_ring fix)
+  # + ROCm/aiter#9624 GEMM configs + R18 pure-Python vLLM PR stack + #75278/#77062 bridge.
+  # 100% Amazon Ergo Precision Policy compliant (BF16 Q, FP8 global KV only, sp_reduce_scatter_fp32, live EPLB lpt_2d 0 redundant experts).
+  image: docker.io/aigmkt/ergo-vllm-261211:round18-20261226@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351
+  model: Amazon-FMR/Ergo
+  model-prefix: ergo
+  runner: cluster:mi355x-amds
+  precision: fp4
+  framework: vllm
+  multinode: false
+  srt-recipe-dir: ergo/vllm/mi355x-fp4-mtp
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [1],  srt-recipe: 'agentic.yaml:override_tp8_amdk_c1' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [4],  srt-recipe: 'agentic.yaml:override_tp8_amdk_c4' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [8],  srt-recipe: 'agentic.yaml:override_tp8_amdk_c8' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [16], srt-recipe: 'agentic.yaml:override_tp8_amdk_c16' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [32], srt-recipe: 'agentic.yaml:override_tp8_amdk_c32' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [48], srt-recipe: 'agentic.yaml:override_tp8_amdk_c48' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [64], srt-recipe: 'agentic.yaml:override_tp8_amdk_c64' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [80], srt-recipe: 'agentic.yaml:override_tp8_amdk_c80' }
+
+# Stage B — Round 18 + Phase 2 Staged Unpinned Mooncake DDR5 (c96–c128: 65.7K @ 51.0 FR90, 157.6M tok/$)
+ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels-mooncake:
+  # Same audited Round 18 image with 2.0 TiB unpinned host DDR5 (256GB x 8 embedded Mooncake segments)
+  # via staged 256 MiB hipMemcpyBatchAsync SDMA PUT/GET (0.02-0.04 GiB TTM GTT/GPU),
+  # max_num_inflight_kv_loads=12, 2-stage hybrid lookup + --draft-kv-pool composition + non-blocking prefetch.
+  image: docker.io/aigmkt/ergo-vllm-261211:round18-20261226@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351
+  model: Amazon-FMR/Ergo
+  model-prefix: ergo
+  runner: cluster:mi355x-amds
+  precision: fp4
+  framework: vllm
+  multinode: false
+  srt-recipe-dir: ergo/vllm/mi355x-fp4-mtp
+  scenarios:
+    agentic-coding:
+    - search-space:
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [96],  srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c96' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [112], srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c112' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [128], srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c128' }
