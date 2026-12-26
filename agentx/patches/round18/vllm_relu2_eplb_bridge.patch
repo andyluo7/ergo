@@ -1,0 +1,32 @@
+commit ee9d1d38c8f45f3a69fe96281d6c90152c7aa6fa
+Author: andyluo7 <andy.luo@amd.com>
+Date:   Fri Dec 25 03:05:53 2026 -0600
+
+    [ROCm][Ergo] Compose ergo_relu2_row_skip (#75278) with slot-labeled live EPLB (#77062)
+
+diff --git a/vllm/models/ergo/amd/ops/moe.py b/vllm/models/ergo/amd/ops/moe.py
+index c50242925a..cdcf26affa 100644
+--- a/vllm/models/ergo/amd/ops/moe.py
++++ b/vllm/models/ergo/amd/ops/moe.py
+@@ -104,10 +104,17 @@ def relu2_row_skip_refusals(vllm_config) -> list[str]:
+             "TP-sharded copy is sliced from the routed w2 in AITER's layout"
+         )
+     if pc.enable_eplb:
+-        reasons.append(
+-            "ergo_relu2_row_skip and EPLB exclude each other: the route's fixed "
+-            "slot map would miss the rebalancing"
+-        )
++        # #77062 slot_labels moves expert rows in place (preserving w2_rows)
++        # and permutes router rows so moe_experts/moe_fused_ep never consult a
++        # slot map. Only refuse EPLB when slot-labeled fused-EP cannot run.
++        from ..model import ErgoShardingPlan
++
++        if ErgoShardingPlan(vllm_config).fused_ep_min is None:
++            reasons.append(
++                "ergo_relu2_row_skip and EPLB exclude each other without "
++                "slot-labeled fused-EP prefill: the route's fixed slot map "
++                "would miss the rebalancing"
++            )
+     if vllm_config.weight_transfer_config is not None:
+         reasons.append(
+             "ergo_relu2_row_skip and weight transfer exclude each other: "
