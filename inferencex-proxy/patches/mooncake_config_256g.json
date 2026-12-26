@@ -4,7 +4,7 @@
   "protocol": "tcp",
   "device_name": "",
   "mode": "embedded",
-  "global_segment_size": "330GB",
+  "global_segment_size": "256GB",
   "local_buffer_size": "128MB",
   "enable_offload": false
 }

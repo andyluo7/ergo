@@ -1,19 +1,20 @@
-# Reproducible Python + config overlay for MI355X Ergo Round 17 (Stage A HBM + Stage B Mooncake DDR5).
+# Reproducible Python + config overlay for MI355X Ergo Round 18 (Stage A HBM + Stage B 2 TiB Mooncake DDR5).
 # Pre-built, Enroot/Pyxis-audited image (37/37 zstd->zstd OCI layers, 0 mismatches):
-#   docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+#   docker.io/aigmkt/ergo-vllm-261211:round18-20261226@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351
 #
-# Rebuild from scratch (see patches/MANIFEST.md for exact commit SHAs of all 19 vLLM PRs,
-# 9 Inferact/amd-kernels PRs, 8 ROCm/aiter#9624 configs, and Phase 2 Mooncake patches):
-#   podman build --format oci -f Dockerfile.overlay -t docker.io/aigmkt/ergo-vllm-261211:round17-20261224 .
-#   podman push --format oci --compression-format zstd --force-compression docker.io/aigmkt/ergo-vllm-261211:round17-20261224
+# Rebuild from scratch (see patches/MANIFEST.md for exact commit SHAs of all vLLM PRs,
+# 9 Inferact/amd-kernels PRs + #70/#82 a_ring fix, 8 ROCm/aiter#9624 configs,
+# #75278/#77062 relu2_row_skip + live EPLB bridge, and Phase 2 Mooncake patches):
+#   podman build --format oci -f Dockerfile.overlay -t docker.io/aigmkt/ergo-vllm-261211:round18-20261226 .
+#   podman push --format oci --compression-format zstd --force-compression docker.io/aigmkt/ergo-vllm-261211:round18-20261226
 FROM docker.io/vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247
 
 ARG VLLM_SITE=/usr/local/lib/python3.14/dist-packages
 
 # Overlay context directories produced per patches/MANIFEST.md:
-#   amd_kernels/   -> Inferact/amd-kernels main@3b70bbe + PRs #66,#67,#70,#72,#80,#81,#82,#86,#87 (HEAD 9d194d2)
+#   amd_kernels/   -> Inferact/amd-kernels main@3b70bbe + PRs #66,#67,#70,#72,#80,#81,#82,#86,#87 (HEAD 64b53bf)
 #   aiter_overlay/ -> 8 pure CSV/JSON files from ROCm/aiter#9624 @ 568df6198e
-#   vllm_overlay/  -> 68 modified Python files from vllm@c389fd6f + 19 PRs + Phase 2 Mooncake scripts
+#   vllm_overlay/  -> modified Python files from vllm@c389fd6f + R18 PR stack + #75278/#77062 bridge + Phase 2 Mooncake (HEAD ee9d1d38c8)
 COPY amd_kernels /tmp/amd_kernels_new
 COPY aiter_overlay /tmp/aiter_overlay
 COPY vllm_overlay /tmp/vllm_overlay
@@ -32,6 +33,7 @@ RUN rm -rf "${VLLM_SITE}/amd_kernels" && \
       "${VLLM_SITE}/vllm/distributed/eplb" \
       "${VLLM_SITE}/vllm/config" \
       "${VLLM_SITE}/vllm/v1/worker/gpu/sample" \
+      "${VLLM_SITE}/vllm/v1/worker/gpu/spec_decode" \
       "${VLLM_SITE}/vllm/v1/worker/gpu/model_runner.py" \
       "${VLLM_SITE}/vllm/v1/worker/gpu/eplb_utils.py" \
       "${VLLM_SITE}/vllm/v1/worker/gpu/cudagraph_utils.py"

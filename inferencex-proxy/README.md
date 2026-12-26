@@ -1,18 +1,18 @@
-# SemiAnalysis InferenceX / AgentX Proxy Submission Package — MI355X Round 17 (Stage A HBM + Stage B Phase 2 Mooncake DDR5)
+# SemiAnalysis InferenceX / AgentX Proxy Submission Package — MI355X Round 18 (Stage A HBM + Stage B `2 TiB` Phase 2 Mooncake DDR5)
 
-![MI355X Round 17 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300 — Total Throughput per Chip](pareto_mi355x_r17_vs_best.png)
+![MI355X Round 18 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300 — Total Throughput per Chip](pareto_mi355x_r18_vs_best.png)
 
-![MI355X Round 17 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300 — Total Tokens per $1 TCO](pareto_mi355x_r17_vs_best_tco.png)
+![MI355X Round 18 + Phase 2 Mooncake vs Best InferenceX MI355X, B300 & GB300 — Total Tokens per $1 TCO](pareto_mi355x_r18_vs_best_tco.png)
 
-![MI355X Optimization Progression — Initial CI -> #5737 CI -> Round 16+MC -> Round 17 + Phase 2 Mooncake](pareto_mi355x_r17_progression.png)
+![MI355X Optimization Progression — Initial CI -> #5737 CI -> Round 17+MC -> Round 18 + Phase 2 Mooncake](pareto_mi355x_r18_progression.png)
 
-Drop-in proxy submission package updating merged **`SemiAnalysisAI/InferenceX#5737`** (CI `#50185133846`) with **MI355X Round 17**, unifying **`mawong-amd`'s Dec 23 PR stack** ([`andyluo7/ergo#5#issuecomment-7974691551`](https://github.com/andyluo7/ergo/pull/5#issuecomment-7974691551)) and our **Phase 2 Staged Unpinned Mooncake DDR5 stack** (`2.64 TiB` DDR5, `0.02–0.04 GiB` GTT/GPU).
+Drop-in proxy submission package updating merged **`SemiAnalysisAI/InferenceX#5737`** (CI `#50185133846`) with **MI355X Round 18**, incorporating all feedback from `@mawong-amd`'s Dec 25 notes ([`andyluo7/ergo#6#issuecomment-8058134802`](https://github.com/andyluo7/ergo/pull/6#issuecomment-8058134802)) on top of our **Phase 2 Staged Unpinned Mooncake DDR5 stack** (`2.0 TiB` DDR5, `0.02–0.04 GiB` GTT/GPU, `max_num_inflight_kv_loads=12`).
 
 ## Pre-Built, Audited Docker Image (Ready for Immediate Option 2 Submission)
 
 - **Image (pinned immutable digest):**
   ```
-  docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+  docker.io/aigmkt/ergo-vllm-261211:round18-20261226@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351
   ```
   *(also tagged `:latest`)*
 - **OCI / Enroot-Pyxis (`vllm#73556`) audit:** `application/vnd.oci.image.manifest.v1+json`, **`37/37` layers verified `zstd -> zstd`, `0` mediaType/magic mismatches**.
@@ -22,40 +22,35 @@ Drop-in proxy submission package updating merged **`SemiAnalysisAI/InferenceX#57
 
 | Stage | Conc | Total tok/s/GPU (vs `#5737` / B300) | TCO (`M tok/$` @ `$1.50/hr`) | Out tok/s/GPU | `FR90` (vs `#5737` / B300) | `ITL90` (`ms`) | TTFT p50/p90 (`ms`) | KV Hit (`HBM + DDR5`) | OK / Err / Pre |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Stage A (HBM)** | **`c1`** | **3,924.7** (`+10.3%` / `+49.5%`) | **9.42M** | 23.5 | **624.44** (`+24.3%` / `+112.7%`, `> GB300 vLLM`) | 1.59 | 152 / 355 | 98.19% | 342 / 0 / 0 |
-| **Stage A (HBM)** | **`c4`** | **4,906.2** (`+6.5%` / `+19.4%`) | **11.77M** | 33.8 | **514.98** (`+30.1%` / `+92.6%`) | 1.90 | 108 / 306 | 97.31% | 747 / 0 / 0 |
-| **Stage A (HBM)** | **`c8`** | **8,434.2** (`+7.7%` / `+15.8%`) | **20.24M** | 58.3 | **419.99** (`+36.1%` / `+89.5%`) | 2.30 | 155 / 357 | 97.54% | 1,445 / 0 / 0 |
-| **Stage A (HBM)** | **`c16`** | **14,671.4** (`+3.1%` / `+7.8%`) | **35.21M** | 94.3 | **343.12** (`+39.9%` / `+97.4%`, `> GB300 c14`) | 2.82 | 347 / 869 | 97.20% | 2,713 / 0 / 0 |
-| **Stage A (HBM)** | **`c32`** | **30,938.4** (`+7.1%` / `+12.0%`) | **74.25M** | 182.0 | **199.62** (`+40.2%` / `+80.6%`, `> GB300 c96/c36`) | 4.75 | 295 / 787 | 97.37% | 4,865 / 0 / 0 |
-| **Stage A (HBM)** | **`c48`** | **40,663.0** (`+1.5%` R16) | **97.59M** (`> GB300 peak`) | 265.4 | **132.26** (`+12.3%` R16) | 7.28 | 290 / 774 | 97.15% | 7,409 / 0 / 0 |
-| **Stage A (HBM)** | **`c64`** | **50,043.7** (`+13.4%` / **`+19.3%`**) | **120.10M** (`1.80×` B300) | 362.8 | **88.31** (**`+46.2%`** / **`+71.7%`**) | 10.90 | 324 / 989 | 96.45% | 10,524 / 0 / 0 |
-| **Stage A (HBM)** | **`c80`** | **54,045.4** (`+22.4%` / `+28.9%`) | **129.71M** (`1.36×` GB300) | 431.6 | **69.50** (`+33.7%` vs R16 c80) | 13.62 | 549 / 1,705 | 95.80% | 12,117 / 0 / 0 |
-| **Stage B (Mooncake)** | **`c80 MC`** | **53,802.1** (`+21.9%` / `+28.3%`) | **129.13M** (`1.35×` GB300) | 429.5 | **70.49** (`+1.0` vs HBM c80) | 13.54 | 1,030 / 2,367 | **96.21%** (`94.31+1.90`) | 12,052 / 0 / 0 |
-| **Stage B (Mooncake)** | **`c96 MC`** | **57,139.0** (`+29.4%` / `+36.2%`) | **137.13M** (`1.43×` GB300) | 456.6 | **57.32** (`> GB300 SGL c56 53.2`) | 16.73 | 1,206 / 3,763 | **96.03%** (`91.51+4.52`) | 13,024 / 0 / 0 |
-| **Stage B (Mooncake)** | **`c112 MC`** | **59,911.2** (**PEAK**; `+42.9%` B300) | **143.79M** (**`1.50×` GB300, `2.15×` B300**) | **484.4** | **49.47** (`99%` GB300 vLLM peak on 8 GPUs!) | 19.41 | 1,823 / 7,350 | **95.78%** (`87.33+8.46`) | 13,933 / 0 / 0 |
-| *Stage B (optional)* | *`c128 MC`* | *59,335.4* | *142.41M* (`1.20M out/$`) | ***500.0*** | *46.70* | 20.54 | 2,495 / 14,161 | **95.41%** (`80.87+14.54`) | 14,279 / 0 / 0 |
+| **Stage A (HBM)** | **`c1`** | **3,928.4** (`+10.4%` / `+49.6%`) | **9.43M** | 23.6 | **636.00** (`+26.6%` / `+116.7%`, **`> GB300 SGL 634.1`**) | 1.57 | 142 / 329 | 98.17% | 346 / 0 / 0 |
+| **Stage A (HBM)** | **`c4`** | **5,204.3** (`+13.0%` / `+26.6%`) | **12.49M** | 35.1 | **515.35** (`+30.2%` / `+92.7%`) | 1.87 | 101 / 258 | 97.44% | 767 / 0 / 0 |
+| **Stage A (HBM)** | **`c8`** | **8,491.3** (`+8.4%` / `+16.6%`) | **20.38M** | 58.5 | **433.70** (`+40.6%` / `+95.7%`) | 2.25 | 147 / 332 | 97.56% | 1,448 / 0 / 0 |
+| **Stage A (HBM)** | **`c16`** | **14,680.4** (`+3.2%` / `+7.8%`) | **35.23M** | 94.4 | **354.71** (`+44.6%` / `+104.1%`, `> GB300 c14`) | 2.73 | 329 / 810 | 97.19% | 2,716 / 0 / 0 |
+| **Stage A (HBM)** | **`c32`** | **31,147.8** (`+7.8%` / `+12.8%`) | **74.75M** | 183.5 | **214.38** (`+50.6%` / `+94.0%`, `> GB300 c96/c36`) | 4.45 | 279 / 759 | 97.38% | 4,880 / 0 / 0 |
+| **Stage A (HBM)** | **`c48`** | **42,310.8** (`+4.1%` R17, `> GB300 c160`) | **101.55M** (`> GB300 peak`) | 276.5 | **158.89** (`+20.1%` R17) | 6.06 | 247 / 676 | 97.18% | 7,709 / 0 / 0 |
+| **Stage A (HBM)** | **`c64`** | **53,849.7** (`+22.0%` / `+28.4%`) | **129.24M** (`1.93×` B300) | 382.2 | **106.15** (`+75.7%` / `+106.4%`) | 9.09 | 273 / 837 | 96.56% | 10,969 / 0 / 0 |
+| **Stage A (HBM)** | **`c80`** | **57,405.5** (`+30.1%` / `+36.9%`) | **137.77M** (`1.44×` GB300) | 455.2 | **77.35** (`+11.3%` R17) | 12.22 | 468 / 1,631 | 95.78% | 12,702 / 0 / 0 |
+| **Stage B (2 TiB MC)** | **`c96`** | **61,646.0** (`+39.7%` / `+47.0%`) | **147.95M** (`1.55×` GB300) | 491.5 | **69.63** (`+21.5%` R17, `+30.9%` GB300 SGL) | 13.77 | 986 / 2,485 | **95.98%** (`91.79 + 4.19`, `2.74 TB`) | 13,887 / 0 / 0 |
+| **Stage B (2 TiB MC)** | **`c112`** | **65,251.9** (`+47.8%` / `+55.6%`) | **156.60M** (`1.64×` GB300) | 518.2 | **57.82** (`+16.9%` R17, `> GB300 SGL c56`) | 16.74 | 1,119 / 4,392 | **95.88%** (`88.65 + 7.23`, `4.99 TB`) | 14,890 / 0 / 0 |
+| **Stage B (2 TiB MC)** | **`c128`** | **65,683.7** (**`+8.5%` GB300 vLLM**) | **157.64M** (**`1.65×` GB300 / `2.36×` B300**) | **544.2** | **50.95** (`+9.1%` R17) | 18.92 | 1,312 / 7,504 | **95.38%** (`81.83 + 13.55`, `9.40 TB`) | 15,287 / 0 / 0 |
 
-*`103,450` completed requests across all 12 official `3600s` runs with **`0` errors** and **`0` preemptions**.*
+*`85,601` requests across all 11 official `3600s` runs with **`0` errors** and **`0` preemptions** (all 11 points strictly Pareto-optimal).*
 
-## Real-DSpark (`K=6` Block Rejection) 400q GSM8K Accuracy Gates (`0` truncated)
+## Real DSpark (`K=6` Block Rejection) 400q GSM8K Accuracy Gates (PASS, `0` truncated)
 
-- **Gate A (`c1–c32` Stage A config:** `--monokernel` + `ring_expert_copies: 8` + `ergo_relu2_row_skip` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + peer-pull Ulysses): **`393 / 400 = 98.25%`** (`38s` wall)
-- **Gate B Pass 1 (`c64–c128` Stage A+B config:** live EPLB `lpt_2d` [`0` redundant experts] + `--draft-kv-pool 4.5` + `2.64 TiB` Mooncake DDR5, fresh): **`391 / 400 = 97.75%`** (`54s` wall)
-- **Gate B Pass 2 (100% forced DDR5 reload** after `POST /reset_prefix_cache?reset_external_cache=false`): **`394 / 400 = 98.50%`** (`31s` wall, `lookup_exists = 0.133 ms` avg)
+- **Gate A (`c1–c32` config):** **`392 / 400 = 98.00%`** (`truncated=0`, `33s` wall)
+- **Gate B Pass 1 (`c48–c128` config: `ergo_relu2_row_skip=true` + live EPLB `lpt_2d` + `--draft-kv-pool 4.5` + `2 TiB` Mooncake DDR5 `inflight=12`):** **`393 / 400 = 98.25%`** (`truncated=0`, `49s` wall)
+- **Gate B Pass 2 (forced 100% DDR5 reload after `POST /reset_prefix_cache?reset_external_cache=false`):** **`392 / 400 = 98.00%`** (`truncated=0`, `17s` wall, `lookup_exists = 0.127 ms` avg)
 
-## Drop-In Files for `SemiAnalysisAI/InferenceX`
+## Upstream Mooncake / Scheduler PR Status
 
-- [`inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/ergo/vllm/mi355x-fp4-mtp/agentic.yaml`](inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/ergo/vllm/mi355x-fp4-mtp/agentic.yaml) — Contains both **Stage A (`override_tp8_amdk_c1..c80`)** and **Stage B (`override_tp8_amdk_mc_c80..c128`)** with native `srt-slurm` schema 2 `services: [mooncake-master]` + embedded `330GB × 8` DDR5 preamble.
-- [`inferencex-e2e/configs/amd-master-ergo-snippet.yaml`](inferencex-e2e/configs/amd-master-ergo-snippet.yaml) — Matrix entries for both Stage A and Stage B pinned to `docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390`.
-- [`inferencex-e2e/perf-changelog-snippet.yaml`](inferencex-e2e/perf-changelog-snippet.yaml) — Changelog entry.
-- [`patches/`](patches/) & [`Dockerfile.overlay`](Dockerfile.overlay) — Complete build manifest (`MANIFEST.md`) and Phase 2 Mooncake scripts.
+1. **ROCm staged `hipMemcpyBatchAsync` SDMA host-staging:** [`vllm-project/vllm#77455`](https://github.com/vllm-project/vllm/pull/77455) (open, zero CUDA impact)
+2. **Opt-in fast 2-stage hybrid lookup + `lookup_one_namespace` + local `preferred_segment` + `--draft-kv-pool` `pool_id` resolution:** [`vllm-project/vllm#77462`](https://github.com/vllm-project/vllm/pull/77462) (open, zero CUDA impact)
+3. **Scheduler `async_kv_waiting` non-blocking prefetch & HoL graduation under `prefill_schedule_interval > 1`:** signed & tested on [`andyluo7/vllm@perf/scheduler-async-kv-waiting-hol`](https://github.com/andyluo7/vllm/tree/perf/scheduler-async-kv-waiting-hol) (`412/412` unit tests + 4/5 exact reproducer; ready to open once `vllm-project/vllm` lifts its temporary collaborator-only PR restriction)
 
-## Upstreaming Paths (Option 1 vs Option 2)
+## Contents of This Package
 
-- **Option 2 (Immediate drop-in PR to `SemiAnalysisAI/InferenceX`):** Copy the 3 files under `inferencex-e2e/` into a branch of `SemiAnalysisAI/InferenceX` and open the PR pointing directly at our audited image `docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390`. You can submit Stage A (`c1–c80` HBM) alone or Stage A + Stage B (`c80–c112` Mooncake DDR5) together.
-- **Option 1 (Pure upstream nightly image):**
-  - **Stage A (`c1–c80` HBM):** All 28 upstream PRs already exist (`18` open in `vllm-project/vllm` — `#75913` was folded into `#76943` — `9` open in `Inferact/amd-kernels`, `ROCm/aiter#9624`). Once merged into a vLLM ROCm nightly, swap only `image:` in `amd-master.yaml`.
-  - **Stage B (`c80–c112` Mooncake DDR5):** Requires **3 new `vllm-project/vllm` PRs** built from [`patches/`](patches/):
-    1. ROCm staged `hipMemcpyBatchAsync` SDMA host staging in `mooncake_store/store_service.py` (`write_store_service_v3.py`; complements NVIDIA CUDA `#74280`).
-    2. 2-stage hybrid lookup + `lookup_one_namespace` + `lookup_from_local_hit` + local `preferred_segment` + `--draft-kv-pool` composition (`patch_vllm_mooncake_r17.py`).
-    3. Scheduler `async_kv_waiting` non-blocking prefetch & HoL graduation under `prefill_schedule_interval > 1` (`patch_vllm_scheduler_p2_r17.py`).
+- `inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/ergo/vllm/mi355x-fp4-mtp/agentic.yaml` — drop-in Stage A (`override_tp8_amdk_c1..c80`) + Stage B (`override_tp8_amdk_mc_c96..c128`) recipes
+- `inferencex-e2e/configs/amd-master-ergo-snippet.yaml` — drop-in `configs/amd-master.yaml` entries pinned to `@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351`
+- `inferencex-e2e/perf-changelog-snippet.yaml` — ready-to-paste `perf-changelog.yaml` entry
+- `Dockerfile.overlay` & `patches/` — complete build manifest (`MANIFEST.md`), `#75278/#77062` bridge (`vllm_relu2_eplb_bridge.patch`), `#70/#82` `a_ring` fix (`amd_kernels_70_82_aring_fix.patch`), `mooncake_config_256g.json`, and Phase 2 Mooncake scripts

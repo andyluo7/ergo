@@ -1,15 +1,16 @@
-# Stage A — Round 17 HBM-Only Frontier (c1–c80, 54.0K @ 69.5 FR90, c1 624.4 FR90)
+# Drop-in replacement entries for SemiAnalysisAI/InferenceX:
+#   configs/amd-master.yaml -> ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels (Stage A: HBM c1-c80)
+#                           -> ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels-mooncake (Stage B: 2 TiB Mooncake DDR5 c96-c128)
+#
+# All 11 points (Stage A + Stage B) run from ONE pre-built, OCI-audited image (37/37 zstd->zstd, 0 mismatches).
+
+# Stage A — Round 18 HBM-Only Frontier (c1–c80: c1 636.0 FR90 [> GB300 SGL 634.1], c80 57.4K @ 77.4 FR90)
 ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:
-  # Base: vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247
-  #   (includes sp_reduce_scatter_fp32 in vllm/models/ergo/amd/ops/sequence_parallel.py)
-  # + Inferact/amd-kernels #66, #67, #70, #72, #80, #81, #82, #86, #87 (merged cleanly onto 3b70bbe -> 9d194d2)
-  # + ROCm/aiter#9624 @ 568df6198e (8 pure CSV/JSON GEMM tuning configs)
-  # + 19 pure-Python vllm-project/vllm PRs: #75261, #75274, #75359, #75670, #75766, #75375,
-  #   #75710, #76270, #76533, #76943, #74703, #74752, #75334, #75913 (folded into #76943),
-  #   #74921, #75278, #75669, #77062 (live dynamic EPLB lpt_2d, 0 redundant experts), #72024 (--draft-kv-pool)
-  # + Phase 2 Staged Unpinned Mooncake DDR5 stack (inactive when kv-transfer-config is unset)
-  # OCI manifest audited: 37/37 layers zstd -> zstd (0 mismatches, Enroot/Pyxis vllm#73556 clean)
-  image: docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+  # Built from vllm/vllm-openai-rocm:nightly-c389fd6fa035d0f650b1ceb9e653d3a9dcbd1247
+  # + Inferact/amd-kernels #66/#67/#70/#72/#80/#81/#82/#86/#87 (w/ #70/#82 a_ring fix)
+  # + ROCm/aiter#9624 GEMM configs + R18 pure-Python vLLM PR stack + #75278/#77062 bridge.
+  # 100% Amazon Ergo Precision Policy compliant (BF16 Q, FP8 global KV only, sp_reduce_scatter_fp32, live EPLB lpt_2d 0 redundant experts).
+  image: docker.io/aigmkt/ergo-vllm-261211:round18-20261226@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351
   model: Amazon-FMR/Ergo
   model-prefix: ergo
   runner: cluster:mi355x-amds
@@ -29,13 +30,12 @@ ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels:
       - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [64], srt-recipe: 'agentic.yaml:override_tp8_amdk_c64' }
       - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: none, conc-list: [80], srt-recipe: 'agentic.yaml:override_tp8_amdk_c80' }
 
-# Stage B — Round 17 + Phase 2 Staged Unpinned Mooncake DDR5 (c80–c112, 59.9K @ 49.5 FR90, 143.8M tok/$)
+# Stage B — Round 18 + Phase 2 Staged Unpinned Mooncake DDR5 (c96–c128: 65.7K @ 51.0 FR90, 157.6M tok/$)
 ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels-mooncake:
-  # Same audited Round 17 image with 2.64 TiB unpinned host DDR5 (330GB x 8 embedded Mooncake segments)
+  # Same audited Round 18 image with 2.0 TiB unpinned host DDR5 (256GB x 8 embedded Mooncake segments)
   # via staged 256 MiB hipMemcpyBatchAsync SDMA PUT/GET (0.02-0.04 GiB TTM GTT/GPU),
-  # 2-stage hybrid lookup + --draft-kv-pool composition + non-blocking async_kv_waiting prefetch.
-  # Optional c128 point (override_tp8_amdk_mc_c128) reaches 500.0 tok/s/chip output peak.
-  image: docker.io/aigmkt/ergo-vllm-261211:round17-20261224@sha256:c3eb60a8f82a66b6c776fce981358453e4ad4237e0ccb0ff3d394fbc9e657390
+  # max_num_inflight_kv_loads=12, 2-stage hybrid lookup + --draft-kv-pool composition + non-blocking prefetch.
+  image: docker.io/aigmkt/ergo-vllm-261211:round18-20261226@sha256:186d1c5fa6a8408bba89b2cd1918ad53fdea88046d11f2af59ff62eb5f3dd351
   model: Amazon-FMR/Ergo
   model-prefix: ergo
   runner: cluster:mi355x-amds
@@ -46,6 +46,6 @@ ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels-mooncake:
   scenarios:
     agentic-coding:
     - search-space:
-      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [80],  srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c80' }
       - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [96],  srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c96' }
       - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [112], srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c112' }
+      - { gpus-per-worker: 8, tp: 8, ep: 8, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: mooncake }, conc-list: [128], srt-recipe: 'agentic.yaml:override_tp8_amdk_mc_c128' }

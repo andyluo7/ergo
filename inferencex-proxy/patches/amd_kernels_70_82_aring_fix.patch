@@ -1,0 +1,145 @@
+commit 64b53bf57cd7515a99ed24ef80f294fbd6f668c5
+Merge: 38db212 5d1ed9e
+Author: andyluo7 <andy.luo@amd.com>
+Date:   Fri Dec 25 02:59:10 2026 -0600
+
+    Merge branch 'pr-82' into r18-merged
+    
+    # Conflicts:
+    #       amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/README.md
+    #       amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
+    #       amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+    #       tests/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/test_ring.py
+
+diff --cc amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
+index cf859ee,0d2d430..f549a9b
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/host.py
+@@@ -47,8 -39,10 +47,10 @@@ DISPATCH = 
+      (MAX_TOKENS, (32, 1, 3, 4, 3, 256, 4, 3, 3, 4, 4)),
+  )
+  SORT_TIERS = (16, 32, 64, 128, 192, 256, 384, 448, 512, 768, MAX_TOKENS)
++ # token counts whose ring plan balances expert costs in the row layout (72: the smallest with a served gain)
++ RING_COST_TOKENS = (72, 256)
+  WARM_UP_TOKENS = tuple(sorted(set(SORT_TIERS) | {bound for bound, _ in DISPATCH}
+-                               | {SORTED_DECODE_TOKENS[False][0] - 1, 2 * MAX_TOKENS}))
+ -                              | {RING_COST_TOKENS[0] - 1, 2 * MAX_TOKENS}))
+++                              | {SORTED_DECODE_TOKENS[False][0] - 1, RING_COST_TOKENS[0] - 1, 2 * MAX_TOKENS}))
+  
+  
+  # w2 in the row layout (``ExpertWeights.w2_rows``): up to 256 tokens, 256-column GEMM2 tiles (whole 128-byte lines of
+diff --cc amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+index e3d3302,71dd7d1..0bcb10e
+--- a/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
++++ b/amd_kernels/moe/mxfp4_relu2_norm_h8192_i4096_e32_top8/kernel.py
+@@@ -23,11 -23,12 +23,12 @@@ w2 in the row layout (``w2r``, ``host.w
+  ``W2R_SLICE / 2``-byte row per intermediate index, the 8-byte halves of each 16-byte chunk swapped on rows with bit
+  ``W2R_SWAP_BIT`` set. GEMM2's weights then reach LDS by async DMA through a ring and the MFMAs through transposing reads
+  (``ds_read_b64_tr_b4``), which give the shuffled layout's operands in its K order, so the outputs are the same bits;
+ -the swap keeps those reads free of bank conflicts. In the fused launch up to 256 tokens, GEMM2 also skips w2's rows
+ -that ReLU² zeroes: a GEMM1 tile writes its block's live mask (a bit per intermediate column with a nonzero code in some
+ -row of the block) write-through before its ready count, and a GEMM2 tile turns the weight DMA of each dead K row into
+ -an out-of-range load with the same instructions. That LDS slot keeps stale finite codes, which multiply exact zeros.
+ -With the skip, a GEMM2 workgroup also reads each activation row once: its waves DMA two K steps at a time into a second,
+ -``A_STAGES``-stage LDS ring under the weight ring's marks and barriers, where each wave would otherwise load all of it.
+ +the swap keeps those reads free of bank conflicts. In the fused launch up to 256 tokens and the sorted decode launch,
+ +GEMM2 also skips w2's rows that ReLU² zeroes: a GEMM1 tile writes its block's live mask (a bit per intermediate column
+ +with a nonzero code in some routed row of the block) write-through before its ready count, and a GEMM2 tile turns the
+ +weight DMA of each dead K row into an out-of-range load with the same instructions. That LDS slot keeps stale finite
+- codes, which multiply exact zeros.
+++codes, which multiply exact zeros. In the fused launch (nbuf == 0) with the skip, a GEMM2 workgroup also reads each
+++activation row once via an ``A_STAGES``-stage LDS ring under the weight ring's marks and barriers.
+  
+  ``compile_experts`` runs the three in one launch: workgroups [0, N1) are GEMM1 tiles, then GEMM2 tiles, then
+  ``COMBINE_WGS`` combine workgroups of ``cw`` tokens, so a GEMM2 tile starts on the CUs GEMM1 leaves while its last
+@@@ -607,8 -582,7 +612,10 @@@ def _gemm2_tile(*, tn, bm, pf, nbuf, si
+      st_kw = {"cache_modifier": SC1} if signal else {}
+      assert w2r in (0, 1) and (not w2r or (tn in (256, 512) and nbw >= 2 and (nbuf == 0 or apipe)))
+      # skip: the dead K rows of GEMM1's live mask (after the rows of ``A``) load out of range (module docstring)
+ -    assert not skip or (w2r and nbuf == 0 and bm == 16 and signal and tn == 256 and nbw <= 5)  # nbw: A_STAGES' reach
+ +    assert not skip or (w2r and bm in (16, 32) and signal and tn == 256)
+++    a_ring = bool(skip and nbuf == 0)
+++    assert not a_ring or (bm == 16 and nbw <= 5)  # nbw: A_STAGES' reach
+ +    assert not qskip or (nbuf and bm <= 64)
+      if w2r and nbuf:
+          nbw = nbuf  # the weight stages share the activation ring's stages, marks and barriers
+      w_off = nbuf * pitch + (sc_bytes if nbuf else 0)  # LDS offset of the weight ring (w2r)
+@@@ -619,7 -593,8 +626,8 @@@
+          n_wdma = 2 * cpr // nwv  # DMAs per wave and stage (64 lanes x 16 bytes each)
+          rows_j = 64 * nwv // cpr  # K rows one DMA round covers
+          assert ni % 2 == 0 and n_wdma * nwv * 1024 == wv_bytes and rows_j * cpr * 16 == 1024 * nwv
+-         lds = max(lds, w_off + nbw * wv_bytes)
++         a_off = w_off + nbw * wv_bytes  # LDS offset of the activation ring (skip): 16 rows x 256 K bytes a stage
+ -        lds = max(lds, a_off + A_STAGES * 4096 if skip else a_off)
+++        lds = max(lds, a_off + A_STAGES * 4096 if a_ring else a_off)
+  
+      @flyc.jit
+      def tile(base, rb, A, AS, W, WS, OUT, IDS, WT, EIDS, NV, m, rows, nmb, ready, done):
+@@@ -749,7 -730,7 +767,7 @@@
+              def load_a(k):
+                  if const_expr(nbuf):
+                      return None, None
+-                 aa = [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
+ -                aa = None if const_expr(skip) else [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
+++                aa = None if const_expr(a_ring) else [_load8(ar, ad[mi], k * 2048, 1024) for mi in range_constexpr(mr)]
+                  sa = [_load_u8(sr, sd[mi] * 4 + q16, k * 64) for mi in range_constexpr(mr)]
+                  return aa, sa
+  
+@@@ -796,9 -762,12 +814,15 @@@
+                      _raw(_tensor_addr(A) + fx.Int64(rows) * I + fx.Int64(mb) * ((I // 32) * 4)),
+                      num_records_bytes=(I // 32) * 4)
+                  mv[0] = Vec(buffer_ops.buffer_load(mskr, lane * 2, vec_width=2, dtype=fx.Int32))
+ -                for t in range_constexpr(npre):
+ -                    issue_a(t)
+ -                fx.rocdl.asyncmark()
+ -                for t in range_constexpr(npre, min(nbw - 1, KT2)):
+++                if const_expr(a_ring):
+++                    for t in range_constexpr(npre):
+++                        issue_a(t)
+++                    fx.rocdl.asyncmark()
+ +                # with the activation ring, ``issue`` sends the weight stages after the first
+ +                for t in range_constexpr(npre, npre if nbuf else min(nbw - 1, KT2)):
+                      issue_w(t, masked=True)
+ -                    issue_a(t)
+++                    if const_expr(a_ring):
+++                        issue_a(t)
+                      fx.rocdl.asyncmark()
+              if const_expr(nbuf):
+                  for t in range_constexpr(nbuf - 1):
+@@@ -821,8 -790,12 +845,12 @@@
+                  fx.rocdl.wait_asyncmark(min(nbw - 2, KT2 - 1))
+                  fx.gpu.barrier()
+                  wnext[0] = lds_w(0)
+ -                if const_expr(skip):
+++                if const_expr(a_ring):
++                     anext[0] = lds_a(0)
+                  if const_expr(nbw - 1 < KT2):
+                      issue_w(nbw - 1, masked=skip)
+ -                    if const_expr(skip):
+++                    if const_expr(a_ring):
++                         issue_a(nbw - 1)
+                      fx.rocdl.asyncmark()
+              for k in range_constexpr(KT2):
+                  if const_expr(nbuf and not apipe):
+@@@ -843,12 -816,18 +871,18 @@@
+                          fx.rocdl.s_waitcnt(lgkmcnt=0)
+                          fx.gpu.barrier()
+                          wnext[0] = lds_w(k + 1)
+ -                        if const_expr(skip):
+++                        if const_expr(a_ring):
++                             anext[0] = lds_a(k + 1)
+                          if const_expr(k + nbw < KT2):
+                              issue_w(k + nbw, masked=skip)
+ -                            if const_expr(skip):
+++                            if const_expr(a_ring):
++                                 issue_a(k + nbw)
+                              fx.rocdl.asyncmark()
+                  else:
+                      bb, sb = wring.pop(0)
+                  aa, sa = aring.pop(0)
+ -                if const_expr(skip):
+++                if const_expr(a_ring):
++                     aa = [acur]
+                  if const_expr(nbuf):
+                      sa = lds_sa(k)
+                  if const_expr(apipe):
