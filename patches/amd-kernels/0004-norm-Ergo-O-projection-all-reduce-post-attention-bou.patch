@@ -1,0 +1,1937 @@
+From 0929454fbe8600d11aba2e885fe07cc006e5fabb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 20:52:05 +0000
+Subject: [PATCH] norm: Ergo O projection + all-reduce + post-attention
+ boundary in one launch (TP8)
+
+Seam-B: one persistent launch from an Ergo TP8 MoE layer's attention core
+output to the post-attention boundary's outputs (residual_out fp32, x bf16):
+the O projection, the all-reduce by posted writes (sentinel words, no flag
+round trips) and the post-attention RMSNorm, residual mix and ffn_norm.
+1..256 rows; beats the separate kernels from 27 rows (MI350X, 216 rows:
+33.5 vs 38.4 us). The same bits on every rank; error vs fp32 equal to the
+separate kernels'.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../README.md                                 |  67 +++
+ .../__init__.py                               |   9 +
+ .../common.py                                 |  61 ++
+ .../host.py                                   |  68 +++
+ .../kernel.py                                 | 459 ++++++++++++++
+ .../ops.py                                    | 563 ++++++++++++++++++
+ .../peer.py                                   | 174 ++++++
+ .../push.py                                   | 286 +++++++++
+ .../reference.py                              |  36 ++
+ .../test_seam.py                              | 113 ++++
+ 10 files changed, 1836 insertions(+)
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/common.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/ops.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/peer.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/reference.py
+ create mode 100644 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py
+
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md
+new file mode 100644
+index 0000000..c0012cf
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md
+@@ -0,0 +1,67 @@
++# Eight-rank O projection + all-reduce + Ergo post-attention boundary, hidden 8192 (Seam-B)
++
++## What it does
++
++`SeamB.__call__` runs what an Amazon Ergo TP8 MoE layer does between its attention core and its router, in one
++persistent launch: the O projection of this rank's attention core `a` `[T, 1024]` bf16 by its `wo` shard
++`[8192, 1024]`, the all-reduce of the bf16 partials, and the post-attention boundary. Per row:
++`h = bf16(sum over ranks in rank order, fp32, of bf16(a @ wo.T))`,
++`residual_out = wa * (h * rsqrt(mean(h^2) + eps)) + residual_coef * residual` (fp32, `wa = branch_coef *
++post_attention_norm` folded on the host) and `x = bf16(residual_out * rsqrt(mean(residual_out^2) + eps) * ffn_norm)`.
++T 1..256 rows; the outputs are the same bits on every rank. `reference.py`: `fp32` (the math in fp32) and
++`bf16_chain` (the separate kernels' roundings); the seam's error against `fp32` equals the chain's.
++
++256 CTAs x 512 threads, one CTA a CU, all resident:
++
++- waves 2..7 compute CTA b's 32 output columns `[32b, 32b + 32)` of `a @ wo.T` (one owner rank's) for every row:
++  the CTA's 64 KB wo strip staged in LDS once, `a` loaded memory-friendly (lane l: token l / 4, K group l % 4) and
++  permuted into the MFMA layout with `ds_bpermute`, one 16-row tile at a time, K order rotated by CTA;
++- waves 0..1 push each finished tile to its owner rank (reduce-scatter by posted writes);
++- owner waves sum the 8 partials in rank order and push the bf16 sum to every rank (all-gather);
++- the gather waves of CTA t own row t: they stage `residual_coef * residual` and the weights while the exchange is
++  in flight, then do both norms with one LDS reduction.
++
++Transport (`push.py`): Lamport-style sentinel words (all ones = not arrived; the one reader polls a word off the
++sentinel and re-arms it), two copies of every region chosen by a per-CTA launch counter, so no flag round trip
++and no drain. Every rank must run the same launches in the same order (one `SeamB` serves every layer).
++
++## Entry points
++
++- `SeamB(cpu_group, rank, device)`: collective over the 8 TP ranks (gloo `cpu_group`); 16 MiB of peer memory a rank.
++- `SeamB.__call__(a, residual, w, res_out=None, x_out=None) -> (residual_out, x)`; `w` holds `wo`,
++  `post_attention_norm`, `branch_coef`, `residual_coef`, `ffn_norm` (derived weights cached by `id(w)`).
++  `oproj=False` takes the O-projection partial `[T, 8192]` instead of `a`.
++- `MIN_ROWS` (27): the row count from which it beats the separate kernels; `MAX_ROWS` (256).
++- `push.PushAllReduce`: the transport alone, a [T, 8192] bf16 all-reduce (bit-exact vs a rank-order fp32 sum).
++
++## Performance
++
++MI350X x 8, µs per call, HIP-graph replay of 50 calls, real Ergo layer 1. Separate kernels =
++`bf16_skinny_common.bf16_linear` + vLLM custom all-reduce + vLLM's Ergo `residual_norm`:
++
++| rows | separate kernels | seam |
++|---|---|---|
++| 1 | 10.8 | 13.1 |
++| 18 | 14.5 | 14.7 |
++| 27 | 15.6 | 15.1 |
++| 36 | 17.5 | 15.7 |
++| 72 | 23.0 | 18.8 |
++| 144 | 30.2 | 25.6 |
++| 216 | 38.4 | 33.5 |
++| 256 | 42.9 | 37.8 |
++
++In serving (Ergo c32 recipe, 216-row decode steps), 36.4 µs a layer vs 42.8 µs; AgentX c32 3600 s: +0.8% tokens per
++GPU, +4.7% full-response p90 decode speed; GSM8K unchanged.
++
++## Notes (gfx950)
++
++- A load issued after a store in the same wave waits for the store's acknowledgement (one in-order `vmcnt`), ~1-2 µs
++  for a remote store: every role issues its loads and polls before its stores.
++- Keep the kernel free of scratch spills (`sched_barrier`, `fresh`); a spill reload is a load after a store.
++- A wide poll hogs the CU's memory path: wait on one word first (`_probe`, with `s_sleep`).
++
++`ops.py` and `peer.py` are vLLM's Ergo monokernel device helpers and peer memory, copied unchanged.
++
++## Tests
++
++`torchrun --nproc-per-node 8 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py [--bench]`
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py
+new file mode 100644
+index 0000000..9be6952
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py
+@@ -0,0 +1,9 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Ergo's post-attention seam on TP8 (MI350X / gfx950): O projection +
++all-reduce + post-attention RMSNorm, residual mix and ffn_norm in one launch,
++for 1..256 rows (faster than the separate kernels from `MIN_ROWS` rows)."""
++
++from .host import MAX_ROWS, MIN_ROWS, SeamB
++
++__all__ = ["MAX_ROWS", "MIN_ROWS", "SeamB"]
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/common.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/common.py
+new file mode 100644
+index 0000000..85ff01f
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/common.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++# Portions adapted from vLLM (Apache-2.0): vllm/models/ergo/amd/mono/common/ops.py
++# (`fresh`, `lane_gather`), common/sync.py (`SENT`, `SENT_NAN`, the unguarded `_spin`),
++# common/precompile.py (`run_compiled`).
++"""Small device and host helpers of the seam kernel beside `ops`."""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from flydsl._mlir.dialects import llvm
++from flydsl.expr import rocdl
++from flydsl.expr.typing import T
++
++SENT = -1  # an armed (not arrived) word: all ones
++SENT_NAN = -4128832  # 0xFFC0FFC0: what a pushed SENT word becomes
++
++
++def fresh(v):
++    """Pass `v` through an opaque move, so LLVM does not hoist lane math into
++    long-lived registers."""
++    return fx.Int32(
++        llvm.inline_asm(
++            T.i32,
++            [fx.Int32(v).ir_value()],
++            "v_mov_b32 $0, $1",
++            "=v,v",
++            has_side_effects=True,
++        )
++    )
++
++
++def lane_gather(v, src_lane):
++    """Lane `src_lane`'s value of v, a source lane a lane (ds_bpermute)."""
++    return fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(src_lane) * 4, fx.Int32(v)))
++
++
++@flyc.jit
++def _spin(load_all, pending):
++    """Re-issue `load_all` until `pending` clears."""
++    v = load_all()
++    while pending(v):
++        rocdl.s_sleep(1)
++        v = load_all()
++    return v
++
++
++def run_compiled(launcher, *args) -> None:
++    """Launch through the compiled callable of a FlyDSL launcher (compiled on
++    the first call): a jit launcher's own call re-checks its signature each
++    time, too slow on the host for a launch a layer."""
++    from flydsl.utils import env
++
++    if env.compile.compile_only:
++        flyc.compile(launcher, *args)
++        return
++    compiled = getattr(launcher, "_cf", None)
++    if compiled is not None:
++        compiled(*args)
++        return
++    # flyc.compile runs the launch once; its result serves the later calls
++    launcher._cf = flyc.compile(launcher, *args)
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py
+new file mode 100644
+index 0000000..3d1cd81
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py
+@@ -0,0 +1,68 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Host side of the seam launch."""
++
++import torch
++
++from .common import run_compiled
++from .kernel import CNT_OFF, CORE, H, PEER_BYTES, TP, build
++
++MIN_ROWS = 27  # below, the separate kernels are as fast (MI350X, real layers)
++MAX_ROWS = 256
++
++class SeamB:
++    """The launch, with its peer buffer (one for every layer: launches of all
++    layers share it, as every rank runs the same launches in the same order).
++    Collective construction over the TP group (`cpu_group`: gloo). `w`: any
++    object with `wo` [8192, 1024] bf16 (this rank's K shard), and fp32 [8192]
++    `post_attention_norm`, `branch_coef`, `residual_coef`, `ffn_norm`; the
++    derived weights are cached by `id(w)`, so keep `w` alive."""
++
++    def __init__(self, cpu_group, rank: int, device, roles=(2, 2, 4)):
++        from .peer import PeerBuffer
++
++        self.rank, self.roles = rank, tuple(roles)
++        self._wa_cache = {}
++        self._wo_cache = {}
++        self.buf = PeerBuffer(PEER_BYTES, cpu_group, rank, TP, device)
++        self.buf.bytes[:CNT_OFF].fill_(0xFF)
++        self.buf.bytes[CNT_OFF:].zero_()
++        torch.cuda.synchronize()
++        torch.distributed.barrier(group=cpu_group)
++
++    def _wa(self, w):
++        """bc * post_attention_norm, cached a layer (fp32 product: rounds once
++        where the production kernel rounds h * rstd * pw then bc * that)."""
++        key = id(w)
++        if key not in self._wa_cache:
++            self._wa_cache[key] = (w.branch_coef * w.post_attention_norm).contiguous()
++        return self._wa_cache[key]
++
++    def _wo(self, w):
++        key = id(w)
++        if key not in self._wo_cache:
++            from amd_kernels.gemm.bf16_skinny_common.host import pack_weight
++
++            self._wo_cache[key] = pack_weight(w.wo).contiguous()
++        return self._wo_cache[key]
++
++    def __call__(self, part, residual, w, res_out=None, x_out=None, tr=None, oproj=True):
++        """`part`: the attention core [T, 1024] (oproj) or the O-projection
++        partial [T, 8192], bf16."""
++        rows = part.shape[0]
++        assert part.dtype == torch.bfloat16 and part.shape[1] == (CORE if oproj else H) and part.is_contiguous()
++        assert residual.dtype == torch.float32 and residual.is_contiguous()
++        if res_out is None:
++            res_out = torch.empty_like(residual)
++        if x_out is None:
++            x_out = torch.empty(rows, H, dtype=torch.bfloat16, device=part.device)
++        run_compiled(
++            build(rows, tr is not None, self.roles, oproj),
++            part.data_ptr(), self._wo(w).data_ptr() if oproj else 0, residual.data_ptr(),
++            self._wa(w).data_ptr(), w.residual_coef.data_ptr(), w.ffn_norm.data_ptr(),
++            res_out.data_ptr(), x_out.data_ptr(),
++            self.buf.addresses.data_ptr(), self.rank,
++            0 if tr is None else tr.data_ptr(),
++            torch.cuda.current_stream(),
++        )
++        return res_out, x_out
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py
+new file mode 100644
+index 0000000..8de4001
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py
+@@ -0,0 +1,459 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Seam-B: one persistent launch per Ergo MoE layer from the attention core
++output `a` [T, 1024] bf16 (this rank's 8 heads, before wo) to Ergo's
++post-attention outputs, T <= 256 rows, TP8:
++
++    p     = a @ wo_rank.T                         (this rank's O-projection partial)
++    h     = bf16(sum over ranks of p)             (all-reduce, fp32 sum in rank order)
++    rstd1 = rsqrt(sum(h^2) / H + eps)
++    res   = wa * (h * rstd1) + rc * residual      (fp32 -> residual_out; wa = bc * pw)
++    x     = bf16(res * rsqrt(sum(res^2) / H + eps) * fw)
++
++256 CTAs x 8 waves, all resident. Waves 2..7 compute the CTA's 32 output
++columns of p (wo strip staged in LDS), waves 0..1 push each finished 16-row tile
++to the columns' owner rank (reduce-scatter by push), owner waves sum the 8
++partials and push the bf16 sum to every rank (all-gather), and the gather waves
++of CTA t do row t's two norms. With `oproj=False` the input is the partial p
++itself. Transport: `push` (sentinel words, double-buffered by launch parity).
++"""
++
++
++
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++import torch
++from flydsl.expr import gpu, range_constexpr, rocdl
++from flydsl.expr.typing import Int32, Int64
++
++from .push import (
++    AG_BYTES,
++    AG_OFF,
++    BLOCKS,
++    CNT_OFF,
++    MAX_ROWS,
++    OWN_QUADS,
++    OWN_WORDS,
++    PEER_BYTES,
++    QUADS,
++    RS_BYTES,
++    RS_OFF,
++    SENT,
++    THREADS,
++    TP,
++    WORDS,
++    _pick,
++    _poll,
++    _probe,
++    _sent,
++    _quad,
++    _stamp,
++)
++from .common import fresh, lane_gather
++from .ops import (
++    CM_DEV,
++    CM_NT,
++    CM_SYS,
++    bf2_f32,
++    hw_rsq,
++    ld,
++    ld_ptr64,
++    mfma_bf16,
++    lds_addr,
++    lds_signal,
++    lds_wait_ge,
++    lds_read_now,
++    lds_write,
++    traced,
++    lds_ld,
++    lds_st,
++    pack_bf16,
++    sched_barrier,
++    st,
++    uniform,
++    wave_sum,
++)
++
++H = 8192
++CORE = 1024  # attention core width a rank (8 heads x 128)
++EPS = 1e-12
++ROW_K = QUADS // 64  # 16 quads a lane
++_STREAM = fx.Stream(None)
++_BUILT: dict = {}
++
++
++@traced
++def _row_sums(lred, ctr, gw, lane, parts, g):
++    """The sums over the G gather waves of their wave sums `parts` (up to 4),
++    each in wave order. Lane 0 posts the partials and counts them in; every
++    wave then waits for all G and adds them."""
++    n = len(parts)
++    if lane == 0:
++        lds_st(lred + gw * 4, fx.Vector.from_elements(list(parts) + [fx.Float32(0.0)] * (4 - n), fx.Float32))
++        lds_signal(ctr)
++    lds_wait_ge(ctr, g)
++    tot = lds_ld(lred, 4, fx.Float32)
++    tots = [tot[j] for j in range(n)]
++    for i in range_constexpr(1, g):
++        v = lds_ld(lred + i * 4, 4, fx.Float32)
++        tots = [tots[j] + v[j] for j in range(n)]
++    return tots
++
++
++GK = 16  # 32-K blocks a pipeline step of the O projection
++NAP = 4  # s_sleep (x 64 clocks) between the cheap probes of a wait
++
++
++@traced
++def _lds_wait_nap(addr, target):
++    """`lds_wait_ge` with a nap between reads (the spinning wave would take
++    issue slots from the MFMA waves of its SIMD)."""
++    v = lds_read_now(addr)
++    while v < target:
++        rocdl.s_sleep(2)
++        v = lds_read_now(addr)
++
++
++@traced
++def _oproj_gemm(a, wo, lo, rdy, lw, wctr, bid, gw, lane, rows, ng):
++    """GEMM wave `gw` of `ng`: this CTA's 32 output columns (2 tiles of 16,
++    all one owner's) of a @ wo.T for its 16-token row tiles gw, gw + ng, ...
++    -> LDS `lo` [token][4 quads] (bf16), then the tile's ready count `rdy`.
++    The CTA's 64 KB wo strip is staged once in LDS `lw` by the `ng` waves
++    together (counter `wctr`), so a CU reads A once and the strip once. The K
++    loop is software-pipelined (step s + 1's A loads issued before s's MFMAs). Global loads only: a remote store would make later loads wait.
++
++    MFMA 16x16x32, A = wo tile (output columns), B = token tile: lane l reads
++    wo row nt*16 + l%16 and token rt*16 + l%16 at K kb*32 + 8 (l//16); it gets
++    columns nt*16 + 4 (l//16) + i, i < 4, of token rt*16 + l%16."""
++    n_rt = (rows + 15) // 16
++    krt = (n_rt + ng - 1) // ng
++    g = lane // 16
++    r = lane % 16
++    nt0 = bid * 2
++    rts = [gw + ng * i for i in range(krt)]
++    # A is loaded memory-friendly (4 consecutive lanes = one token's 64 B of a
++    # 32-K block, lane l: token l // 4, K group l % 4) and permuted into the
++    # MFMA layout (lane L: token L % 16, K group L // 16) with ds_bpermute: in
++    # the MFMA layout, adjacent lanes are 2 KB apart and an instruction
++    # touches 4x the cache lines
++    toks = [fx.min(fx.Int32(rt * 16 + lane // 4), fx.Int32(rows - 1)) for rt in rts]
++    src = (lane % 16) * 4 + lane // 16
++    nkb = CORE // 32
++
++    strip = nt0 * nkb * 256  # the two tiles are adjacent in the packed layout
++    nq = 2 * nkb * 64  # 16 B quads of the strip
++    per = (nq + ng * 64 - 1) // (ng * 64)  # a lane stages
++    qs_ = [gw * 64 + i * (ng * 64) + lane for i in range(per)]
++    vs_ = [ld(wo, strip + fx.min(qi, nq - 1) * 4, fx.Int32, 4) for qi in qs_]
++    for i in range_constexpr(per):
++        if qs_[i] < nq:
++            lds_st(lw + qs_[i] * 4, vs_[i])
++    if lane == 0:
++        lds_signal(wctr)
++    _lds_wait_nap(wctr, ng)
++
++    # K blocks in a per-CTA rotated order: every CTA reads all of A, and in
++    # lockstep they would hit the same L2 lines (and channels) at once
++    rot = bid % nkb
++
++    # one row tile at a time (a small A working set that stays in L1, and the
++    # first tiles go out while the later ones compute): steps (tile, K group),
++    # flattened and software-pipelined, step s + 1's loads issued before s's MFMAs
++    ng_k = nkb // GK
++    steps = [(i, gi) for i in range(krt) for gi in range(ng_k)]
++
++    def loads_at(st_):
++        i, gi = st_
++        kbs = [(rot + kb) % nkb for kb in range(gi * GK, gi * GK + GK)]
++        return [
++            (kb, ld(a, (toks[i] * CORE + kb * 32 + (lane % 4) * 8) // 2, fx.Int32, 4))
++            for kb in kbs
++        ]
++
++    acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++    cur = loads_at(steps[0])
++    for si in range_constexpr(len(steps)):
++        i, gi = steps[si]
++        nxt = loads_at(steps[si + 1]) if si + 1 < len(steps) else None
++        sched_barrier()
++        for kb, af_f in cur:
++            af = fx.Vector.from_elements([lane_gather(af_f[e], src) for e in range(4)], fx.Int32)
++            # wo from LDS just in time (only the global A loads are prefetched)
++            wf = [lds_ld(lw + ((j * nkb + kb) * 256 + lane * 4), 4, fx.Int32) for j in range(2)]
++            for j in range_constexpr(2):
++                acc[j] = mfma_bf16(wf[j].bitcast(fx.BFloat16), af.bitcast(fx.BFloat16), acc[j])
++        sched_barrier()
++        cur = nxt
++        if fx.const_expr(gi == ng_k - 1):
++            rt = rts[i]
++            if rt < n_rt:
++                for j in range_constexpr(2):
++                    word = ((rt * 16 + r) * 4 + (j * 2 + g // 2)) * 4 + 2 * (g % 2)
++                    lds_st(lo + word, fx.Vector.from_elements(
++                        [pack_bf16(acc[j][0], acc[j][1]), pack_bf16(acc[j][2], acc[j][3])], fx.Int32))
++                if lane == 0:
++                    lds_signal(rdy + rt * 4)
++            acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++
++
++@traced
++def _oproj_push(lout, rdy, dst, rank, bid, pw_, lane, rows, npw):
++    """Push wave `pw_` of `npw`: each finished row tile (pw_, pw_ + npw, ...)
++    of the CTA's 32 columns from LDS to the owner's RS inbox, a 16 B quad a
++    lane (16 tokens x 4 quads = 1 KB a store). LDS reads only, so no store
++    of this wave holds up a load."""
++    n_rt = (rows + 15) // 16
++    kp = (n_rt + npw - 1) // npw
++    ti = lane // 4
++    cq = lane % 4
++    col_w = ((bid * 32) % (H // TP)) // 2
++    for i in range_constexpr(kp):
++        rt = pw_ + npw * i
++        if rt < n_rt:
++            _lds_wait_nap(rdy + rt * 4, 1)
++            v = lds_ld(lout + ((rt * 16 + ti) * 4 + cq) * 4, 4, fx.Int32)
++            tok = rt * 16 + ti
++            if tok < rows:
++                at = (rank * MAX_ROWS + tok) * OWN_WORDS + col_w + cq * 4
++                st(dst, at, _quad([v[e] for e in range(4)]), cm=CM_SYS)
++
++
++def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
++    key = (rows, trace, tuple(roles), oproj)
++    if key in _BUILT:
++        return _BUILT[key]
++    assert 1 <= rows <= min(MAX_ROWS, BLOCKS)
++    P, O, G = roles
++    assert P + O + G == THREADS // 64 and min(roles) >= 1
++    assert ROW_K % G == 0
++    KW = ROW_K // G  # quads a lane of a gather wave
++    c1 = -(-rows * QUADS // 64)
++    c2 = -(-rows * OWN_QUADS // 64)
++    k1 = -(-c1 // (P * BLOCKS))
++    k2 = -(-c2 // (O * BLOCKS))
++    n1, n2 = rows * QUADS, rows * OWN_QUADS
++
++    @fx.struct
++    class Smem:  # the gather wave's row, lane-major slots ((k * 64 + lane) * 8)
++        res: fx.Array[fx.Float32, H, 16]  # c = rc * residual
++        wl: fx.Array[fx.Int32, 2 * CORE * 16 // 2, 16]  # the CTA's wo strip (2 packed tiles)
++        red: fx.Array[fx.Float32, 32, 16]  # the gather waves' row-sum partials [G][4]
++        ctr: fx.Array[fx.Int32, 4, 16]  # [0] the gather waves' arrivals, [1] wo strip staged
++        oo: fx.Array[fx.Int32, MAX_ROWS * 16, 16]  # O-proj output [token][32 cols] bf16
++        rdy: fx.Array[fx.Int32, 16, 16]  # finished O-proj row tiles
++
++    name = ("seam_b_oarnorm" if oproj else "seam_b_arnorm") + f"_t{rows}_r{P}{O}{G}" + ("_tr" if trace else "")
++
++    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
++    def kseam(
++        part: Int64,  # oproj: the attention core [T, 1024] bf16; else this rank's [T, 8192] partial
++        wo: Int64,  # oproj: this rank's wo shard [8192, 1024] bf16 in `pack_weight`'s layout
++        residual: Int64,  # [T, 8192] fp32
++        wa: Int64,  # branch coef * post_attention_norm [8192] fp32
++        rc: Int64,  # residual coef [8192] fp32
++        fw: Int64,  # ffn_norm [8192] fp32
++        res_out: Int64,  # [T, 8192] fp32
++        x_out: Int64,  # [T, 8192] bf16
++        peers: Int64,
++        rank: Int32,
++        tr: Int64,
++    ):
++        tid = fx.thread_idx.x
++        bid = fx.Int32(fx.block_idx.x)
++        lds = fx.SharedAllocator().allocate(Smem).peek()
++        lres = lds.res.ptr
++        lred, ctr = lds.red.ptr, lds_addr(lds.ctr.ptr)
++        lout, rdy = lds.oo.ptr, lds_addr(lds.rdy.ptr)
++        if tid < 4:
++            lds_write(ctr + fx.Int32(tid) * 4, 0)
++        if tid < 16:
++            lds_write(rdy + fx.Int32(tid) * 4, 0)
++        gpu.barrier()  # every wave is here: the counter is zero before any arrival
++        wave = uniform(fx.Int32(tid) // 64)
++        lane = fx.Int32(tid) % 64
++        bases = [ld_ptr64(peers, p) for p in range(TP)]
++        me = _pick(bases, rank)
++        cnt = me + fx.Int64(CNT_OFF)
++        ep = uniform(ld(cnt, bid, fx.Int32, cm=CM_DEV))
++        par = fx.Int64(ep & 1)
++        rs_off = fx.Int64(RS_OFF) + par * RS_BYTES
++        ag_off = fx.Int64(AG_OFF) + par * AG_BYTES
++        rs_me = me + rs_off
++        ag_me = me + ag_off
++        armed = fx.Vector.filled(4, SENT, fx.Int32)
++        if fx.const_expr(trace):
++            _stamp(tr, bid, wave, lane, 0)
++
++        # 1. pushers
++        if fx.const_expr(oproj):
++            # the gather waves run the O projection (they wait for the AR
++            # anyway) into LDS; the push waves stream finished tiles out
++            # the GEMM waves: owners and gather waves (both only wait until later)
++            if wave >= P:
++                _oproj_gemm(part, wo, lout, rdy, lds.wl.ptr, ctr + 4, bid, wave - P, lane, rows, O + G)
++                if fx.const_expr(trace):
++                    _stamp(tr, bid, wave, lane, 6)
++            if wave < P:
++                dst = _pick(bases, uniform(bid // (BLOCKS // TP))) + rs_off
++                _oproj_push(lout, rdy, dst, rank, bid, wave, lane, rows, P)
++                if fx.const_expr(trace):
++                    _stamp(tr, bid, wave, lane, 1)
++        elif wave < P:
++            r = wave * BLOCKS + bid
++            us = [(r + i * (P * BLOCKS)) * 64 + lane for i in range(k1)]
++            vs = [ld(part, fx.Int32((u < n1).select(u, n1 - 1)) * 4, fx.Int32, 4) for u in us]
++            for i in range_constexpr(k1):
++                u = us[i]
++                if u < n1:
++                    t = u // QUADS
++                    q = u % QUADS
++                    dst = _pick(bases, uniform(q // OWN_QUADS)) + rs_off
++                    at = (rank * MAX_ROWS + t) * OWN_WORDS + (q % OWN_QUADS) * 4
++                    st(dst, at, _quad([vs[i][e] for e in range(4)]), cm=CM_SYS)
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 1)
++
++        # 2. owners
++        if (wave >= P) & (wave < P + O):
++            r = (wave - P) * BLOCKS + bid
++            us = [(r + i * (O * BLOCKS)) * 64 + lane for i in range(k2)]
++            lives = [u < n2 for u in us]
++            uc = [fx.Int32(lv.select(u, 0)) for u, lv in zip(us, lives)]
++            slots = []
++            for u in uc:
++                t = u // OWN_QUADS
++                j = u % OWN_QUADS
++                slots += [(rs_me, (src * MAX_ROWS + t) * OWN_WORDS + j * 4) for src in range(TP)]
++            for i in range_constexpr(k2):
++                sb_, sw_ = slots[i * TP + TP - 1]
++                _probe(sb_, sw_, lives[i], NAP)
++            ws = _poll(slots, [lv for lv in lives for _ in range(TP)])
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 2)
++            for i in range_constexpr(k2):
++                if lives[i]:
++                    out_w = []
++                    for e in range_constexpr(4):
++                        base = i * TP * 4
++                        lo, hi = bf2_f32(ws[base + e])
++                        for src in range_constexpr(1, TP):
++                            a, b = bf2_f32(ws[base + src * 4 + e])
++                            lo = lo + a
++                            hi = hi + b
++                        out_w.append(pack_bf16(lo, hi))
++                    for src in range_constexpr(TP):
++                        sb, sw = slots[i * TP + src]
++                        st(sb, sw, armed, cm=CM_SYS)
++                    quad = _quad(out_w)
++                    u = uc[i]
++                    at = (u // OWN_QUADS) * WORDS + rank * OWN_WORDS + (u % OWN_QUADS) * 4
++                    for p in range_constexpr(TP):
++                        st(bases[p] + ag_off, at, quad, cm=CM_SYS)
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 3)
++
++        # 3. the row's G gather waves (CTA `bid` owns row `bid`): stage the
++        #    residual row and the weights in LDS while the all-reduce is in
++        #    flight, then the two norms from LDS. The row sums combine across
++        #    the G waves through LDS (partials + a counter, summed in wave
++        #    order: the same bits on every rank), not a CTA barrier, which the
++        #    other roles would have to join. No global load after the first
++        #    global store: a load after a store waits for the store's ack.
++        if (wave >= P + O) & (bid < rows):
++            t = bid
++            gw = wave - (P + O)
++            q0 = gw * (64 * KW)
++            scc = fx.Float32(0.0)  # sum (rc * residual)^2, before the data lands
++            wav, fwv = [], []  # wa, ffn_norm of the lane's columns, in registers
++            for k in range_constexpr(KW):
++                q = q0 + k * 64 + lane
++                for half in range_constexpr(2):
++                    o = q * 8 + 4 * half
++                    xv = ld(residual, t * H + o, fx.Float32, 4)
++                    rv = ld(rc, o, fx.Float32, 4)
++                    cv = [rv[e] * xv[e] for e in range(4)]
++                    for e in range_constexpr(4):
++                        scc = scc + cv[e] * cv[e]
++                    lds_st(lres + o, fx.Vector.from_elements(cv, fx.Float32))  # c = rc * residual
++                    wav.append(ld(wa, o, fx.Float32, 4))
++                    fwv.append(ld(fw, o, fx.Float32, 4))
++                if fx.const_expr(k % 2 == 1):
++                    sched_barrier()
++            qa = [(q0 + k * 64 + lane) * 4 for k in range(KW)]
++            _probe(ag_me, t * WORDS + qa[KW - 1], fx.Int32(1) == fx.Int32(1), NAP)
++            ws = _poll([(ag_me, t * WORDS + w) for w in qa], [fx.Int32(1) == fx.Int32(1)] * KW)
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 4)
++            # the passes' lane math from an opaque copy: LLVM would otherwise
++            # keep the staging loop's offsets live across the poll (spilled,
++            # and a scratch reload after a store waits for the store's ack)
++            ln = fresh(lane)
++            # one pass of sums, a = wa * h, c = rc * residual:
++            #   sum h^2 -> r1;  sum res^2 = r1^2 sum a^2 + 2 r1 sum a c + sum c^2 -> r2
++            shh = fx.Float32(0.0)
++            saa = fx.Float32(0.0)
++            sac = fx.Float32(0.0)
++            for k in range_constexpr(KW):
++                q = q0 + k * 64 + ln
++                hv = []
++                for e in range_constexpr(4):
++                    lo, hi = bf2_f32(ws[4 * k + e])
++                    hv += [lo, hi]
++                for half in range_constexpr(2):
++                    o = q * 8 + 4 * half
++                    cv = lds_ld(lres + o, 4, fx.Float32)
++                    av = wav[2 * k + half]
++                    for e in range_constexpr(4):
++                        h_ = hv[4 * half + e]
++                        a_ = av[e] * h_
++                        shh = shh + h_ * h_
++                        saa = saa + a_ * a_
++                        sac = sac + a_ * cv[e]
++                if fx.const_expr(k % 4 == 3):
++                    sched_barrier()
++            tots = _row_sums(lred, ctr, gw, lane,
++                             [wave_sum(shh), wave_sum(saa), wave_sum(sac), wave_sum(scc)], G)
++            r1 = hw_rsq(tots[0] * (1.0 / H) + EPS)
++            srr = r1 * r1 * tots[1] + 2.0 * r1 * tots[2] + tots[3]
++            r2 = hw_rsq(srr * (1.0 / H) + EPS)
++            # last pass: LDS reads and global stores only
++            for k in range_constexpr(KW):
++                q = q0 + k * 64 + ln
++                hv = []
++                for e in range_constexpr(4):
++                    lo, hi = bf2_f32(ws[4 * k + e])
++                    hv += [lo, hi]
++                xs = []
++                for half in range_constexpr(2):
++                    o = q * 8 + 4 * half
++                    cv = lds_ld(lres + o, 4, fx.Float32)
++                    av = wav[2 * k + half]
++                    fv = fwv[2 * k + half]
++                    rs = [av[e] * hv[4 * half + e] * r1 + cv[e] for e in range(4)]
++                    st(res_out, t * H + o, fx.Vector.from_elements(rs, fx.Float32))
++                    xs += [rs[e] * r2 * fv[e] for e in range(4)]
++                st(x_out, t * WORDS + q * 4,
++                   fx.Vector.from_elements([pack_bf16(xs[2 * e], xs[2 * e + 1]) for e in range(4)], fx.Int32))
++                if fx.const_expr(k % 4 == 3):
++                    sched_barrier()
++            for w in qa:
++                st(ag_me, t * WORDS + w, armed, cm=CM_SYS)
++
++        if fx.const_expr(trace):
++            _stamp(tr, bid, wave, lane, 5)
++        gpu.barrier()
++        if tid == 0:
++            st(cnt, bid, ep + 1, cm=CM_DEV)
++
++    @flyc.jit
++    def launch(part: Int64, wo: Int64, residual: Int64, wa: Int64, rc: Int64, fw: Int64,
++               res_out: Int64, x_out: Int64, peers: Int64, rank: Int32, tr: Int64,
++               stream: fx.Stream = _STREAM):
++        kseam(part, wo, residual, wa, rc, fw, res_out, x_out, peers, rank, tr).launch(
++            grid=(BLOCKS,), block=(THREADS,), stream=stream)
++
++    _BUILT[key] = launch
++    return launch
++
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/ops.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/ops.py
+new file mode 100644
+index 0000000..b34a413
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/ops.py
+@@ -0,0 +1,563 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++# Copied from vLLM (Apache-2.0), vllm/models/ergo/amd/mono/ops.py (Ergo monokernel, patches/0012-0013),
++# unchanged below this header; its own header and attributions follow.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# Adapted from vllm-project/vllm#67421 at 28f094565b (Apache-2.0):
++# vllm/models/qwen3_5/amd/specialized_decode/ops.py, which is
++# adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at a526f0d, MIT License,
++# Copyright (C) 2026, Advanced Micro Devices, Inc.:
++# atom/mono/device/ops.py
++"""Device primitives of the kernels: global accesses through buffer
++descriptors with explicit cache policies, LDS vectors, wave reductions and
++shuffles, activations, bf16 packing and the clock. Every function is traced
++inside a `@flyc.kernel` body.
++
++Kernels take raw `Int64` byte addresses. A buffer descriptor's offset is 32
++bits, so a pool past 4 GiB (the GDN state) is addressed from a 64-bit base per
++slot. Offsets here count elements of the access's dtype.
++
++Cache policy (gfx950 `CPol`): data one CTA writes and another CTA reads in
++the same launch goes through `CM_DEV` (sc1) on both sides, past the per-XCD
++caches; peer data through `CM_SYS` (sc0 | sc1). Weights a launch reads once
++stream with `CM_NT`.
++"""
++
++from __future__ import annotations
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import llvm
++from flydsl.compiler.ast_rewriter import ASTRewriter
++from flydsl.compiler.mlir_utils import convert_to_mlir_attr
++from flydsl.expr import math as fmath
++from flydsl.expr import rocdl
++from flydsl.expr.typing import T, as_ir_value
++
++CM_DEV = 16
++CM_SYS = 17
++CM_NT = 2
++
++LOG2E = 1.4426950408889634
++
++
++def traced(fn):
++    """FlyDSL's AST rewriting on a helper, so its `while` / `if` over
++    traced values lower to scf ops (kernels rewrite only their own body)."""
++    return ASTRewriter.transform(fn)
++
++
++# --------------------------------------------------------------------------
++# global memory
++# --------------------------------------------------------------------------
++
++
++def rsrc(addr, nbytes=None):
++    """A buffer descriptor at byte address `addr`, which must be wave-uniform:
++    a lane-varying base makes the compiler loop over the wave's distinct
++    descriptors one at a time. Lane variation goes in the access's offset."""
++    return bo.create_buffer_resource_from_addr(fx.Int64(addr), num_records_bytes=nbytes)
++
++
++def ld(addr, i, dtype=fx.Int32, n=1, cm=0, nbytes=None, mask=None):
++    """`n` (1, 2, 4) elements of `dtype` at element `i` of address `addr`.
++    With `mask` (and the descriptor bounded by `nbytes`), a lane whose mask
++    is false reads zeros without a memory request."""
++    v = bo.buffer_load(
++        rsrc(addr, nbytes),
++        fx.Int32(i),
++        vec_width=n,
++        dtype=dtype,
++        cache_modifier=cm,
++        mask=mask,
++    )
++    return fx.Vector(v) if n > 1 else dtype(v)
++
++
++def st(addr, i, value, cm=0, nbytes=None):
++    """`value` (a Numeric or a Vector) at element `i` of address `addr`; with
++    `nbytes`, a store past the extent is dropped by the hardware."""
++    bo.buffer_store(
++        fx.Vector(value).ir_value() if isinstance(value, fx.Vector) else value,
++        rsrc(addr, nbytes),
++        fx.Int32(i),
++        cache_modifier=cm,
++    )
++
++
++def ld_i32(addr, i):
++    """Word `i`, a plain Int32 load."""
++    return ld(addr, i)
++
++
++def ld_dev(addr, i, words=1):
++    """`words` i32 (1, 2 or 4) from word `i` at device scope, as the buffer
++    load returns them."""
++    return bo.buffer_load(
++        rsrc(addr), i, vec_width=words, dtype=T.i32, cache_modifier=CM_DEV
++    )
++
++
++def ld_i32x4(addr, i, cm=0):
++    """Four i32 words at word `i`."""
++    return fx.Vector(
++        bo.buffer_load(
++            rsrc(addr), fx.Int32(i), vec_width=4, dtype=T.i32, cache_modifier=cm
++        )
++    )
++
++
++def _gptr(addr, dtype, n):
++    return fx.inttoptr(
++        fx.PointerType.get(
++            dtype.ir_type, fx.AddressSpace.Global, 4 * max(1, n * dtype.width // 32)
++        ),
++        fx.Int64(addr),
++    )
++
++
++def gld(addr, dtype=fx.Int32, n=1):
++    """`n` elements at a per-lane 64-bit byte address (no descriptor): a
++    gather whose base differs by lane and lies past a descriptor's 4 GiB."""
++    v = fx.generic_load(_gptr(addr, dtype, n), dtype=dtype, count=n)
++    return fx.Vector(v) if n > 1 else v
++
++
++def gst(addr, value):
++    """`value` (a Numeric or Vector) at a per-lane 64-bit byte address."""
++    v = fx.Vector(value) if isinstance(value, fx.Vector) else value
++    dtype = v.dtype if isinstance(v, fx.Vector) else type(v)
++    n = v.numel if isinstance(v, fx.Vector) else 1
++    fx.generic_store(_gptr(addr, dtype, n), v)
++
++
++def gptr(addr):
++    """An i32 global pointer at byte address `addr` (for atomics)."""
++    return fx.inttoptr(
++        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), fx.Int64(addr)
++    )
++
++
++def atomic_add(addr, v):
++    """Agent-scope atomic add on the i32 at byte address `addr`; the old value."""
++    return fx.Int32(fx.llvm.atomic_add(gptr(addr), fx.Int32(v), syncscope="agent"))
++
++
++def drain_stores():
++    """Wait for this thread's outstanding memory operations. A workgroup-scope
++    release fence alone lowers to no vmcnt wait on gfx950, so it cannot order
++    stores to another CTA before a flag or an arrival."""
++    fx.memory_fence(syncscope="workgroup", ordering=fx.AtomicOrdering.Release)
++    rocdl.s_waitcnt(vmcnt=0)
++
++
++def memrealtime():
++    """s_memrealtime: the 100 MHz device clock."""
++    return fx.Int64(llvm.call_intrinsic(T.i64, "llvm.amdgcn.s.memrealtime", [], [], []))
++
++
++def uniform(v):
++    """The first active lane's Int32, wave-uniform in an SGPR."""
++    return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v).ir_value()))
++
++
++def ld_ptr64(table, i):
++    """Entry `i` of an i64 table in memory, wave-uniform."""
++    w = ld(table, fx.Int32(i) * 2, fx.Int32, 2)
++    lo, hi = uniform(w[0]), uniform(w[1])
++    return (fx.Int64(hi) << fx.Int64(32)) | fx.Int64(fx.Uint32(lo))
++
++
++# --------------------------------------------------------------------------
++# LDS
++# --------------------------------------------------------------------------
++
++
++def lds_ld(ptr, n=1, dtype=fx.Int32):
++    """`n` elements at LDS pointer `ptr` (an `fx.Array` iterator plus an
++    element offset): one ds_read of `n` x width bits."""
++    if n == 1:
++        return fx.ptr_load(ptr)
++    return fx.Vector(fx.ptr_load(ptr, result_type=fx.Vector.make_type(n, dtype)))
++
++
++def lds_st(ptr, value):
++    fx.ptr_store(value, ptr)
++
++
++# --------------------------------------------------------------------------
++# wave reductions (DPP inside a row, permlane swaps across rows)
++# --------------------------------------------------------------------------
++
++
++def permlane_swap(off, x, y):
++    """v_permlane{32,16}_swap on registers (x, y): off 32 trades x's upper-half
++    lanes with y's lower-half lanes; off 16 trades x's odd 16-lane rows with y's
++    even rows (each within its half). -> (x', y')."""
++    swap = rocdl.permlane32_swap if off == 32 else rocdl.permlane16_swap
++    pr = swap(
++        llvm.StructType.get_literal([T.i32, T.i32]),
++        as_ir_value(fx.Int32(x)),
++        as_ir_value(fx.Int32(y)),
++        False,
++        False,
++    )
++    return tuple(fx.Int32(llvm.extractvalue(T.i32, pr, [j])) for j in range(2))
++
++
++def xshfl(v, off):
++    """Lane `lane ^ off`'s value: offsets 1..8 via DPP (VALU latency, not
++    LDS), 16 / 32 via shuffle. Powers of two only."""
++    assert off in (1, 2, 4, 8, 16, 32), off
++    if off >= 16:
++        return v.shuffle_xor(off, 64)
++    is_f = isinstance(v, fx.Float32)
++    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
++    if off == 8:
++        y = fx.Int32(update_dpp_i32(x, x, 0x118, 0xF, 0xC, False))
++        y = fx.Int32(update_dpp_i32(y, x, 0x108, 0xF, 0x3, False))
++    elif off == 4:
++        y = fx.Int32(update_dpp_i32(x, x, 0x114, 0xF, 0xA, False))
++        y = fx.Int32(update_dpp_i32(y, x, 0x104, 0xF, 0x5, False))
++    elif off == 2:
++        y = fx.Int32(update_dpp_i32(x, x, 0x4E, 0xF, 0xF, False))
++    else:
++        y = fx.Int32(update_dpp_i32(x, x, 0xB1, 0xF, 0xF, False))
++    return y.bitcast(fx.Float32) if is_f else y
++
++
++def xred(v, off, op):
++    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
++    if off < 16:
++        return op(v, xshfl(v, off))
++    is_f = isinstance(v, fx.Float32)
++    x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
++    a, b = permlane_swap(off, x, x)
++    if is_f:
++        return op(a.bitcast(fx.Float32), b.bitcast(fx.Float32))
++    return op(type(v)(a), type(v)(b))
++
++
++def _add(a, b):
++    return a + b
++
++
++def butterfly(v, offsets, op=_add):
++    """Butterfly reduction over the xor `offsets` in order: every lane of the
++    covered group receives the result. The order is the numerical contract:
++    the aiter per-head norm reduces 32 lanes with offsets 16, 8, 4, 2, 1, and
++    matching it keeps rstd bit-exact."""
++    for off in offsets:
++        v = xred(v, off, op)
++    return v
++
++
++def wave_sum(v):
++    return butterfly(v, (32, 16, 8, 4, 2, 1))
++
++
++def wave_max(v):
++    return butterfly(v, (32, 16, 8, 4, 2, 1), fx.max)
++
++
++def _xpartner(v, off, lane):
++    """Lane `lane ^ off`'s v: DPP within a row, v_permlane*_swap across rows
++    (`xshfl` takes `shuffle_xor` there)."""
++    if off < 16:
++        return xshfl(v, off)
++    a, b = permlane_swap(off, v, v)
++    return ((lane & off) != 0).select(a, b)
++
++
++def wave_incl_scan(v, lane):
++    """Inclusive prefix sum of an Int32 over the wave, in lane order."""
++    blk = v
++    for off in (1, 2, 4, 8, 16, 32):
++        o = _xpartner(blk, off, lane)
++        v = v + ((lane & off) != 0).select(o, 0)
++        blk = blk + o
++    return v
++
++
++def readlane(v, src_lane):
++    """Lane `src_lane`'s value of v (wave-uniform)."""
++    bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
++    r = fx.Int32(rocdl.readlane(T.i32, bits, fx.Int32(src_lane)))
++    return r.bitcast(fx.Float32) if isinstance(v, fx.Float32) else r
++
++
++def ballot(pred):
++    """The wave's lanes where `pred` holds, a bit a lane."""
++    return fx.Int64(rocdl.ballot(T.i64, as_ir_value(pred)))
++
++
++# --------------------------------------------------------------------------
++# math
++# --------------------------------------------------------------------------
++
++
++def _hw_f32(name, x):
++    return fx.Float32(
++        llvm.call_intrinsic(T.f32, name, [fx.Float32(x).ir_value()], [], [])
++    )
++
++
++def hw_exp2(x):
++    return _hw_f32("llvm.amdgcn.exp2.f32", x)
++
++
++def hw_rcp(x):
++    return _hw_f32("llvm.amdgcn.rcp.f32", x)
++
++
++def hw_rsq(x):
++    """v_rsq_f32 (~1 ulp, no libm range fixups)."""
++    return _hw_f32("llvm.amdgcn.rsq.f32", x)
++
++
++def div_rn(x, d, r):
++    """`x / d` rounded to nearest, bit-identical to the IEEE division, given
++    `r = 1.0 / d` from one true division per divisor (Markstein: a quotient
++    within 1 ulp plus its exact fma residual times RN(1/d) rounds correctly)."""
++    q = x * r
++    return fx.Float32(fmath.fma(fx.Float32(fmath.fma(-q, d, x)), r, q))
++
++
++def sigmoid(x):
++    """1 / (1 + exp(-x)) on v_exp_f32 and v_rcp_f32: an underflowing exp gives 1,
++    an overflowing one 0."""
++    return hw_rcp(fx.Float32(1.0) + hw_exp2(x * fx.Float32(-LOG2E)))
++
++
++def silu(x):
++    return x * sigmoid(x)
++
++
++def softplus(x):
++    """log(1 + exp(x)), x past 20 as is (vLLM's GDN gate)."""
++    return (x > fx.Float32(20.0)).select(x, fmath.log1p(fmath.exp(x)))
++
++
++def exp(x):
++    return fmath.exp(fx.Float32(x))
++
++
++def rsqrt(x):
++    return fmath.rsqrt(x)
++
++
++def bf16_round(a):
++    return fx.Float32(fx.Float32(a).to(fx.BFloat16))
++
++
++def bf_lo(w):
++    """The f32 of a packed bf16 pair word's low half."""
++    return (fx.Int32(w) << 16).bitcast(fx.Float32)
++
++
++def bf_hi(w):
++    """The f32 of a packed bf16 pair word's high half."""
++    return (fx.Int32(w) & fx.Int32(-65536)).bitcast(fx.Float32)
++
++
++def bf2_f32(w):
++    """Packed bf16 pair word -> (f32 low, f32 high)."""
++    return bf_lo(w), bf_hi(w)
++
++
++def bf16_pair(a, b):
++    """Two f32 -> one f32-typed word holding (bf16(a), bf16(b))."""
++    return (
++        fx.Vector.from_elements([a, b], fx.Float32)
++        .to(fx.BFloat16)
++        .bitcast(fx.Float32)[0]
++    )
++
++
++def pack_bf16(a, b):
++    """Two f32 rounded to bf16, packed in one Int32 (a low)."""
++    return (
++        fx.Vector.from_elements([a, b], fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)[0]
++    )
++
++
++def pack_bf16x8(values):
++    """Eight f32 rounded to bf16 as four packed Int32 words."""
++    return (
++        fx.Vector.from_elements(list(values), fx.Float32)
++        .to(fx.BFloat16)
++        .bitcast(fx.Int32)
++    )
++
++
++def unpack_bf16x8(words):
++    """Four packed Int32 words -> eight f32."""
++    out = []
++    for w in range(4):
++        out += [bf_lo(words[w]), bf_hi(words[w])]
++    return out
++
++
++def zeros(n, dtype=fx.Float32):
++    return fx.Vector.from_elements([dtype(0)] * n, dtype)
++
++
++def mfma_bf16(a, b, acc):
++    """`acc + A @ B.T` over 32 K: `a`, `b` a lane's 8 bf16 (16x16x32)."""
++    return fx.Vector(
++        rocdl.mfma_f32_16x16x32_bf16(
++            T.vec(4, T.f32),
++            [
++                fx.Vector(a).ir_value(),
++                fx.Vector(b).ir_value(),
++                fx.Vector(acc).ir_value(),
++                0,
++                0,
++                0,
++            ],
++        )
++    )
++
++
++def mfma_f4(a, b, acc, sa, sb, opsel_a=0):
++    """`acc + A @ B.T` over 128 K of e2m1: `a` / `b` a lane's four Int32 (32
++    codes), `sa` / `sb` its E8M0 scale codes (`opsel_a` picks A's byte of
++    the `sa` word; B's is the low byte)."""
++    return fx.Vector(
++        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
++            T.vec(4, T.f32),
++            [
++                fx.Vector(a).ir_value(),
++                fx.Vector(b).ir_value(),
++                fx.Vector(acc).ir_value(),
++                4,
++                4,
++                opsel_a,
++                fx.Int32(sa).ir_value(),
++                0,
++                fx.Int32(sb).ir_value(),
++            ],
++        )
++    )
++
++
++def lds_barrier():
++    """A workgroup barrier ordering LDS only: `fx.barrier`'s fences also
++    wait out every global load in flight (`vmcnt(0)`), draining a load
++    pipeline at each barrier. The memory clobber keeps the compiler from
++    moving LDS accesses across it."""
++    llvm.inline_asm(
++        res=None,
++        operands_=[],
++        asm_string="s_waitcnt lgkmcnt(0)\ns_barrier",
++        constraints="~{memory}",
++        has_side_effects=True,
++    )
++
++
++def sched_barrier():
++    """Keep issued loads where they are (the scheduler would sink them to their
++    use)."""
++    rocdl.sched_barrier(0)
++
++
++def lds_addr(ptr):
++    """The LDS byte address of an LDS pointer, as an i32."""
++    return fx.Int32(fx.ptrtoint(ptr))
++
++
++def lds_signal(addr):
++    """Add 1 to the LDS word at byte address `addr` once this wave's earlier
++    LDS accesses are done (an `lgkmcnt` wait, no `vmcnt` drain). Call from one
++    lane."""
++    llvm.inline_asm(
++        res=None,
++        operands_=[fx.Int32(addr).ir_value(), fx.Int32(1).ir_value()],
++        asm_string="s_waitcnt lgkmcnt(0)\nds_add_u32 $0, $1",
++        constraints="v,v,~{memory}",
++        has_side_effects=True,
++    )
++
++
++def lds_ptr(addr):
++    """The LDS pointer at byte address `addr` (an i32)."""
++    return llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), fx.Int32(addr).ir_value())
++
++
++def lds_read(addr, n=1):
++    """`n` (1 or 4) i32 at LDS byte address `addr`: one ds_read."""
++    if n == 1:
++        return fx.Int32(llvm.load(T.i32, lds_ptr(addr), alignment=4))
++    return fx.Vector(llvm.load(T.vec(n, T.i32), lds_ptr(addr), alignment=4 * n))
++
++
++def lds_write(addr, *words):
++    """The i32 `words` (1 or 4) at LDS byte address `addr`: one ds_write."""
++    if len(words) == 1:
++        v = fx.Int32(words[0])
++    else:
++        v = fx.Vector.from_elements([fx.Int32(w) for w in words], fx.Int32)
++    llvm.StoreOp(v.ir_value(), lds_ptr(addr), alignment=4 * len(words))
++
++
++def lds_wait(dma=False):
++    """Wait for this wave's LDS accesses (`lgkmcnt(0)`), and with `dma` for its
++    vector memory ops too (`vmcnt(0)`), which lands its untracked LDS-DMAs
++    (`lds_dma16`). An asm wait: the memory clobber keeps LDS accesses on their
++    side of it."""
++    llvm.inline_asm(
++        res=None,
++        operands_=[],
++        asm_string=f"s_waitcnt {'vmcnt(0) ' if dma else ''}lgkmcnt(0)",
++        constraints="~{memory}",
++        has_side_effects=True,
++    )
++
++
++def lds_dma16(r, lds_base, voff, aux=CM_DEV, tracked=True):
++    """16 B a lane of buffer `r` at byte `voff` -> LDS at the wave-uniform
++    `lds_base` + 16 lane (cache policy `aux`). The compiler waits for a tracked
++    DMA before LDS reads; an untracked one (the async form) only the caller's
++    `lds_wait(dma=True)` lands."""
++    p = lds_ptr(uniform(lds_base))
++    args = [fx.Int32(v).ir_value() for v in (16, voff, 0, 0)]
++    if tracked:
++        rocdl.raw_ptr_buffer_load_lds(r, p, *args, aux=aux)
++    else:
++        rocdl.raw_ptr_buffer_load_async_lds(r, p, *args, aux=convert_to_mlir_attr(aux))
++
++
++def lds_read_now(addr, n=1):
++    """`n` (1 or 4) i32 at LDS byte address `addr`, re-read on every call (a
++    side-effecting load, so not hoisted out of a spin loop; the memory clobber
++    keeps later LDS reads behind it)."""
++    v = llvm.inline_asm(
++        T.i32 if n == 1 else T.vec(n, T.i32),
++        [fx.Int32(addr).ir_value()],
++        f"ds_read_b{32 * n} $0, $1\ns_waitcnt lgkmcnt(0)",
++        "=v,v,~{memory}",
++        has_side_effects=True,
++    )
++    return fx.Int32(v) if n == 1 else fx.Vector(v)
++
++
++@traced
++def lds_wait_ge(addr, target):
++    """Spin until the LDS word at byte address `addr` is >= `target`."""
++    v = lds_read_now(addr)
++    while v < target:
++        v = lds_read_now(addr)
++
++
++@traced
++def lds_wait_ready(addr):
++    """Spin until the LDS word at byte address `addr` has its sign bit (a
++    ready bit) set; returns it, wave-uniform."""
++    v = uniform(lds_read_now(addr))
++    while v >= 0:
++        rocdl.s_sleep(1)
++        v = uniform(lds_read_now(addr))
++    return v
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/peer.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/peer.py
+new file mode 100644
+index 0000000..544e09c
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/peer.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++# Copied from vLLM (Apache-2.0), vllm/models/ergo/amd/mono/common/peer.py, unchanged below this header.
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Symmetric peer memory for in-kernel TP collectives, through this process's HIP
++runtime.
++
++`create_shared_buffer` supports only CUDA. Construction is collective, and all
++ranks refuse together.
++
++Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6 (MIT License,
++Copyright (C) 2026, Advanced Micro Devices, Inc.): atom/mono/runtime/peer_memory.py.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import functools
++
++import torch
++import torch.distributed as dist
++
++_IPC_HANDLE_BYTES = 64
++_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
++_DEVICE_MALLOC_UNCACHED = 0x3
++# a peer maps an IPC handle in 2 MiB granules, so a partial last granule faults there
++_GRANULE = 2 << 20
++# closed buffers and their peer mappings, kept until the process exits: on MI355X, pages
++# a kernel had used uncached, once freed and reused by ordinary allocations, gave later
++# kernels stale cache lines (64-byte runs of zeros or older values)
++_RETIRED: list = []
++
++
++class PeerMemoryError(RuntimeError):
++    """The peer handshake failed on this or another rank."""
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_byte * _IPC_HANDLE_BYTES)]
++
++
++@functools.cache
++def hip_runtime():
++    """The HIP runtime this process loaded (torch's), not a second copy."""
++    path = None
++    with open("/proc/self/maps") as maps:
++        for line in maps:
++            if "libamdhip64" in line:
++                path = line.split()[-1]
++                break
++    lib = ctypes.CDLL(path or "libamdhip64.so", mode=ctypes.RTLD_GLOBAL)
++    sig = {
++        "hipExtMallocWithFlags": [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_size_t,
++            ctypes.c_uint,
++        ],
++        "hipMemset": [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t],
++        "hipFree": [ctypes.c_void_p],
++        "hipIpcGetMemHandle": [ctypes.POINTER(_IpcHandle), ctypes.c_void_p],
++        "hipIpcOpenMemHandle": [
++            ctypes.POINTER(ctypes.c_void_p),
++            _IpcHandle,
++            ctypes.c_uint,
++        ],
++        "hipIpcCloseMemHandle": [ctypes.c_void_p],
++        "hipGetErrorString": [ctypes.c_int],
++    }
++    for name, args in sig.items():
++        fn = getattr(lib, name)
++        fn.argtypes = args
++        fn.restype = ctypes.c_char_p if name == "hipGetErrorString" else ctypes.c_int
++    return lib
++
++
++def _check(err: int, what: str) -> None:
++    if err:
++        msg = hip_runtime().hipGetErrorString(err)
++        raise RuntimeError(f"{what}: {msg.decode() if msg else err}")
++
++
++def _alloc_uncached(nbytes: int) -> int:
++    size = -(-nbytes // _GRANULE) * _GRANULE
++    ptr = ctypes.c_void_p()
++    _check(
++        hip_runtime().hipExtMallocWithFlags(
++            ctypes.byref(ptr), size, _DEVICE_MALLOC_UNCACHED
++        ),
++        "hipExtMallocWithFlags",
++    )
++    _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
++    return int(ptr.value)  # ty: ignore[invalid-argument-type]
++
++
++def _handle(ptr: int) -> bytes:
++    h = _IpcHandle()
++    _check(
++        hip_runtime().hipIpcGetMemHandle(ctypes.byref(h), ctypes.c_void_p(ptr)),
++        "hipIpcGetMemHandle",
++    )
++    return bytes(ctypes.string_at(ctypes.byref(h), _IPC_HANDLE_BYTES))
++
++
++def _open(handle: bytes) -> int:
++    h = _IpcHandle()
++    ctypes.memmove(ctypes.byref(h), handle, _IPC_HANDLE_BYTES)
++    out = ctypes.c_void_p()
++    _check(
++        hip_runtime().hipIpcOpenMemHandle(
++            ctypes.byref(out), h, _IPC_MEM_LAZY_ENABLE_PEER_ACCESS
++        ),
++        "hipIpcOpenMemHandle",
++    )
++    return int(out.value)  # ty: ignore[invalid-argument-type]
++
++
++class _DeviceBytes:
++    def __init__(self, ptr: int, nbytes: int):
++        self.__cuda_array_interface__ = {
++            "shape": (nbytes,),
++            "typestr": "|u1",
++            "data": (ptr, False),
++            "version": 3,
++        }
++
++
++class PeerBuffer:
++    """One uncached buffer a rank and every peer's address (`addresses`, int64
++    on the device). `group` is a CPU (gloo) group of the `npes` ranks."""
++
++    def __init__(self, nbytes: int, group, rank: int, npes: int, device: torch.device):
++        self.rank = rank
++        self.local = _alloc_uncached(nbytes)
++        # a view, not an owner of the memory under it
++        self.bytes = torch.as_tensor(_DeviceBytes(self.local, nbytes), device=device)
++        self._opened: list[int] = []
++        addresses = [self.local]
++        if npes > 1:
++            handles: list = [None] * npes
++            dist.all_gather_object(handles, (nbytes, _handle(self.local)), group=group)
++            addresses, failure = [], None
++            try:
++                for peer, (size, handle) in enumerate(handles):
++                    if size != nbytes:
++                        raise RuntimeError(
++                            f"rank {peer} offers {size} bytes, this rank {nbytes}: "
++                            "the ranks build their buffers in different orders"
++                        )
++                    if peer == rank:
++                        addresses.append(self.local)
++                    else:
++                        base = _open(handle)
++                        self._opened.append(base)
++                        addresses.append(base)
++            except RuntimeError as err:  # every rank must still reach the agreement
++                failure = err
++            ok = torch.tensor([int(failure is None)], dtype=torch.int32)
++            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
++            if not ok.item():
++                self.close()
++                raise PeerMemoryError(
++                    "peer memory handshake failed on "
++                    f"{'this' if failure else 'another'} rank"
++                ) from failure
++        self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
++
++    def close(self) -> None:
++        """Drop the buffer, keeping its memory and peer mappings in `_RETIRED`
++        (idempotent)."""
++        if self.local:
++            _RETIRED.append((self.local, self._opened))
++            self.bytes, self.local, self._opened = None, 0, []
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py
+new file mode 100644
+index 0000000..c6066c6
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py
+@@ -0,0 +1,286 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""The seam's transport, and a standalone push all-reduce of a [T, 8192] bf16 TP
++partial, T <= 256, over sentinel peer words (a word that
++is all ones is "not arrived"; its one reader polls it off SENT and re-arms it).
++
++Two-shot, 16-byte sentinel quads:
++  1. every rank pushes each quad of its partial to the quad's column owner
++     (rank col // 1024), slot [src rank] of the owner's RS region;
++  2. the owner sums the 8 partials in fp32 in rank order, re-arms its RS
++     quads, drains, and pushes the bf16 sum to every rank's AG region;
++  3. every rank polls its AG region, re-arms it, and stores the output.
++
++Regions are double-buffered by launch parity (a per-CTA launch counter; every
++rank runs the same launches, so all counters agree): a slot is written again
++two launches later, after its reader's launch that re-armed it ended, so the
++re-arm needs no drain before the owner's push.
++"""
++
++from __future__ import annotations
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++import torch
++from flydsl.expr import gpu, range_constexpr, rocdl
++from flydsl.expr.typing import Int32, Int64
++
++from .common import SENT, SENT_NAN, _spin, run_compiled
++from .ops import (
++    CM_DEV,
++    CM_SYS,
++    bf2_f32,
++    ld,
++    ld_ptr64,
++    pack_bf16,
++    st,
++    traced,
++    memrealtime,
++    uniform,
++)
++
++H = 8192
++TP = 8
++WORDS = H // 2  # bf16 pairs a row
++QUADS = WORDS // 4  # 16-byte quads a row (1024)
++OWN_WORDS = WORDS // TP  # 512 words a rank owns per row
++OWN_QUADS = OWN_WORDS // 4  # 128
++MAX_ROWS = 256
++BLOCKS = 256
++THREADS = 512
++NT = BLOCKS * THREADS
++
++# two copies of each region, by launch parity: a slot is written again two
++# launches later, after its reader's launch that re-armed it ended
++RS_BYTES = TP * MAX_ROWS * OWN_WORDS * 4  # [src TP][MAX_ROWS][OWN_WORDS] i32
++AG_BYTES = MAX_ROWS * WORDS * 4  # [MAX_ROWS][WORDS] i32
++RS_OFF = 0
++AG_OFF = 2 * RS_BYTES
++CNT_OFF = AG_OFF + 2 * AG_BYTES  # [BLOCKS] i32 launch counters (local only)
++PEER_BYTES = CNT_OFF + BLOCKS * 4
++
++_STREAM = fx.Stream(None)
++_BUILT: dict = {}
++
++
++def _sent(w):
++    w = fx.Int32(w)
++    return (w == fx.Int32(SENT)).select(fx.Int32(SENT_NAN), w)
++
++
++def _quad(ws):
++    return fx.Vector.from_elements([_sent(w) for w in ws], fx.Int32)
++
++
++def _poll(addrs, lives):
++    """Quads at (base, word) of this rank's memory once none of the live ones
++    has a SENT word, in one wait; returns the flat words (a dead quad's are
++    whatever it held)."""
++
++    def load_all():
++        words = []
++        for base, w in addrs:
++            q = ld(base, w, fx.Int32, 4, cm=CM_SYS)
++            words += [q[e] for e in range(4)]
++        return fx.Vector.from_elements(words, fx.Int32)
++
++    def pending(v):
++        bad = None
++        for i in range_constexpr(len(addrs)):
++            b = None
++            for e in range_constexpr(4):
++                x = v[4 * i + e] == fx.Int32(SENT)
++                b = x if b is None else b | x
++            b = b & lives[i]
++            bad = b if bad is None else bad | b
++        return bad
++
++    v = _spin(load_all, pending)
++    return [v[e] for e in range(4 * len(addrs))]
++
++
++@traced
++def _probe(base, w, live, nap):
++    """Wait, one word a lane and `nap` x 64 clocks between loads, until word `w`
++    at `base` is off SENT (a dead lane does not wait). A cheap first wait
++    before a full `_poll`: polling every quad of a wide wait keeps the CU's
++    vector memory path busy, starving the loads of the waves that work."""
++    v = ld(base, w, fx.Int32, 1, cm=CM_SYS)
++    while (v == fx.Int32(SENT)) & live:
++        rocdl.s_sleep(nap)
++        v = ld(base, w, fx.Int32, 1, cm=CM_SYS)
++
++
++def _pick(bases, i):
++    """bases[i] for a traced (wave-uniform) i."""
++    v = bases[0]
++    for q in range(1, len(bases)):
++        v = (i == q).select(bases[q], v)
++    return v
++
++
++@traced
++def _stamp(tr, bid, wave, lane, k):
++    if lane == 0:
++        now = memrealtime()
++        lo = fx.Int32(now & fx.Int64(0xFFFFFFFF))
++        hi = fx.Int32(now >> fx.Int64(32))
++        w = ((fx.Int32(bid) * 8 + wave) * 8 + k) * 2
++        st(tr, w, fx.Vector.from_elements([lo, hi], fx.Int32))
++
++
++def build(rows: int, trace: bool = False, roles=(3, 1, 4)):
++    """`roles`: waves a CTA (of 8) that push (phase 1), own (phase 2) and gather
++    (phase 3). A wave never loads after its remote stores: on gfx950 loads and
++    stores share the in-order vmcnt, so such a load waits for the stores' xGMI
++    acks. Each role issues every load / poll first and its stores last.
++
++    `trace`: lane 0 of each wave stores the 100 MHz clock to `tr`
++    [BLOCKS][WAVES][6] int64 (0 start, 1 pushes issued, 2 owner poll done,
++    3 owner done, 4 gather poll done, 5 end)."""
++    key = (rows, trace, tuple(roles))
++    if key in _BUILT:
++        return _BUILT[key]
++    assert 1 <= rows <= MAX_ROWS
++    P, O, G = roles
++    assert P + O + G == THREADS // 64 and min(roles) >= 1
++    c1 = -(-rows * QUADS // 64)  # wave chunks of phases 1 and 3
++    c2 = -(-rows * OWN_QUADS // 64)  # of phase 2
++    k1 = -(-c1 // (P * BLOCKS))
++    k2 = -(-c2 // (O * BLOCKS))
++    k3 = -(-c1 // (G * BLOCKS))
++    n1, n2 = rows * QUADS, rows * OWN_QUADS
++
++    name = f"seam_push_ar_t{rows}_r{P}{O}{G}" + ("_tr" if trace else "")
++
++    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
++    def kar(inp: Int64, out: Int64, peers: Int64, rank: Int32, tr: Int64):
++        tid = fx.thread_idx.x
++        bid = fx.Int32(fx.block_idx.x)
++        wave = uniform(fx.Int32(tid) // 64)
++        lane = fx.Int32(tid) % 64
++        bases = [ld_ptr64(peers, p) for p in range(TP)]
++        me = _pick(bases, rank)
++        cnt = me + fx.Int64(CNT_OFF)
++        ep = uniform(ld(cnt, bid, fx.Int32, cm=CM_DEV))
++        par = fx.Int64(ep & 1)
++        rs_off = fx.Int64(RS_OFF) + par * RS_BYTES
++        ag_off = fx.Int64(AG_OFF) + par * AG_BYTES
++        rs_me = me + rs_off
++        ag_me = me + ag_off
++        armed = fx.Vector.filled(4, SENT, fx.Int32)
++
++        if fx.const_expr(trace):
++            _stamp(tr, bid, wave, lane, 0)
++
++        # 1. pushers: every input quad, then each to its column owner
++        if wave < P:
++            r = wave * BLOCKS + bid
++            us = [(r + i * (P * BLOCKS)) * 64 + lane for i in range(k1)]
++            vs = [ld(inp, fx.Int32((u < n1).select(u, n1 - 1)) * 4, fx.Int32, 4) for u in us]
++            for i in range_constexpr(k1):
++                u = us[i]
++                if u < n1:
++                    t = u // QUADS
++                    q = u % QUADS
++                    dst = _pick(bases, uniform(q // OWN_QUADS)) + rs_off
++                    at = (rank * MAX_ROWS + t) * OWN_WORDS + (q % OWN_QUADS) * 4
++                    st(dst, at, _quad([vs[i][e] for e in range(4)]), cm=CM_SYS)
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 1)
++
++        # 2. owners: poll every unit's 8 quads, then sum in rank order,
++        #    re-arm, push the bf16 sum to every rank
++        if (wave >= P) & (wave < P + O):
++            r = (wave - P) * BLOCKS + bid
++            us = [(r + i * (O * BLOCKS)) * 64 + lane for i in range(k2)]
++            lives = [u < n2 for u in us]
++            uc = [fx.Int32(lv.select(u, 0)) for u, lv in zip(us, lives)]
++            slots = []
++            for u in uc:
++                t = u // OWN_QUADS
++                j = u % OWN_QUADS
++                slots += [(rs_me, (src * MAX_ROWS + t) * OWN_WORDS + j * 4) for src in range(TP)]
++            ws = _poll(slots, [lv for lv in lives for _ in range(TP)])
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 2)
++            for i in range_constexpr(k2):
++                if lives[i]:
++                    out_w = []
++                    for e in range_constexpr(4):
++                        base = i * TP * 4
++                        lo, hi = bf2_f32(ws[base + e])
++                        for src in range_constexpr(1, TP):
++                            a, b = bf2_f32(ws[base + src * 4 + e])
++                            lo = lo + a
++                            hi = hi + b
++                        out_w.append(pack_bf16(lo, hi))
++                    for src in range_constexpr(TP):
++                        sb, sw = slots[i * TP + src]
++                        st(sb, sw, armed, cm=CM_SYS)
++                    quad = _quad(out_w)
++                    u = uc[i]
++                    at = (u // OWN_QUADS) * WORDS + rank * OWN_WORDS + (u % OWN_QUADS) * 4
++                    for p in range_constexpr(TP):
++                        st(bases[p] + ag_off, at, quad, cm=CM_SYS)
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 3)
++
++        # 3. gatherers: poll every output quad, then re-arm and store
++        if wave >= P + O:
++            r = (wave - P - O) * BLOCKS + bid
++            us = [(r + i * (G * BLOCKS)) * 64 + lane for i in range(k3)]
++            lives = [u < n1 for u in us]
++            ws_at = [fx.Int32(lv.select(u, 0)) * 4 for u, lv in zip(us, lives)]
++            ws = _poll([(ag_me, w) for w in ws_at], lives)
++            if fx.const_expr(trace):
++                _stamp(tr, bid, wave, lane, 4)
++            for i in range_constexpr(k3):
++                if lives[i]:
++                    st(ag_me, ws_at[i], armed, cm=CM_SYS)
++                    st(out, ws_at[i], fx.Vector.from_elements(ws[4 * i : 4 * i + 4], fx.Int32))
++
++        if fx.const_expr(trace):
++            _stamp(tr, bid, wave, lane, 5)
++        # every wave read the counter: move it on
++        gpu.barrier()
++        if tid == 0:
++            st(cnt, bid, ep + 1, cm=CM_DEV)
++
++    @flyc.jit
++    def launch(inp: Int64, out: Int64, peers: Int64, rank: Int32, tr: Int64, stream: fx.Stream = _STREAM):
++        kar(inp, out, peers, rank, tr).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
++
++    _BUILT[key] = launch
++    return launch
++
++
++class PushAllReduce:
++    """Collective construction over the TP group (`cpu_group`: gloo)."""
++
++    def __init__(self, cpu_group, rank: int, device, roles=(3, 1, 4)):
++        self.roles = tuple(roles)
++        from .peer import PeerBuffer
++
++        self.rank = rank
++        self.buf = PeerBuffer(PEER_BYTES, cpu_group, rank, TP, device)
++        self.buf.bytes[:CNT_OFF].fill_(0xFF)  # every word armed (SENT)
++        self.buf.bytes[CNT_OFF:].zero_()  # launch counters
++        torch.cuda.synchronize()
++        torch.distributed.barrier(group=cpu_group)
++
++    def __call__(self, x: torch.Tensor, out: torch.Tensor | None = None, tr: torch.Tensor | None = None) -> torch.Tensor:
++        rows = x.shape[0]
++        assert x.dtype == torch.bfloat16 and x.shape[1] == H and x.is_contiguous()
++        if out is None:
++            out = torch.empty_like(x)
++        run_compiled(
++            build(rows, tr is not None, self.roles),
++            x.data_ptr(),
++            out.data_ptr(),
++            self.buf.addresses.data_ptr(),
++            self.rank,
++            0 if tr is None else tr.data_ptr(),
++            torch.cuda.current_stream(),
++        )
++        return out
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/reference.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/reference.py
+new file mode 100644
+index 0000000..ab6ce15
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/reference.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""References of the seam for one TP8 rank (torch, collective over `group`)."""
++
++import torch
++import torch.distributed as dist
++
++EPS = 1e-12
++
++
++def _norms(h, residual, w):
++    """Ergo's post-attention boundary in fp32: (residual_out, x fp32)."""
++    r1 = torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + EPS)
++    res = w.branch_coef * (h * r1 * w.post_attention_norm) + w.residual_coef * residual
++    x = res * torch.rsqrt(res.pow(2).mean(-1, keepdim=True) + EPS) * w.ffn_norm
++    return res, x
++
++
++def fp32(a, residual, w, group=None):
++    """fp32 O projection, fp32 all-reduce, fp32 norms: (residual_out, x fp32)."""
++    p = a.float() @ w.wo.float().t()
++    dist.all_reduce(p, group=group)
++    return _norms(p, residual, w)
++
++
++def bf16_chain(a, residual, w, group=None):
++    """The separate-kernel chain's rounding: bf16 partials, summed in fp32 in
++    rank order and rounded to bf16, then the norms (residual_out, x bf16)."""
++    p = (a.float() @ w.wo.float().t()).bfloat16()
++    parts = [torch.empty_like(p) for _ in range(dist.get_world_size(group))]
++    dist.all_gather(parts, p, group=group)
++    h = parts[0].float()
++    for q in parts[1:]:
++        h = h + q.float()
++    res, x = _norms(h.bfloat16().float(), residual, w)
++    return res, x.bfloat16()
+diff --git a/tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py b/tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py
+new file mode 100644
+index 0000000..7b00103
+--- /dev/null
++++ b/tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""Seam vs fp32 and the bf16 chain on 8 GPUs, random Ergo-shaped weights.
++
++torchrun --nproc-per-node 8 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py [--bench]
++"""
++
++import argparse
++import math
++import os
++from types import SimpleNamespace
++
++import torch
++import torch.distributed as dist
++
++from amd_kernels.norm.oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8 import SeamB
++from amd_kernels.norm.oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8.reference import bf16_chain, fp32
++
++H, CORE, TP = 8192, 1024, 8
++
++
++def weights(rank, dev, seed=0):
++    """All but `wo` (this rank's K shard) the same on every rank."""
++    gw = torch.Generator().manual_seed(seed * 1000 + rank)
++    g = torch.Generator().manual_seed(seed * 1000 + 999)
++    scale = torch.randn(H, generator=g)
++    bc = torch.sigmoid(scale)
++    rc = torch.where(scale < 1.0, torch.sqrt(1 - bc * bc),
++                     bc * torch.sqrt(2 * torch.exp(-scale) + torch.exp(-2 * scale)))
++    return SimpleNamespace(
++        wo=(torch.randn(H, CORE, generator=gw) / math.sqrt(CORE * TP)).bfloat16().to(dev),
++        post_attention_norm=(1 + 0.1 * torch.randn(H, generator=g)).to(dev),
++        branch_coef=bc.to(dev), residual_coef=rc.to(dev),
++        ffn_norm=(1 + 0.1 * torch.randn(H, generator=g)).to(dev),
++    )
++
++
++def time_graph(fn, calls=50, reps=20):
++    s = torch.cuda.Stream()
++    with torch.cuda.stream(s):
++        fn()
++        torch.cuda.synchronize()
++        g = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(g, stream=s):
++            for _ in range(calls):
++                fn()
++    ts = []
++    for _ in range(reps):
++        dist.barrier()
++        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++        e0.record()
++        g.replay()
++        e1.record()
++        torch.cuda.synchronize()
++        ts.append(e0.elapsed_time(e1) * 1000 / calls)
++    return sorted(ts)[len(ts) // 2]
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--rows", type=int, nargs="+", default=[1, 18, 27, 72, 144, 216, 256])
++    ap.add_argument("--bench", action="store_true")
++    a = ap.parse_args()
++    rank = int(os.environ["RANK"])
++    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
++    dist.init_process_group("nccl")
++    cpu = dist.new_group(backend="gloo")
++    dev = torch.device("cuda")
++    w = weights(rank, dev)
++    seam = SeamB(cpu, rank, dev)
++    ok = True
++    for rows in a.rows:
++        for rep in range(3):
++            g = torch.Generator().manual_seed(7919 * (rep + 1) + rank)
++            inp = torch.randn(rows, CORE, generator=g).bfloat16().to(dev)
++            residual = (4 * torch.randn(rows, H, generator=torch.Generator().manual_seed(rep))).to(dev)
++            res, x = seam(inp, residual, w)
++            torch.cuda.synchronize()
++            r32, x32 = fp32(inp, residual, w)
++            rc, xc = bf16_chain(inp, residual, w)
++
++            def err(r_, x_):
++                return (((r_ - r32).abs() / r32.pow(2).mean(-1, keepdim=True).sqrt()).max().item(),
++                        ((x_.float() - x32).abs() / x32.pow(2).mean(-1, keepdim=True).sqrt()).max().item())
++
++            es, ec = err(res, x), err(rc, xc)
++            xs = [torch.empty_like(x) for _ in range(TP)]
++            dist.all_gather(xs, x)
++            same = all(torch.equal(xs[0], o) for o in xs)
++            good = same and es[0] <= max(2 * ec[0], 1e-5) and es[1] <= max(2 * ec[1], 2 ** -7)
++            ok &= good
++            if rank == 0 and (rep == 0 or not good):
++                print(f"rows {rows:4d}: err/rms vs fp32 seam res {es[0]:.1e} x {es[1]:.1e} | bf16 chain "
++                      f"res {ec[0]:.1e} x {ec[1]:.1e}; same on ranks {same}{'' if good else '  FAIL'}", flush=True)
++    flag = torch.tensor([int(ok)], device=dev)
++    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
++    if rank == 0:
++        print("PASS" if flag.item() else "FAIL", flush=True)
++    if a.bench:
++        for rows in a.rows:
++            inp = torch.randn(rows, CORE, device=dev).bfloat16()
++            residual = torch.randn(rows, H, device=dev)
++            ro, xo = torch.empty_like(residual), torch.empty(rows, H, dtype=torch.bfloat16, device=dev)
++            t = time_graph(lambda: seam(inp, residual, w, ro, xo))
++            if rank == 0:
++                print(f"rows {rows:4d}: {t:6.2f} us", flush=True)
++    dist.barrier()
++    dist.destroy_process_group()
++    assert flag.item()
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.34.1
+

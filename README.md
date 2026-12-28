@@ -434,6 +434,17 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
 - `0015`: Ergo takes that boundary at TP4 (and with it the shared-expert stream).
 - The whole series is also rebased on vLLM main as split branches (`dev/README.md`); no upstream PRs opened yet.
 
+### Seam-B: O projection + all-reduce + post-attention norms in one launch (`patches/0016`, `amd-kernels/0004`)
+
+- `amd-kernels/0004`: `norm.oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8`, one persistent FlyDSL launch
+  per MoE layer (TP8, 1..256 rows) from the attention core to the post-attention boundary's outputs: the O projection,
+  the all-reduce by posted writes, the post-attention RMSNorm, residual mix and ffn_norm. Real layer, MI350X: 33.5 vs
+  38.4 µs at 216 rows, faster from 27 rows. Test: `tests/norm/<name>/test_seam.py` on 8 GPUs.
+- `0016`: `--kernel-config '{"amd_kernels":{"ergo_seam_b":true}}'` runs it on FULL-graph decode steps of 27..256
+  rows the monokernel does not serve. c32 recipe: 36.4 vs 42.8 µs a layer in serving; AgentX c32 3600 s 28,972 vs
+  28,740 tok/s/GPU (+0.8 %), full-response p90 137.6 vs 131.4 tok/s (+4.7 %); GSM8K 400q 97.5-98.25 % over three
+  runs (baseline 98.0-98.25 %). Development code, benches and the hook used before the patch: [`seam/`](seam/README.md).
+
 ### Eighth round: main-branch gap, upstream preparation, prefix cache, monokernel v2 and DBO (December 2026)
 
 - **Main-branch AgentX gap.** On vLLM main the stack decodes at the same kernel speed but AgentX P90 interactivity
