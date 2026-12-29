@@ -1,0 +1,952 @@
+From 2b60cacd8431513bd0ff174161e5d22af03d15d7 Mon Sep 17 00:00:00 2001
+From: Nikolai Protasov <nprotaso@amd.com>
+Date: Tue, 29 Dec 2026 12:18:39 +0000
+Subject: [PATCH] norm: Ergo Seam-B routes the MoE in the same launch
+
+`SeamB.__call__(..., router=)` also does Ergo's MoE routing of x: the sigmoid
++ bias top-8 weights and ids and the MXFP8 rows of x, in place of the separate
+`moe.router_sigmoid_bias_top8_e256_h8192` launch (`sort=False`).
+
+The gate GEMM does not wait for x. It is linear in the launch's inputs but for
+the two norms' per-row rsqrt r1, r2:
+
+  x @ G.T = r2 * (r1 * sum_r a_r @ M_r.T + sum_r residual_r @ Gp_r.T)
+
+with M_r = (G * (wa * ffn_norm)) @ wo_r and Gp_r = (G * (rc * ffn_norm)) over
+rank r's 1024 columns, [256, 1024] bf16, made on the host once a layer. The
+push waves compute this rank's partials at the start (idle until the first
+O-projection tile), an owner wave reduces each row's partials between its
+tiles and its reduce-scatter wait and pushes the sums to every rank, and an
+idle push wave picks row t's top 8 beside the gather waves' last pass; the
+gather waves quantize x as they store it. Two more parity-double-buffered peer
+regions (18 MiB of regions, 20 MiB allocated a rank).
+
+The O projection's row tiles are now split evenly over the 4 SIMDs
+(`_tile_plan`), which also drops the padding tiles every GEMM wave computed.
+
+Accuracy: logits within the separate router's error against fp32 (~1e-2 of
+the logit rms on real Ergo layers); top-8 ids differ from it only on rows
+whose 8th and 9th choices nearly tie (2-4% of random rows, as many as the
+separate router differs from fp32 on); weights to 1e-3; MXFP8 bit for bit;
+the same bits on every rank (tests/.../test_route.py).
+
+MI350X x 8, 216 rows: 39.5 us vs 44.1 us for the seam plus the router launch
+(256 rows: 42.2 vs 48.5; 27 rows: 18.4 vs 20.4).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ .../README.md                                 |  50 +++-
+ .../__init__.py                               |   3 +-
+ .../host.py                                   |  38 ++-
+ .../kernel.py                                 | 227 ++++++++++++-----
+ .../push.py                                   |   7 +-
+ .../route.py                                  | 228 ++++++++++++++++++
+ .../test_route.py                             | 119 +++++++++
+ 7 files changed, 607 insertions(+), 65 deletions(-)
+ create mode 100644 amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/route.py
+ create mode 100644 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_route.py
+
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md
+index c0012cf..8dee9a7 100644
+--- a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/README.md
+@@ -15,7 +15,9 @@ T 1..256 rows; the outputs are the same bits on every rank. `reference.py`: `fp3
+ 
+ - waves 2..7 compute CTA b's 32 output columns `[32b, 32b + 32)` of `a @ wo.T` (one owner rank's) for every row:
+   the CTA's 64 KB wo strip staged in LDS once, `a` loaded memory-friendly (lane l: token l / 4, K group l % 4) and
+-  permuted into the MFMA layout with `ds_bpermute`, one 16-row tile at a time, K order rotated by CTA;
++  permuted into the MFMA layout with `ds_bpermute`, one 16-row tile at a time, K order rotated by CTA; the row tiles
++  are split evenly over the 4 SIMDs (`_tile_plan`: wave w runs on SIMD w % 4, and two of them also host the light
++  push waves), in estimated finish order;
+ - waves 0..1 push each finished tile to its owner rank (reduce-scatter by posted writes);
+ - owner waves sum the 8 partials in rank order and push the bf16 sum to every rank (all-gather);
+ - the gather waves of CTA t own row t: they stage `residual_coef * residual` and the weights while the exchange is
+@@ -25,12 +27,42 @@ Transport (`push.py`): Lamport-style sentinel words (all ones = not arrived; the
+ sentinel and re-arms it), two copies of every region chosen by a per-CTA launch counter, so no flag round trip
+ and no drain. Every rank must run the same launches in the same order (one `SeamB` serves every layer).
+ 
++### Routing (`router=`, `route.py`)
++
++With a router, the launch also does Ergo's MoE routing of x (in place of `moe.router_sigmoid_bias_top8_e256_h8192`'s
++`sort=False` call): sigmoid + bias top-8 weights and ids, and the MXFP8 rows of x (bit for bit `quantize_mxfp8`).
++It does not wait for x: the gate GEMM is linear in the launch's inputs but for two per-row scalars,
++
++`x @ G.T = r2 * (r1 * sum_r a_r @ M_r.T + sum_r residual_r @ Gp_r.T)`
++
++with `M_r = (G * (wa * ffn_norm)) @ wo_r` and `Gp_r = (G * (residual_coef * ffn_norm))[:, rank r's 1024 columns]`
++(`[256, 1024]` bf16 each, made on the host once a layer; `r1`, `r2` the two norms' rsqrt). So:
++
++- at the start, the push waves of CTA b (idle until the first O-projection tile) compute this rank's two partials of
++  row tile b / 16 and expert tile b % 16 (half the K blocks each, K order rotated by CTA) and push them to the
++  expert tile's reducer rank;
++- the first owner wave of CTA t, between its O-projection tiles and its reduce-scatter wait, sums row t's 8
++  partials of its rank's two expert tiles and pushes the sums to every rank;
++- push wave 1 of CTA t, beside the gather waves' last pass, takes row t's sums and the row's `r1`, `r2` (the gather
++  waves' sums, the same bits) and picks the top 8; the gather waves quantize x as they store it.
++
++The logits carry the rounding of the bf16 `M_r`, `Gp_r`, `a` and residual instead of bf16 `h` and x: their error
++against fp32 is the separate router's (~1e-2 of the logit rms on real Ergo layers), and the top-8 ids differ from the
++separate router's only on rows whose 8th and 9th choices nearly tie (2-4% of random rows; the separate router
++differs from fp32 on as many). Also tried, slower: the partials on the gather waves after their tiles, or on the
++GEMM waves under the wo strip loads (their loads, cold or under the exchange's traffic, take several µs), and the
++MXFP8 conversion on an idle wave from an LDS copy of x.
++
+ ## Entry points
+ 
+-- `SeamB(cpu_group, rank, device)`: collective over the 8 TP ranks (gloo `cpu_group`); 16 MiB of peer memory a rank.
++- `SeamB(cpu_group, rank, device)`: collective over the 8 TP ranks (gloo `cpu_group`); 20 MiB of peer memory a rank
++  (18 MiB of regions in 2 MiB granules).
+ - `SeamB.__call__(a, residual, w, res_out=None, x_out=None) -> (residual_out, x)`; `w` holds `wo`,
+   `post_attention_norm`, `branch_coef`, `residual_coef`, `ffn_norm` (derived weights cached by `id(w)`).
+   `oproj=False` takes the O-projection partial `[T, 8192]` instead of `a`.
++- `SeamB.__call__(..., router=r, out=None) -> (residual_out, x, Routing)`: also the routing; `r` holds the gate
++  `[256, 8192]` bf16 (not shuffled), the correction `bias` `[256]` fp32 and the routed `scale` (`M_r`, `Gp_r` cached
++  by `(id(w), id(r))`, 1 MiB a layer); `out`: `make_routing(T, device, sort=False)` buffers.
+ - `MIN_ROWS` (27): the row count from which it beats the separate kernels; `MAX_ROWS` (256).
+ - `push.PushAllReduce`: the transport alone, a [T, 8192] bf16 all-reduce (bit-exact vs a rank-order fp32 sum).
+ 
+@@ -53,6 +85,19 @@ MI350X x 8, µs per call, HIP-graph replay of 50 calls, real Ergo layer 1. Separ
+ In serving (Ergo c32 recipe, 216-row decode steps), 36.4 µs a layer vs 42.8 µs; AgentX c32 3600 s: +0.8% tokens per
+ GPU, +4.7% full-response p90 decode speed; GSM8K unchanged.
+ 
++With the routing (random weights; router = the decode router without the sort, its own launch):
++
++| rows | seam | seam + router launch | seam with routing |
++|---|---|---|---|
++| 1 | 11.5 | 17.4 | 15.4 |
++| 27 | 13.6 | 20.4 | 18.4 |
++| 72 | 18.8 | 27.0 | 24.1 |
++| 144 | 27.2 | 36.9 | 33.1 |
++| 216 | 33.2 | 44.1 | 39.5 |
++| 256 | 37.3 | 48.5 | 42.2 |
++
++In serving (c32 decode trace, 63 MoE layers): seam + router 46.9 µs a layer -> 42.6 µs, 0.27 ms a decode step.
++
+ ## Notes (gfx950)
+ 
+ - A load issued after a store in the same wave waits for the store's acknowledgement (one in-order `vmcnt`), ~1-2 µs
+@@ -65,3 +110,4 @@ GPU, +4.7% full-response p90 decode speed; GSM8K unchanged.
+ ## Tests
+ 
+ `torchrun --nproc-per-node 8 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_seam.py [--bench]`
++`torchrun --nproc-per-node 8 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_route.py [--bench]`
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py
+index 9be6952..5f39752 100644
+--- a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/__init__.py
+@@ -2,7 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+ """Ergo's post-attention seam on TP8 (MI350X / gfx950): O projection +
+ all-reduce + post-attention RMSNorm, residual mix and ffn_norm in one launch,
+-for 1..256 rows (faster than the separate kernels from `MIN_ROWS` rows)."""
++for 1..256 rows (faster than the separate kernels from `MIN_ROWS` rows);
++optionally with the MoE routing of its output (`router=`)."""
+ 
+ from .host import MAX_ROWS, MIN_ROWS, SeamB
+ 
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py
+index 3d1cd81..f52b7fd 100644
+--- a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/host.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
+ """Host side of the seam launch."""
+ 
++import struct
++
+ import torch
+ 
+ from .common import run_compiled
+@@ -24,6 +26,7 @@ class SeamB:
+         self.rank, self.roles = rank, tuple(roles)
+         self._wa_cache = {}
+         self._wo_cache = {}
++        self._rt_cache = {}
+         self.buf = PeerBuffer(PEER_BYTES, cpu_group, rank, TP, device)
+         self.buf.bytes[:CNT_OFF].fill_(0xFF)
+         self.buf.bytes[CNT_OFF:].zero_()
+@@ -46,9 +49,25 @@ class SeamB:
+             self._wo_cache[key] = pack_weight(w.wo).contiguous()
+         return self._wo_cache[key]
+ 
+-    def __call__(self, part, residual, w, res_out=None, x_out=None, tr=None, oproj=True):
++    def _router(self, w, router):
++        """(M_r, Gp_r) of `route` for this rank, cached a (layer, router)."""
++        key = (id(w), id(router))
++        if key not in self._rt_cache:
++            g = router.gate.float()
++            fw = w.ffn_norm.float()
++            m = ((g * (self._wa(w) * fw)) @ w.wo.float()).bfloat16().contiguous()
++            c = slice(self.rank * CORE, (self.rank + 1) * CORE)
++            p = (g[:, c] * (w.residual_coef[c] * fw[c])).bfloat16().contiguous()
++            self._rt_cache[key] = (m, p)
++        return self._rt_cache[key]
++
++    def __call__(self, part, residual, w, res_out=None, x_out=None, tr=None, oproj=True, router=None, out=None):
+         """`part`: the attention core [T, 1024] (oproj) or the O-projection
+-        partial [T, 8192], bf16."""
++        partial [T, 8192], bf16. -> (residual_out, x); with `router` (any
++        object with `gate` [256, 8192] bf16, `bias` [256] fp32 and `scale`) the
++        routing of x too: (residual_out, x, Routing), the routing as the
++        router's `sort=False` call returns it (into `out`, `make_routing(T, ..,
++        sort=False)`, when given)."""
+         rows = part.shape[0]
+         assert part.dtype == torch.bfloat16 and part.shape[1] == (CORE if oproj else H) and part.is_contiguous()
+         assert residual.dtype == torch.float32 and residual.is_contiguous()
+@@ -56,13 +75,24 @@ class SeamB:
+             res_out = torch.empty_like(residual)
+         if x_out is None:
+             x_out = torch.empty(rows, H, dtype=torch.bfloat16, device=part.device)
++        r = None
++        rargs = (0,) * 7 + (0,)
++        if router is not None:
++            from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192 import make_routing
++
++            r = out if out is not None else make_routing(rows, part.device, sort=False)
++            m, p = self._router(w, router)
++            rargs = (m.data_ptr(), p.data_ptr(), router.bias.data_ptr(), r.topk_weights.data_ptr(),
++                     r.topk_ids.data_ptr(), r.codes.data_ptr(), r.scales.data_ptr(),
++                     struct.unpack("<i", struct.pack("<f", float(router.scale)))[0])
+         run_compiled(
+-            build(rows, tr is not None, self.roles, oproj),
++            build(rows, tr is not None, self.roles, oproj, r is not None),
+             part.data_ptr(), self._wo(w).data_ptr() if oproj else 0, residual.data_ptr(),
+             self._wa(w).data_ptr(), w.residual_coef.data_ptr(), w.ffn_norm.data_ptr(),
+             res_out.data_ptr(), x_out.data_ptr(),
+             self.buf.addresses.data_ptr(), self.rank,
+             0 if tr is None else tr.data_ptr(),
++            *rargs,
+             torch.cuda.current_stream(),
+         )
+-        return res_out, x_out
++        return (res_out, x_out) if r is None else (res_out, x_out, r)
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py
+index 8de4001..887e667 100644
+--- a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/kernel.py
+@@ -39,6 +39,10 @@ from .push import (
+     QUADS,
+     RS_BYTES,
+     RS_OFF,
++    RAG_BYTES,
++    RAG_OFF,
++    RRS_BYTES,
++    RRS_OFF,
+     SENT,
+     THREADS,
+     TP,
+@@ -51,6 +55,7 @@ from .push import (
+     _stamp,
+ )
+ from .common import fresh, lane_gather
++from .route import partials, quant_quad, rag_slots, reduce_row, top8_row
+ from .ops import (
+     CM_DEV,
+     CM_NT,
+@@ -101,7 +106,26 @@ def _row_sums(lred, ctr, gw, lane, parts, g):
+     return tots
+ 
+ 
++@traced
++def _row_rstds(lred, ctr, g):
++    """(r1, r2) of the row from the G gather waves' posted sums (`_row_sums`),
++    for a wave outside them: the same sums in the same order, the same bits."""
++    _lds_wait_nap(ctr, g)
++    tot = lds_ld(lred, 4, fx.Float32)
++    tots = [tot[j] for j in range(4)]
++    for i in range_constexpr(1, g):
++        v = lds_ld(lred + i * 4, 4, fx.Float32)
++        tots = [tots[j] + v[j] for j in range(4)]
++    r1 = hw_rsq(tots[0] * (1.0 / H) + EPS)
++    srr = r1 * r1 * tots[1] + 2.0 * r1 * tots[2] + tots[3]
++    return r1, hw_rsq(srr * (1.0 / H) + EPS)
++
++
+ GK = 16  # 32-K blocks a pipeline step of the O projection
++# row tiles sharing a wo fragment read: 2 halves the strip's LDS reads and ends
++# the GEMM ~1 us sooner, but the faster burst of pushes congests xGMI and the
++# kernel ends ~3 us later at 216 rows
++PAIR = 1
+ NAP = 4  # s_sleep (x 64 clocks) between the cheap probes of a wait
+ 
+ 
+@@ -115,34 +139,43 @@ def _lds_wait_nap(addr, target):
+         v = lds_read_now(addr)
+ 
+ 
+-@traced
+-def _oproj_gemm(a, wo, lo, rdy, lw, wctr, bid, gw, lane, rows, ng):
+-    """GEMM wave `gw` of `ng`: this CTA's 32 output columns (2 tiles of 16,
+-    all one owner's) of a @ wo.T for its 16-token row tiles gw, gw + ng, ...
+-    -> LDS `lo` [token][4 quads] (bf16), then the tile's ready count `rdy`.
+-    The CTA's 64 KB wo strip is staged once in LDS `lw` by the `ng` waves
+-    together (counter `wctr`), so a CU reads A once and the strip once. The K
+-    loop is software-pipelined (step s + 1's A loads issued before s's MFMAs). Global loads only: a remote store would make later loads wait.
++def _tile_plan(n_rt, ng, first, simds=4):
++    """Row tiles per GEMM wave gw (wave first + gw, on SIMD (first + gw) %
++    simds): every SIMD gets an equal share of the tiles (MFMA issue is per
++    SIMD), split evenly between its GEMM waves; a SIMD with fewer GEMM waves
++    (the rest are light push waves) takes the remainder last. Tile ids go out
++    in estimated finish order, so the push waves (which stream tiles in id
++    order) rarely wait on a late tile."""
++    on = [[gw for gw in range(ng) if (first + gw) % simds == s] for s in range(simds)]
++    used = [s for s in range(simds) if on[s]]
++    used.sort(key=lambda s: -len(on[s]))
++    load = {s: n_rt // len(used) for s in used}
++    for s in used[: n_rt % len(used)]:
++        load[s] += 1
++    count = [0] * ng
++    for s in used:
++        for i, gw in enumerate(on[s]):
++            count[gw] = load[s] // len(on[s]) + (1 if i < load[s] % len(on[s]) else 0)
++    # wave gw's j-th tile finishes at ~ (j + 1) * (GEMM waves sharing its SIMD)
++    slots = sorted(
++        ((j + 1) * len(on[(first + gw) % simds]), gw, j) for gw in range(ng) for j in range(count[gw]))
++    plan = [[None] * count[gw] for gw in range(ng)]
++    for rt, (_, gw, j) in enumerate(slots):
++        plan[gw][j] = rt
++    return plan
+ 
+-    MFMA 16x16x32, A = wo tile (output columns), B = token tile: lane l reads
+-    wo row nt*16 + l%16 and token rt*16 + l%16 at K kb*32 + 8 (l//16); it gets
+-    columns nt*16 + 4 (l//16) + i, i < 4, of token rt*16 + l%16."""
++
++@traced
++def _oproj_gemm(a, wo, lo, rdy, lw, wctr, bid, gw, lane, rows, ng, first, tr=None):
++    """GEMM wave `gw` of `ng` (wave `first` + gw): this CTA's 32 output
++    columns (2 tiles of 16, all one owner's) of a @ wo.T for its 16-token row
++    tiles (`_tile_plan`) -> LDS `lo` [token][4 quads] (bf16), then the tile's
++    ready count `rdy`. The CTA's 64 KB wo strip is staged once in LDS `lw` by
++    the `ng` waves together (counter `wctr`), so a CU reads A once and the
++    strip once."""
+     n_rt = (rows + 15) // 16
+-    krt = (n_rt + ng - 1) // ng
+-    g = lane // 16
+-    r = lane % 16
+-    nt0 = bid * 2
+-    rts = [gw + ng * i for i in range(krt)]
+-    # A is loaded memory-friendly (4 consecutive lanes = one token's 64 B of a
+-    # 32-K block, lane l: token l // 4, K group l % 4) and permuted into the
+-    # MFMA layout (lane L: token L % 16, K group L // 16) with ds_bpermute: in
+-    # the MFMA layout, adjacent lanes are 2 KB apart and an instruction
+-    # touches 4x the cache lines
+-    toks = [fx.min(fx.Int32(rt * 16 + lane // 4), fx.Int32(rows - 1)) for rt in rts]
+-    src = (lane % 16) * 4 + lane // 16
+     nkb = CORE // 32
+-
+-    strip = nt0 * nkb * 256  # the two tiles are adjacent in the packed layout
++    strip = (bid * 2) * nkb * 256  # the two tiles are adjacent in the packed layout
+     nq = 2 * nkb * 64  # 16 B quads of the strip
+     per = (nq + ng * 64 - 1) // (ng * 64)  # a lane stages
+     qs_ = [gw * 64 + i * (ng * 64) + lane for i in range(per)]
+@@ -153,49 +186,89 @@ def _oproj_gemm(a, wo, lo, rdy, lw, wctr, bid, gw, lane, rows, ng):
+     if lane == 0:
+         lds_signal(wctr)
+     _lds_wait_nap(wctr, ng)
++    if fx.const_expr(tr is not None):
++        _stamp(tr, bid, gw + first, lane, 7)
++
++    plan = _tile_plan(n_rt, ng, first)
++    for k in sorted({len(t) for t in plan if t}):
++        ws = [w for w in range(ng) if len(plan[w]) == k]
++        hit = gw == ws[0]
++        for w in ws[1:]:
++            hit = hit | (gw == w)
++        rts = []
++        for i in range(k):
++            v = fx.Int32(plan[ws[0]][i])
++            for w in ws[1:]:
++                v = (gw == w).select(fx.Int32(plan[w][i]), v)
++            rts.append(v)
++        if hit:
++            _gemm_tiles(a, lo, rdy, lw, bid, lane, rows, rts)
++
+ 
++@traced
++def _gemm_tiles(a, lo, rdy, lw, bid, lane, rows, rts):
++    """Row tiles `rts` (runtime ids, compile-time count) of the O projection
++    against the strip in LDS `lw`, one tile at a time (a small A working set
++    that stays in L1, and the first tiles go out while the later ones
++    compute): steps (tile, K group), flattened and software-pipelined, step
++    s + 1's A loads issued before s's MFMAs. Global loads only: a remote
++    store would make later loads wait.
++
++    MFMA 16x16x32, A = wo tile (output columns), B = token tile: lane l reads
++    wo row nt*16 + l%16 and token rt*16 + l%16 at K kb*32 + 8 (l//16); it gets
++    columns nt*16 + 4 (l//16) + i, i < 4, of token rt*16 + l%16."""
++    g = lane // 16
++    r = lane % 16
++    nkb = CORE // 32
++    # A is loaded memory-friendly (4 consecutive lanes = one token's 64 B of a
++    # 32-K block, lane l: token l // 4, K group l % 4) and permuted into the
++    # MFMA layout (lane L: token L % 16, K group L // 16) with ds_bpermute: in
++    # the MFMA layout, adjacent lanes are 2 KB apart and an instruction
++    # touches 4x the cache lines
++    pair = PAIR
++    toks = [fx.min(rt * 16 + lane // 4, fx.Int32(rows - 1)) for rt in rts]
++    src = (lane % 16) * 4 + lane // 16
+     # K blocks in a per-CTA rotated order: every CTA reads all of A, and in
+     # lockstep they would hit the same L2 lines (and channels) at once
+     rot = bid % nkb
+-
+-    # one row tile at a time (a small A working set that stays in L1, and the
+-    # first tiles go out while the later ones compute): steps (tile, K group),
+-    # flattened and software-pipelined, step s + 1's loads issued before s's MFMAs
+-    ng_k = nkb // GK
+-    steps = [(i, gi) for i in range(krt) for gi in range(ng_k)]
++    # tiles in groups of `pair`: a wo fragment read from LDS feeds the group's
++    # MFMAs (LDS issue, not MFMA, bounds this loop)
++    groups = [list(range(i, min(i + pair, len(rts)))) for i in range(0, len(rts), pair)]
++    steps = []
++    for gr in groups:
++        gk = GK // len(gr)
++        steps += [(gr, gi, gk) for gi in range(nkb // gk)]
+ 
+     def loads_at(st_):
+-        i, gi = st_
+-        kbs = [(rot + kb) % nkb for kb in range(gi * GK, gi * GK + GK)]
+-        return [
+-            (kb, ld(a, (toks[i] * CORE + kb * 32 + (lane % 4) * 8) // 2, fx.Int32, 4))
+-            for kb in kbs
+-        ]
+-
+-    acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++        gr, gi, gk = st_
++        kbs = [(rot + kb) % nkb for kb in range(gi * gk, gi * gk + gk)]
++        return [(kb, [ld(a, (toks[i] * CORE + kb * 32 + (lane % 4) * 8) // 2, fx.Int32, 4) for i in gr]) for kb in kbs]
++
++    acc = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)] for _ in range(pair)]
+     cur = loads_at(steps[0])
+     for si in range_constexpr(len(steps)):
+-        i, gi = steps[si]
++        gr, gi, gk = steps[si]
+         nxt = loads_at(steps[si + 1]) if si + 1 < len(steps) else None
+         sched_barrier()
+-        for kb, af_f in cur:
+-            af = fx.Vector.from_elements([lane_gather(af_f[e], src) for e in range(4)], fx.Int32)
++        for kb, afs in cur:
++            af = [fx.Vector.from_elements([lane_gather(f[e], src) for e in range(4)], fx.Int32) for f in afs]
+             # wo from LDS just in time (only the global A loads are prefetched)
+             wf = [lds_ld(lw + ((j * nkb + kb) * 256 + lane * 4), 4, fx.Int32) for j in range(2)]
+-            for j in range_constexpr(2):
+-                acc[j] = mfma_bf16(wf[j].bitcast(fx.BFloat16), af.bitcast(fx.BFloat16), acc[j])
++            for t in range_constexpr(len(gr)):
++                for j in range_constexpr(2):
++                    acc[t][j] = mfma_bf16(wf[j].bitcast(fx.BFloat16), af[t].bitcast(fx.BFloat16), acc[t][j])
+         sched_barrier()
+         cur = nxt
+-        if fx.const_expr(gi == ng_k - 1):
+-            rt = rts[i]
+-            if rt < n_rt:
++        if fx.const_expr(gi == nkb // gk - 1):
++            for t in range_constexpr(len(gr)):
++                rt = rts[gr[t]]
+                 for j in range_constexpr(2):
+                     word = ((rt * 16 + r) * 4 + (j * 2 + g // 2)) * 4 + 2 * (g % 2)
+                     lds_st(lo + word, fx.Vector.from_elements(
+-                        [pack_bf16(acc[j][0], acc[j][1]), pack_bf16(acc[j][2], acc[j][3])], fx.Int32))
++                        [pack_bf16(acc[t][j][0], acc[t][j][1]), pack_bf16(acc[t][j][2], acc[t][j][3])], fx.Int32))
+                 if lane == 0:
+                     lds_signal(rdy + rt * 4)
+-            acc = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++            acc = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)] for _ in range(pair)]
+ 
+ 
+ @traced
+@@ -220,14 +293,15 @@ def _oproj_push(lout, rdy, dst, rank, bid, pw_, lane, rows, npw):
+                 st(dst, at, _quad([v[e] for e in range(4)]), cm=CM_SYS)
+ 
+ 
+-def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+-    key = (rows, trace, tuple(roles), oproj)
++def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True, route: bool = False):
++    key = (rows, trace, tuple(roles), oproj, route)
+     if key in _BUILT:
+         return _BUILT[key]
+     assert 1 <= rows <= min(MAX_ROWS, BLOCKS)
+     P, O, G = roles
+     assert P + O + G == THREADS // 64 and min(roles) >= 1
+     assert ROW_K % G == 0
++    assert not route or (oproj and (CORE // 32) % (4 * P) == 0)
+     KW = ROW_K // G  # quads a lane of a gather wave
+     c1 = -(-rows * QUADS // 64)
+     c2 = -(-rows * OWN_QUADS // 64)
+@@ -243,8 +317,9 @@ def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+         ctr: fx.Array[fx.Int32, 4, 16]  # [0] the gather waves' arrivals, [1] wo strip staged
+         oo: fx.Array[fx.Int32, MAX_ROWS * 16, 16]  # O-proj output [token][32 cols] bf16
+         rdy: fx.Array[fx.Int32, 16, 16]  # finished O-proj row tiles
++        lq: fx.Array[fx.Float32, 64 * 8, 16]  # route: push wave 1's router partial sums
+ 
+-    name = ("seam_b_oarnorm" if oproj else "seam_b_arnorm") + f"_t{rows}_r{P}{O}{G}" + ("_tr" if trace else "")
++    name = ("seam_b_oarnorm" if oproj else "seam_b_arnorm") + f"_t{rows}_r{P}{O}{G}" + ("_rt" if route else "") + ("_tr" if trace else "")
+ 
+     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+     def kseam(
+@@ -259,6 +334,14 @@ def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+         peers: Int64,
+         rank: Int32,
+         tr: Int64,
++        mq: Int64,  # route: M_r [256, 1024] bf16
++        gp: Int64,  # route: Gp_r [256, 1024] bf16
++        rbias: Int64,  # route: the correction bias [256] fp32
++        tw: Int64,  # route: topk weights [T, 8] fp32
++        tids: Int64,  # route: topk ids [T, 8] i32
++        codes: Int64,  # route: MXFP8 codes of x [T, 8192] u8
++        scales: Int64,  # route: e8m0 scales [T, 256] u8
++        rscale: Int32,  # route: the routed scaling factor (fp32 bits)
+     ):
+         tid = fx.thread_idx.x
+         bid = fx.Int32(fx.block_idx.x)
+@@ -282,6 +365,8 @@ def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+         ag_off = fx.Int64(AG_OFF) + par * AG_BYTES
+         rs_me = me + rs_off
+         ag_me = me + ag_off
++        rrs_off = fx.Int64(RRS_OFF) + par * RRS_BYTES
++        rag_off = fx.Int64(RAG_OFF) + par * RAG_BYTES
+         armed = fx.Vector.filled(4, SENT, fx.Int32)
+         if fx.const_expr(trace):
+             _stamp(tr, bid, wave, lane, 0)
+@@ -292,12 +377,36 @@ def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+             # anyway) into LDS; the push waves stream finished tiles out
+             # the GEMM waves: owners and gather waves (both only wait until later)
+             if wave >= P:
+-                _oproj_gemm(part, wo, lout, rdy, lds.wl.ptr, ctr + 4, bid, wave - P, lane, rows, O + G)
++                _oproj_gemm(part, wo, lout, rdy, lds.wl.ptr, ctr + 4, bid, wave - P, lane, rows, O + G, P,
++                            tr=tr if fx.const_expr(trace) else None)
+                 if fx.const_expr(trace):
+                     _stamp(tr, bid, wave, lane, 6)
++                if fx.const_expr(route):
++                    if (wave == P) & (bid < rows):
++                        # the first owner wave, between its tiles and its wait
++                        reduce_row(me + rrs_off, bases, rag_off, rank, bid, lane, armed)
++                        if fx.const_expr(trace):
++                            _stamp(tr, bid, wave, lane, 7)
+             if wave < P:
++                if fx.const_expr(route):
++                    partials(part, residual, mq, gp, bases, rrs_off, rank, bid, wave, P, lane, rows,
++                             lds.lq.ptr, ctr + 8)
++                    if fx.const_expr(trace):
++                        _stamp(tr, bid, wave, lane, 6)
+                 dst = _pick(bases, uniform(bid // (BLOCKS // TP))) + rs_off
+                 _oproj_push(lout, rdy, dst, rank, bid, wave, lane, rows, P)
++                if fx.const_expr(route):
++                    if (wave == P - 1) & (bid < rows):
++                        # row bid's top 8, beside the gather waves' last pass: the
++                        # router sums (pushed long before), then the row's rstds
++                        qslots = rag_slots(me + rag_off, bid, lane)
++                        qp = _poll(qslots, [fx.Int32(1) == fx.Int32(1)] * 2)
++                        r1, r2 = _row_rstds(lred, ctr, G)
++                        top8_row(qp, r1, r2, rbias, tw, tids, rscale, bid, lane)
++                        for sb, sw in qslots:
++                            st(sb, sw, armed, cm=CM_SYS)
++                        if fx.const_expr(trace):
++                            _stamp(tr, bid, wave, lane, 7)
+                 if fx.const_expr(trace):
+                     _stamp(tr, bid, wave, lane, 1)
+         elif wave < P:
+@@ -434,8 +543,10 @@ def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+                     rs = [av[e] * hv[4 * half + e] * r1 + cv[e] for e in range(4)]
+                     st(res_out, t * H + o, fx.Vector.from_elements(rs, fx.Float32))
+                     xs += [rs[e] * r2 * fv[e] for e in range(4)]
+-                st(x_out, t * WORDS + q * 4,
+-                   fx.Vector.from_elements([pack_bf16(xs[2 * e], xs[2 * e + 1]) for e in range(4)], fx.Int32))
++                xw = [pack_bf16(xs[2 * e], xs[2 * e + 1]) for e in range(4)]
++                st(x_out, t * WORDS + q * 4, fx.Vector.from_elements(xw, fx.Int32))
++                if fx.const_expr(route):
++                    quant_quad(xw, codes, scales, t, q, ln)
+                 if fx.const_expr(k % 4 == 3):
+                     sched_barrier()
+             for w in qa:
+@@ -450,8 +561,10 @@ def build(rows: int, trace: bool = False, roles=(2, 2, 4), oproj: bool = True):
+     @flyc.jit
+     def launch(part: Int64, wo: Int64, residual: Int64, wa: Int64, rc: Int64, fw: Int64,
+                res_out: Int64, x_out: Int64, peers: Int64, rank: Int32, tr: Int64,
+-               stream: fx.Stream = _STREAM):
+-        kseam(part, wo, residual, wa, rc, fw, res_out, x_out, peers, rank, tr).launch(
++               mq: Int64, gp: Int64, rbias: Int64, tw: Int64, tids: Int64, codes: Int64, scales: Int64,
++               rscale: Int32, stream: fx.Stream = _STREAM):
++        kseam(part, wo, residual, wa, rc, fw, res_out, x_out, peers, rank, tr,
++              mq, gp, rbias, tw, tids, codes, scales, rscale).launch(
+             grid=(BLOCKS,), block=(THREADS,), stream=stream)
+ 
+     _BUILT[key] = launch
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py
+index c6066c6..ab993a7 100644
+--- a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/push.py
+@@ -56,7 +56,12 @@ RS_BYTES = TP * MAX_ROWS * OWN_WORDS * 4  # [src TP][MAX_ROWS][OWN_WORDS] i32
+ AG_BYTES = MAX_ROWS * WORDS * 4  # [MAX_ROWS][WORDS] i32
+ RS_OFF = 0
+ AG_OFF = 2 * RS_BYTES
+-CNT_OFF = AG_OFF + 2 * AG_BYTES  # [BLOCKS] i32 launch counters (local only)
++# the routing's reducer inbox and sums (`route`), also by parity
++RRS_BYTES = TP * MAX_ROWS * 64 * 4
++RAG_BYTES = MAX_ROWS * 512 * 4
++RRS_OFF = AG_OFF + 2 * AG_BYTES
++RAG_OFF = RRS_OFF + 2 * RRS_BYTES
++CNT_OFF = RAG_OFF + 2 * RAG_BYTES  # [BLOCKS] i32 launch counters (local only)
+ PEER_BYTES = CNT_OFF + BLOCKS * 4
+ 
+ _STREAM = fx.Stream(None)
+diff --git a/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/route.py b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/route.py
+new file mode 100644
+index 0000000..51a2f42
+--- /dev/null
++++ b/amd_kernels/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/route.py
+@@ -0,0 +1,228 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++# The top-8 wave and the MXFP8 conversion are adapted from
++# amd_kernels/moe/router_sigmoid_bias_top8_e256_h8192 (decode.py, prefill.py).
++"""The seam's routing: Ergo's router (gate GEMM, sigmoid + bias top-8) and the
++MXFP8 rows of x, without waiting for x.
++
++The router's logits are linear in the seam's inputs but for two per-row scalars:
++with res = wa * h * r1 + rc * residual and x = res * r2 * fw,
++
++    x @ G.T = r2 * (r1 * Q + P),   Q = sum_r a_r @ M_r.T,  P = sum_r residual_r @ Gp_r.T
++
++where rank r's M_r = (G * (wa * fw)) @ wo_r [256, 1024] (`wo_r` its K shard) and
++Gp_r = (G * (rc * fw))[:, r's 1024 columns], both precomputed bf16, and residual_r
++rank r's 1024 columns of the residual (as a bf16 hi + lo pair). So the router's
++GEMM runs at the start of the launch, off the critical path:
++
++  A. the push waves of CTA b (idle until the first O-proj tile) compute this
++     rank's Q and P partials of row tile b // 16 and expert tile b % 16 and
++     push them to the tile's reducer rank (b % 16) % 8, slot [src rank]. (Also
++     tried: the gather waves after their O-proj tiles, and the GEMM waves
++     under their wo strip loads; both slower: the loads, cold or under the
++     launch's traffic, take several us);
++  B. after its O-proj tiles (and before its reduce-scatter wait, with no
++     remote store before its loads), the first owner wave of CTA t sums row
++     t's 8 partials of the rank's two expert tiles and pushes the sums to
++     every rank;
++  C. once r1, r2 are known, a gather wave of CTA t turns row t's Q, P into the
++     logits and picks the top 8; the gather waves quantize x as they store it.
++
++The logits carry the rounding of the bf16 M_r, Gp_r, a_r and residual (not
++of bf16 h and x): their error against fp32 is the separate router's
++(~1e-2 of the logit rms), so ids may differ from it only where the 8th and 9th
++choices nearly tie.
++"""
++
++import flydsl.expr as fx
++from flydsl.expr import range_constexpr
++
++from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.decode import DPP_TREE, _dpp, _key, _readlane
++from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.prefill import _e8m0, _fp8_bf16, _pk_umax16, _umax, sigmoid
++from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.sort import _ballot
++
++from .ops import CM_SYS, ld, lds_ld, lds_signal, lds_st, lds_wait_ge, mfma_bf16, pack_bf16, sched_barrier, st, traced
++from .push import MAX_ROWS, TP, _pick, _poll, _quad
++
++E = 256
++TOPK = 8
++CORE = 1024
++H = 8192
++ETILES = E // 16
++# reducer inbox [src TP][row][2 expert tiles][Q, P][16] fp32, and the sums [row][Q, P][256] fp32
++RRS_WORDS = 64
++RRS_BYTES = TP * MAX_ROWS * RRS_WORDS * 4
++RAG_WORDS = 2 * E
++RAG_BYTES = MAX_ROWS * RAG_WORDS * 4
++KG = 4  # 32-K blocks a pipeline step of the partials
++
++
++def _mma_loop(nkb, loads_at, step):
++    """Software-pipelined K loop over `nkb` blocks: group i + 1's loads issued
++    before i's math."""
++    cur = loads_at(0)
++    for gi in range_constexpr(nkb // KG):
++        nxt = loads_at(gi + 1) if gi + 1 < nkb // KG else None
++        sched_barrier()
++        step(cur)
++        sched_barrier()
++        cur = nxt
++
++
++@traced
++def partials(a, residual, mq, gp, bases, rrs_off, rank, bid, pw, nw, lane, rows, lq, qctr):
++    """Phase A on push wave `pw` of `nw` of CTA `bid`: 1 / nw of the K blocks
++    of both Q and P of row tile bid // 16, expert tile bid % 16; waves 1..
++    hand their sums to wave 0 through LDS `lq` (counter `qctr`), which adds
++    them in wave order and pushes them.
++
++    MFMA 16x16x32, A = the weight tile (16 experts), B = the token tile: lane
++    l reads expert et*16 + l%16 and token rt*16 + l%16 at K kb*32 + 8 (l//16)
++    and gets experts et*16 + 4 (l//16) + i of token rt*16 + l%16. The residual
++    goes in as bf16, the separate router's rounding of x (where the residual
++    dominates). K blocks in a per-CTA rotated order: the 16 CTAs of a row tile
++    (and the 14 of an expert tile) would read the same lines in lockstep."""
++    n_rt = (rows + 15) // 16
++    rt = bid // ETILES
++    et = bid % ETILES
++    if rt < n_rt:
++        g = lane // 16
++        tok = rt * 16 + lane % 16
++        tc = fx.min(tok, fx.Int32(rows - 1))
++        wrow = (et * 16 + lane % 16) * CORE
++        col = rank * CORE
++        nkb = CORE // 32
++        part = nkb // nw
++        rot = (et * 2 + rt * 5 + pw * part) % nkb
++
++        def loads(gi):
++            out = []
++            for i in range_constexpr(gi * KG, gi * KG + KG):
++                kb = (rot + i) % nkb
++                k = kb * 32 + g * 8
++                out.append((ld(a, (tc * CORE + k) // 2, fx.Int32, 4), ld(mq, (wrow + k) // 2, fx.Int32, 4),
++                            ld(residual, tc * H + col + k, fx.Float32, 4),
++                            ld(residual, tc * H + col + k + 4, fx.Float32, 4),
++                            ld(gp, (wrow + k) // 2, fx.Int32, 4)))
++            return out
++
++        accs = [fx.Vector.filled(4, 0.0, fx.Float32), fx.Vector.filled(4, 0.0, fx.Float32)]
++
++        def step(cur):
++            for av, mv, x0, x1, gv in cur:
++                accs[0] = mfma_bf16(mv.bitcast(fx.BFloat16), av.bitcast(fx.BFloat16), accs[0])
++                xb = fx.Vector.from_elements([pack_bf16(x0[0], x0[1]), pack_bf16(x0[2], x0[3]),
++                                              pack_bf16(x1[0], x1[1]), pack_bf16(x1[2], x1[3])], fx.Int32)
++                accs[1] = mfma_bf16(gv.bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), accs[1])
++
++        _mma_loop(part, loads, step)
++        if pw > 0:
++            at = ((pw - 1) * 64 + lane) * 8
++            lds_st(lq + at, accs[0])
++            lds_st(lq + at + 4, accs[1])
++            if lane == 0:
++                lds_signal(qctr)
++        if pw == 0:
++            lds_wait_ge(qctr, nw - 1)
++            q, p = accs
++            for w in range_constexpr(nw - 1):
++                q = q + lds_ld(lq + (w * 64 + lane) * 8, 4, fx.Float32)
++                p = p + lds_ld(lq + (w * 64 + lane) * 8 + 4, 4, fx.Float32)
++            _push_partial(q, 0, bases, rrs_off, rank, et, g, tok, rows)
++            _push_partial(p, 1, bases, rrs_off, rank, et, g, tok, rows)
++
++
++@traced
++def _push_partial(acc, pq, bases, rrs_off, rank, et, g, tok, rows):
++    dst = _pick(bases, et % TP) + rrs_off
++    at = ((rank * MAX_ROWS + tok) * RRS_WORDS + (et // TP) * 32 + pq * 16 + 4 * g)
++    if tok < rows:
++        st(dst, at, _quad([acc[e].bitcast(fx.Int32) for e in range(4)]), cm=CM_SYS)
++
++
++@traced
++def reduce_row(rrs_me, bases, rag_off, rank, t, lane, armed):
++    """Phase B for row `t`: lane l sums quad l % 16 of the 8 sources (in rank
++    order; 4 lanes a quad) and pushes it to ranks l // 16 and l // 16 + 4."""
++    j = lane % 16
++    slots = [(rrs_me, (src * MAX_ROWS + t) * RRS_WORDS + j * 4) for src in range(TP)]
++    ws = _poll(slots, [fx.Int32(1) == fx.Int32(1)] * TP)
++    tot = [ws[e].bitcast(fx.Float32) for e in range(4)]
++    for src in range_constexpr(1, TP):
++        tot = [tot[e] + ws[src * 4 + e].bitcast(fx.Float32) for e in range(4)]
++    if lane < 16:
++        for src in range_constexpr(TP):
++            sb, sw = slots[src]
++            st(sb, sw, armed, cm=CM_SYS)
++    et = rank + TP * (j // 8)
++    at = t * RAG_WORDS + ((j // 4) % 2) * E + et * 16 + (j % 4) * 4
++    q = _quad([tot[e].bitcast(fx.Int32) for e in range(4)])
++    for h in range_constexpr(2):
++        st(_pick(bases, lane // 16 + 4 * h) + rag_off, at, q, cm=CM_SYS)
++
++
++def rag_slots(rag_me, t, lane):
++    """Row t's Q and P quads of lane `lane` (experts 4 lane .. 4 lane + 3)."""
++    return [(rag_me, t * RAG_WORDS + pq * E + 4 * lane) for pq in range(2)]
++
++
++@traced
++def top8_row(qp, r1, r2, bias, tw, tids, rscale, t, lane):
++    """Phase C: row t's logits r2 (r1 Q + P) -> sigmoid + bias top 8 (the
++    decode router's selection) -> topk weights and ids."""
++    bv = ld(bias, 4 * lane, fx.Float32, 4)
++    lg = [r2 * (r1 * qp[e].bitcast(fx.Float32) + qp[4 + e].bitcast(fx.Float32)) for e in range(4)]
++    sg = [sigmoid(lg[j]) for j in range(4)]
++    key = [_key(sg[j] + bv[j]) for j in range(4)]
++    sel_id, sel_s = [], []
++    for k in range_constexpr(TOPK):
++        best = key[0]
++        bj = fx.Int32(0)
++        for j in range_constexpr(1, 4):
++            up = key[j] > best
++            best = up.select(key[j], best)
++            bj = up.select(fx.Int32(j), bj)
++        mx = best
++        for ctrl in DPP_TREE:
++            r = _dpp(mx, ctrl)
++            mx = (r > mx).select(r, mx)
++        mx = fx.Uint32(_readlane(mx, 63))
++        first = fx.Int32(fx.math.cttz(_ballot(best == mx)).to(fx.Int32))
++        wj = _readlane(bj, first)
++        sel_id.append(first * 4 + wj)
++        sj = sg[0]
++        for j in range_constexpr(1, 4):
++            sj = (wj == j).select(sg[j], sj)
++        sel_s.append(fx.Int32(_readlane(sj.bitcast(fx.Int32), first)).bitcast(fx.Float32))
++        for j in range_constexpr(4):
++            key[j] = ((lane == first) & (wj == j)).select(fx.Uint32(0), key[j])
++    total = sel_s[0]
++    for k in range_constexpr(1, TOPK):
++        total = total + sel_s[k]
++    mul = rscale.bitcast(fx.Float32) / total
++    ow = sel_s[0] * mul
++    oi = sel_id[0]
++    for k in range_constexpr(1, TOPK):
++        ow = (lane == k).select(sel_s[k] * mul, ow)
++        oi = (lane == k).select(sel_id[k], oi)
++    if lane < TOPK:
++        st(tw, t * TOPK + lane, ow)
++        st(tids, t * TOPK + lane, oi)
++
++
++@traced
++def quant_quad(words, codes, scales, t, q, lane):
++    """MXFP8 of x row t's quad q (8 bf16 in `words`; 4 consecutive lanes hold a
++    32-column block): e4m3 codes and the block's e8m0 (`quantize_mxfp8`)."""
++    mags = [fx.Int32(w) & fx.Int32(0x7FFF7FFF) for w in words]
++    mx = _pk_umax16(_pk_umax16(mags[0], mags[1]), _pk_umax16(mags[2], mags[3]))
++    mx = _umax(mx & 0xFFFF, (mx >> 16) & 0xFFFF)
++    for sh in (1, 2):
++        mx = _umax(mx, mx.shuffle_xor(sh, 64))
++    e = _e8m0((mx << 16).bitcast(fx.Float32))
++    scale = (e << 23).bitcast(fx.Float32)
++    lo = _fp8_bf16(_fp8_bf16(fx.Int32(0), words[0], scale, False), words[1], scale, True)
++    hi = _fp8_bf16(_fp8_bf16(fx.Int32(0), words[2], scale, False), words[3], scale, True)
++    st(codes, (t * H + q * 8) // 4, fx.Vector.from_elements([lo, hi], fx.Int32))
++    if lane % 4 == 0:
++        st(scales, t * (H // 32) + q // 4, e.to(fx.Int8))
+diff --git a/tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_route.py b/tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_route.py
+new file mode 100644
+index 0000000..18232a4
+--- /dev/null
++++ b/tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_route.py
+@@ -0,0 +1,119 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
++"""The seam's routing (`route`) on 8 GPUs, random Ergo-shaped weights: the top 8
++against fp32 logits (ids equal wherever the 8th and 9th choices are apart by
++more than the logit error can move them, weights to 1e-3), the same on every
++rank, the MXFP8 rows of x bit for bit; and its agreement with the separate
++router on the seam's bf16 x.
++
++torchrun --nproc-per-node 8 tests/norm/oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8/test_route.py [--bench]
++"""
++
++import argparse
++import math
++import os
++import sys
++from types import SimpleNamespace
++
++import torch
++import torch.distributed as dist
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from test_seam import CORE, H, TP, time_graph, weights  # noqa: E402
++
++from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.reference import (  # noqa: E402
++    quantize_mxfp8, top8_margin, top8_reference)
++from amd_kernels.norm.oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8 import SeamB  # noqa: E402
++from amd_kernels.norm.oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8.reference import fp32  # noqa: E402
++
++SCALE = 2.8284271247461903
++MARGIN = 4e-3  # choice units: the logit error (~1e-2 of the logit rms, ~1) x sigmoid' <= 1/4, with room
++
++
++def router(dev, seed=0):
++    g = torch.Generator().manual_seed(seed * 1000 + 998)
++    return SimpleNamespace(gate=(torch.randn(256, H, generator=g) / math.sqrt(H)).bfloat16().to(dev),
++                           bias=(0.01 * torch.randn(256, generator=g)).to(dev), scale=SCALE)
++
++
++def separate(rt, dev):
++    from amd_kernels.moe import prepare_expert_routing
++
++    h = prepare_expert_routing(rt.gate.clone(), rt.bias, 8, rt.scale, expert_offset=0, sort=False)
++    assert not isinstance(h, str), h
++    return h
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--rows", type=int, nargs="+", default=[1, 18, 27, 72, 144, 216, 256])
++    ap.add_argument("--bench", action="store_true")
++    a = ap.parse_args()
++    rank = int(os.environ["RANK"])
++    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
++    dist.init_process_group("nccl")
++    cpu = dist.new_group(backend="gloo")
++    dev = torch.device("cuda")
++    w = weights(rank, dev)
++    rt = router(dev)
++    sep = separate(rt, dev)
++    seam = SeamB(cpu, rank, dev)
++    ok = True
++    for rows in a.rows:
++        for rep in range(3):
++            g = torch.Generator().manual_seed(7919 * (rep + 1) + rank)
++            inp = torch.randn(rows, CORE, generator=g).bfloat16().to(dev)
++            residual = (4 * torch.randn(rows, H, generator=torch.Generator().manual_seed(rep))).to(dev)
++            res, x, r = seam(inp, residual, w, router=rt)
++            torch.cuda.synchronize()
++            _, x32 = fp32(inp, residual, w)
++            l32 = (x32.double() @ rt.gate.double().t()).float()
++            w32, i32 = top8_reference(l32, rt.bias, rt.scale)
++            margin = top8_margin(l32, rt.bias)
++            same_ids = (r.topk_ids.sort(-1)[0] == i32.sort(-1)[0]).all(-1)
++            tight = margin <= MARGIN
++            ids_ok = bool((same_ids | tight).all())
++            order = r.topk_ids.long().argsort(-1)
++            wdiff = ((r.topk_weights.gather(1, order) - w32.gather(1, i32.long().argsort(-1))).abs().max(-1)[0])
++            w_ok = bool((wdiff[same_ids] <= 1e-3 * rt.scale).all()) if same_ids.any() else True
++            cq, cs = quantize_mxfp8(x)
++            q_ok = torch.equal(cq, r.codes) and torch.equal(cs, r.scales)
++            outs = torch.cat([r.topk_ids.view(torch.int32), r.topk_weights.view(torch.int32)], 1)
++            alls = [torch.empty_like(outs) for _ in range(TP)]
++            dist.all_gather(alls, outs)
++            same = all(torch.equal(alls[0], o) for o in alls)
++            ref = sep(x)
++            agree = (ref.topk_ids.sort(-1)[0] == r.topk_ids.sort(-1)[0]).all(-1).float().mean().item()
++            sep_fp32 = (ref.topk_ids.sort(-1)[0] == i32.sort(-1)[0]).all(-1).float().mean().item()
++            good = ids_ok and w_ok and q_ok and same
++            ok &= good
++            if rank == 0 and (rep == 0 or not good):
++                print(f"rows {rows:4d}: ids = fp32 on {same_ids.float().mean().item():.3f} of rows (rest within margin "
++                      f"{ids_ok}), weights {w_ok}, mxfp8 {q_ok}, same on ranks {same}; rows = separate router "
++                      f"{agree:.3f} (separate = fp32 {sep_fp32:.3f}){'' if good else '  FAIL'}", flush=True)
++    flag = torch.tensor([int(ok)], device=dev)
++    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
++    if rank == 0:
++        print("PASS" if flag.item() else "FAIL", flush=True)
++    if a.bench:
++        from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192 import make_routing
++
++        for rows in a.rows:
++            inp = torch.randn(rows, CORE, device=dev).bfloat16()
++            residual = torch.randn(rows, H, device=dev)
++            ro, xo = torch.empty_like(residual), torch.empty(rows, H, dtype=torch.bfloat16, device=dev)
++            ob = make_routing(rows, dev, sort=False)
++            sep(xo, out=ob)
++            t0 = time_graph(lambda: seam(inp, residual, w, ro, xo))
++            t1 = time_graph(lambda: (seam(inp, residual, w, ro, xo), sep(xo, out=ob)))
++            t2 = time_graph(lambda: seam(inp, residual, w, ro, xo, router=rt, out=ob))
++            if rank == 0:
++                print(f"rows {rows:4d}: seam {t0:6.2f} us | seam + router launch {t1:6.2f} | seam with routing "
++                      f"{t2:6.2f}", flush=True)
++    dist.barrier()
++    dist.destroy_process_group()
++    assert flag.item()
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.34.1
+
