@@ -1,0 +1,171 @@
+From 21cb03b55b0dd90267a824b522d66a43f3fec7ec Mon Sep 17 00:00:00 2001
+From: Nikolai Protasov <nprotaso@amd.com>
+Date: Tue, 29 Dec 2026 11:15:42 +0000
+Subject: [PATCH] [ROCm] Ergo: Seam-B also routes the MoE (ergo_seam_b_routing)
+
+`kernel_config.amd_kernels.ergo_seam_b_routing` (default on, with
+`ergo_seam_b`): for MoE layers on the amd_kernels experts route, the Seam-B
+launch also does the routing of its output x (sigmoid + bias top-8 and the
+MXFP8 rows), and the FFN takes it (`ErgoMoE.pre_routing`, consumed once by
+`_routing`) in place of the separate `moe_router` launch. The launch gets the
+layer's unshuffled gate, correction bias and routed scale; its derived router
+weights (1 MiB a layer) are made with the others on the backbone's first
+forward.
+
+c32 recipe on 8x MI350X, decode trace (63 MoE layers, 216-row steps): seam +
+router 46.9 us a layer -> 42.6 us, 0.27 ms less serial GPU time a decode step;
+`moe_route_decode` gone from the step.
+
+Needs amd-kernels patches/amd-kernels/0005.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ vllm/config/kernel.py          |  6 ++++++
+ vllm/models/ergo/amd/model.py  |  3 ++-
+ vllm/models/ergo/amd/moe.py    |  7 ++++++
+ vllm/models/ergo/amd/seam_b.py | 39 +++++++++++++++++++++++++++++-----
+ 4 files changed, 49 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/config/kernel.py b/vllm/config/kernel.py
+index a444b0d..a3f1172 100644
+--- a/vllm/config/kernel.py
++++ b/vllm/config/kernel.py
+@@ -443,6 +443,12 @@ class AmdKernelsConfig:
+     serve. Other steps, and setups it does not cover, keep the separate
+     kernels."""
+ 
++    ergo_seam_b_routing: bool = True
++    """With `ergo_seam_b`: the launch also routes the MoE (the gate GEMM by its
++    linear split into partials computed at the launch's start, sigmoid + bias
++    top-8, MXFP8 rows of x) for layers on the amd_kernels experts route, in
++    place of the separate `moe_router` launch."""
++
+     @field_validator("disabled_routes", mode="before")
+     @classmethod
+     def _split_disabled_routes(cls, value: Any) -> Any:
+diff --git a/vllm/models/ergo/amd/model.py b/vllm/models/ergo/amd/model.py
+index 4cddbc6..d30041b 100644
+--- a/vllm/models/ergo/amd/model.py
++++ b/vllm/models/ergo/amd/model.py
+@@ -450,6 +450,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+         # (the eager profile run, before any graph capture)
+         self.seam_b = None
+         self.use_seam_b = vllm_config.kernel_config.amd_kernels.ergo_seam_b
++        self.seam_b_routing = vllm_config.kernel_config.amd_kernels.ergo_seam_b_routing
+         if self.use_seam_b:
+             from .seam_b import refusals as seam_b_refusals
+ 
+@@ -837,7 +838,7 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
+         ):
+             from .seam_b import ErgoSeamB
+ 
+-            self.seam_b = ErgoSeamB(self.layers)
++            self.seam_b = ErgoSeamB(self.layers, routing=self.seam_b_routing)
+         if self.ring is not None:
+             # a new step: the table half every path reads in it
+             assert self.ring_step is not None
+diff --git a/vllm/models/ergo/amd/moe.py b/vllm/models/ergo/amd/moe.py
+index 8f53109..086a183 100644
+--- a/vllm/models/ergo/amd/moe.py
++++ b/vllm/models/ergo/amd/moe.py
+@@ -467,6 +467,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+         # amd_kernels routes `moe_experts` / `moe_router` and `shared_ffn`,
+         # set at load
+         self.akr_experts: AkrExperts | None = None
++        # `seam_b` with routing: this step's routing of the FFN input, made by
++        # the launch before the FFN; `_routing` takes it (once)
++        self.pre_routing: Any = None
+         self.akr_shared: AkrRelu2Mlp | None = None
+         self.akr_fused_ep: AkrFusedEp | None = None
+         self.replicated_shared: ReplicatedSharedExpert | None = None
+@@ -793,6 +796,10 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
+         global expert ids) for the `moe_experts` route."""
+         akr = self.akr_experts
+         assert akr is not None
++        pre, self.pre_routing = self.pre_routing, None
++        if pre is not None and router_logits is None:
++            # `seam_b`: the launch before this FFN routed x already
++            return pre.codes, pre.scales, pre.topk_weights, pre.topk_ids
+         if router_logits is None:
+             r = akr.route(x)
+             if r is not None:
+diff --git a/vllm/models/ergo/amd/seam_b.py b/vllm/models/ergo/amd/seam_b.py
+index 7698db1..4d2f405 100644
+--- a/vllm/models/ergo/amd/seam_b.py
++++ b/vllm/models/ergo/amd/seam_b.py
+@@ -8,7 +8,11 @@ every rank: the row count and the graph mode are), a MoE layer the
+ monokernel does not serve runs its attention core without `wo`, then the
+ launch, then the stock FFN. The peer buffer and every layer's derived weights
+ are made on the backbone's first forward, the eager profile run, before any
+-graph capture."""
++graph capture.
++
++With `ergo_seam_b_routing`, the launch also routes the FFN input of layers on
++the amd_kernels experts route (top-8 and MXFP8 rows, handed to the FFN as
++`ErgoMoE.pre_routing`), in place of the separate router launch."""
+ 
+ from types import SimpleNamespace
+ 
+@@ -53,7 +57,7 @@ def refusals(vllm_config: VllmConfig) -> list[str]:
+ class ErgoSeamB:
+     """The launch of every MoE layer of a backbone (one peer buffer)."""
+ 
+-    def __init__(self, layers) -> None:
++    def __init__(self, layers, routing: bool = True) -> None:
+         from amd_kernels.norm.oproj_allreduce_ergo_residual_rmsnorm_h8192_k1024_ranks8 import (
+             MAX_ROWS,
+             MIN_ROWS,
+@@ -67,6 +71,8 @@ class ErgoSeamB:
+         device = torch.device("cuda", torch.cuda.current_device())
+         self.launch = SeamB(tp.cpu_group, tp.rank_in_group, device)
+         self.weights = {}
++        self.routers = {}
++        has_router = "router" in __import__("inspect").signature(SeamB.__call__).parameters
+         for layer in layers:
+             if not isinstance(layer.feed_forward, ErgoMoE):
+                 continue
+@@ -82,10 +88,24 @@ class ErgoSeamB:
+             )
+             self.launch._wa(w), self.launch._wo(w)  # the derived weights, now
+             self.weights[layer.layer_id] = w
++            moe = layer.feed_forward
++            akr = moe.akr_experts
++            if routing and has_router and akr is not None and akr.routing is not None:
++                gate = moe.gate.weight.data
++                assert gate.dtype == torch.bfloat16 and tuple(gate.shape) == (256, H), (
++                    gate.dtype, tuple(gate.shape))
++                rt = SimpleNamespace(
++                    gate=gate,
++                    bias=moe.router_bias.data.float().contiguous(),
++                    scale=float(moe.routed_scaling_factor),
++                )
++                self.launch._router(w, rt)  # the derived weights, now
++                self.routers[layer.layer_id] = rt
+             layer.seam_b = self
+         logger.info_once(
+-            "Ergo Seam-B: %d MoE layers, %d..%d rows on FULL graphs",
+-            len(self.weights), self.min_rows, self.max_rows,
++            "Ergo Seam-B: %d MoE layers (%d routed by the launch), %d..%d rows on "
++            "FULL graphs",
++            len(self.weights), len(self.routers), self.min_rows, self.max_rows,
+         )
+ 
+     def serves(self, rows: int) -> bool:
+@@ -103,4 +123,13 @@ class ErgoSeamB:
+                 and residual.is_contiguous()):
+             return None
+         core = layer.attention.core(positions, attention_input).reshape(rows, CORE)
+-        return self.launch(core.contiguous(), residual, self.weights[layer.layer_id])
++        w = self.weights[layer.layer_id]
++        rt = self.routers.get(layer.layer_id)
++        moe = layer.feed_forward
++        if rt is not None:
++            x = torch.empty(rows, H, dtype=torch.bfloat16, device=residual.device)
++            if moe.akr_experts.serves(x):  # the FFN takes the routing
++                res, x, r = self.launch(core.contiguous(), residual, w, x_out=x, router=rt)
++                moe.pre_routing = r
++                return res, x
++        return self.launch(core.contiguous(), residual, w)
+-- 
+2.34.1
+

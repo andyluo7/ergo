@@ -459,6 +459,14 @@ See [`agentx/`](agentx/README.md#tp4--ep4-servers-december-2026-round-7): one TP
   routes (`relu2_norm_experts`, `fused_ep`, `allreduce_boundary`) instead of `VLLM_ROCM_ERGO_*` switches; the
   shared-expert stream follows the fused boundary. GSM8K: TP4 98.50 %, TP8 97.75 %, DP8 98.00 %; throughput equal
   to the switch version with acceptance fixed at 3.96 (routes vs switches, output tok/s: TP4 c1 / c8 / c16
+- `amd-kernels/0005` + `0017` (`ergo_seam_b_routing`, on by default with `ergo_seam_b`): the same launch also routes
+  the MoE (sigmoid + bias top-8, MXFP8 rows of x) in place of the separate `moe_router` launch. The gate GEMM does
+  not wait for x: `x @ G.T = r2 * (r1 * sum_r a_r @ M_r.T + sum_r residual_r @ Gp_r.T)` with precomputed
+  `M_r = (G * (wa * ffn_norm)) @ wo_r`, `Gp_r = G * (rc * ffn_norm)` (1 MiB a layer), so each rank's partials are
+  computed at the launch's start and only the two norms' rsqrt join at the end. Kernel, 216 rows: 39.5 vs 44.1 µs for
+  seam + router launch. c32 decode trace: 46.9 -> 42.6 µs a layer, 0.27 ms a decode step. Top-8 ids differ from the
+  separate router only on near-tie rows (2-4 % of rows, as many as it differs from fp32 on). c32 1k/1k throughput
+  is inside the run-to-run noise (3,940 / 4,034 vs 3,956 / 4,042 tok/s); AgentX and GSM8K are not run yet.
   282 / 1,163 / 1,639 vs 282 / 1,159 / 1,647, two rounds each; TP8 350 / 1,662 / 2,482 vs 351 / 1,661 / 2,467;
   DP8 c8 / c32 918 / 2,300 vs 918 / 2,335, two rounds each: 1.5 % at c32, inside the 2,286-2,349 spread of the runs).
 - **DBO all-reduce overlap with EP on one DP rank** (`ergo/dbo-tp-ep`, one condition in `ParallelConfig`): with one
